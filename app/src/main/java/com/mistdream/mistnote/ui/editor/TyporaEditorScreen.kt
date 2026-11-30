@@ -150,6 +150,7 @@ import com.mistdream.mistnote.markdown.TyporaLiveVisualTransformation
 import com.mistdream.mistnote.markdown.editableTextOrNull
 import com.mistdream.mistnote.markdown.findInlineMathAtCursor
 import com.mistdream.mistnote.markdown.luminanceApprox
+import com.mistdream.mistnote.markdown.withId
 import com.mistdream.mistnote.markdown.withUpdatedText
 import com.mistdream.mistnote.math.DesmosMathBottomSheet
 import com.mistdream.mistnote.math.LatexCodec
@@ -267,6 +268,7 @@ fun TyporaEditorScreen(
     var lastEditedBlockId by remember(noteMeta.id) { mutableStateOf<String?>(null) }
     var lastEditedBlockIndex by remember(noteMeta.id) { mutableIntStateOf(-1) }
     var lastEditedCursorFraction by remember(noteMeta.id) { mutableFloatStateOf(0.5f) }
+    var lastMathEditedBlockId by remember(noteMeta.id) { mutableStateOf<String?>(null) }
 
     var baselineSnapshot by remember(noteMeta.id) {
         mutableStateOf(
@@ -355,6 +357,7 @@ fun TyporaEditorScreen(
             val anchorFallbackIdx = lastEditedBlockIndex
             val anchorCursorFrac = lastEditedCursorFraction
             focusedBlockId = null
+            lastMathEditedBlockId = null
             pendingFocusBlockId = null
             pendingCursorPosition = null
             activeTableBlockId = null
@@ -426,20 +429,39 @@ fun TyporaEditorScreen(
         }
     }
 
+    fun replaceBlocksFromMarkdown(markdown: String) {
+        val previous = blocks.toList()
+        val parsed = MarkdownCodec.parse(markdown)
+        val stabilized = parsed.mapIndexed { index, newBlock ->
+            val oldBlock = previous.getOrNull(index)
+            if (oldBlock != null && oldBlock::class == newBlock::class) {
+                newBlock.withId(oldBlock.id)
+            } else {
+                newBlock
+            }
+        }
+        blocks.clear()
+        blocks.addAll(stabilized)
+    }
+
     fun captureCursorAnchorBeforeExit() {
-        val fId = focusedBlockId
-        lastEditedBlockId = fId
-        lastEditedBlockIndex = fId?.let { id -> blocks.indexOfFirst { it.id == id } } ?: -1
-        val txt = fId?.let { id -> blocks.find { it.id == id }?.editableTextOrNull() }.orEmpty()
-        val sel = activeFieldHolder.value.selection.end.coerceIn(0, txt.length)
-        lastEditedCursorFraction = if (txt.isEmpty()) 0.5f else (sel.toFloat() / txt.length.toFloat()).coerceIn(0f, 1f)
+        val activeFocusId = focusedBlockId
+        val anchorId = activeFocusId ?: lastMathEditedBlockId
+        lastEditedBlockId = anchorId
+        lastEditedBlockIndex = anchorId?.let { id -> blocks.indexOfFirst { it.id == id } } ?: -1
+        val txt = anchorId?.let { id -> blocks.find { it.id == id }?.editableTextOrNull() }.orEmpty()
+        val sel = if (activeFocusId != null) {
+            activeFieldHolder.value.selection.end.coerceIn(0, txt.length)
+        } else {
+            txt.length / 2
+        }
+        lastEditedCursorFraction = if (activeFocusId == null || txt.isEmpty()) 0.5f else (sel.toFloat() / txt.length.toFloat()).coerceIn(0f, 1f)
     }
 
     fun commitDraftAndExitToReadMode() {
         captureCursorAnchorBeforeExit()
         if (isSourceMode) {
-            blocks.clear()
-            blocks.addAll(MarkdownCodec.parse(sourceCodeText))
+            replaceBlocksFromMarkdown(sourceCodeText)
             isSourceMode = false
         }
         val committed = buildCurrentDraftSnapshot()
@@ -457,8 +479,7 @@ fun TyporaEditorScreen(
         currentTagIds.clear()
         currentTagIds.addAll(baselineSnapshot.tagIds)
         sourceCodeText = baselineSnapshot.markdownBody
-        blocks.clear()
-        blocks.addAll(MarkdownCodec.parse(baselineSnapshot.markdownBody))
+        replaceBlocksFromMarkdown(baselineSnapshot.markdownBody)
         isSourceMode = false
         undoStack.clear()
         redoStack.clear()
@@ -683,6 +704,7 @@ fun TyporaEditorScreen(
                 requestBlockFocus(res.focusBlockId, res.cursorIndex)
             },
             onTextFieldValueChanged = { blockId, tfv ->
+                lastMathEditedBlockId = null
                 activeFieldHolder.value = tfv
                 val liveIdx = blocks.indexOfFirst { it.id == blockId }
                 if (liveIdx >= 0) {
@@ -747,11 +769,13 @@ fun TyporaEditorScreen(
             },
             onOpenDisplayMathEditor = { blockId, currentLatex ->
                 if (viewMode == NoteViewMode.EDIT) {
+                    lastMathEditedBlockId = blockId
                     mathEditRequest = MathEditRequest.EditDisplayBlock(blockId, currentLatex)
                 }
             },
             onOpenInlineMathEditor = { blockId, range, latex ->
                 if (viewMode == NoteViewMode.EDIT) {
+                    lastMathEditedBlockId = blockId
                     mathEditRequest = MathEditRequest.EditInlineSpan(blockId, range, latex)
                 }
             },
@@ -1081,7 +1105,8 @@ fun TyporaEditorScreen(
 
                             Box(
                                 modifier = Modifier.animateItem(
-                                    fadeInSpec = MistMotion.smoothSpring(),
+                                    fadeInSpec = null,
+                                    fadeOutSpec = null,
                                     placementSpec = MistMotion.smoothSpring()
                                 )
                             ) {
@@ -1241,8 +1266,7 @@ fun TyporaEditorScreen(
                                 if (isSourceMode) {
                                     sourceCodeText = prev.markdown
                                 } else {
-                                    blocks.clear()
-                                    blocks.addAll(MarkdownCodec.parse(prev.markdown))
+                                    replaceBlocksFromMarkdown(prev.markdown)
                                 }
                                 focusedBlockId = null
                             }
@@ -1263,8 +1287,7 @@ fun TyporaEditorScreen(
                                 if (isSourceMode) {
                                     sourceCodeText = nxt.markdown
                                 } else {
-                                    blocks.clear()
-                                    blocks.addAll(MarkdownCodec.parse(nxt.markdown))
+                                    replaceBlocksFromMarkdown(nxt.markdown)
                                 }
                                 focusedBlockId = null
                             }
@@ -1322,8 +1345,7 @@ fun TyporaEditorScreen(
                                     onClick = {
                                         showTopMoreMenu = false
                                         if (isSourceMode) {
-                                            blocks.clear()
-                                            blocks.addAll(MarkdownCodec.parse(sourceCodeText))
+                                            replaceBlocksFromMarkdown(sourceCodeText)
                                             isSourceMode = false
                                         } else {
                                             sourceCodeText = MarkdownCodec.serialize(blocks)

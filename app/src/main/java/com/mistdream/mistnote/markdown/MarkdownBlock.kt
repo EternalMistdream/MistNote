@@ -125,3 +125,22 @@ fun EditorBlock.withUpdatedText(newText: String): EditorBlock = when (this) {
     is EditorBlock.FootnoteDef -> copy(text = newText)
     else -> this
 }
+
+/**
+ * Returns a copy of this block carrying [newId] so bulk block reloads can preserve
+ * stable LazyColumn keys and scroll anchors across unchanged block positions.
+ */
+fun EditorBlock.withId(newId: String): EditorBlock = when (this) {
+    is EditorBlock.Heading -> copy(id = newId)
+    is EditorBlock.Paragraph -> copy(id = newId)
+    is EditorBlock.ListItem -> copy(id = newId)
+    is EditorBlock.Quote -> copy(id = newId)
+    is EditorBlock.Alert -> copy(id = newId)
+    is EditorBlock.CodeFence -> copy(id = newId)
+    is EditorBlock.MathDisplay -> copy(id = newId)
+    is EditorBlock.Table -> copy(id = newId)
+    is EditorBlock.Image -> copy(id = newId)
+    is EditorBlock.Toc -> copy(id = newId)
+    is EditorBlock.Divider -> copy(id = newId)
+    is EditorBlock.FootnoteDef -> copy(id = newId)
+}

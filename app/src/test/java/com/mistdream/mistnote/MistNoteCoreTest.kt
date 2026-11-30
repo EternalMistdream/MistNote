@@ -10,6 +10,7 @@ import com.mistdream.mistnote.markdown.ListKind
 import com.mistdream.mistnote.markdown.MarkdownCodec
 import com.mistdream.mistnote.markdown.TableAlign
 import com.mistdream.mistnote.markdown.findInlineMathAtCursor
+import com.mistdream.mistnote.markdown.withId
 import com.mistdream.mistnote.math.IntegralStyle
 import com.mistdream.mistnote.math.LatexCodec
 import com.mistdream.mistnote.math.MathCursor
@@ -336,5 +337,24 @@ class MistNoteCoreTest {
 
         assertEquals("#3B64B0", com.mistdream.mistnote.ui.settings.formatHexColor(0xFF3B64B0L))
         assertEquals("#80112233", com.mistdream.mistnote.ui.settings.formatHexColor(0x80112233L))
+    }
+
+    @Test
+    fun editorBlockWithIdPreservesContentWhileSwappingId() {
+        val blocks = listOf(
+            EditorBlock.Heading(id = "a", level = 2, text = "标题"),
+            EditorBlock.Paragraph(id = "b", text = "正文"),
+            EditorBlock.ListItem(id = "c", kind = ListKind.TASK, checked = true, text = "任务"),
+            EditorBlock.MathDisplay(id = "d", latex = "E=mc^{2}"),
+            EditorBlock.Table(id = "e", headers = listOf("A"), alignments = listOf(TableAlign.LEFT), rows = listOf(listOf("1"))),
+            EditorBlock.Divider(id = "f")
+        )
+        blocks.forEachIndexed { idx, block ->
+            val targetId = "stable_$idx"
+            val updated = block.withId(targetId)
+            assertEquals(targetId, updated.id)
+            assertEquals(block::class, updated::class)
+        }
+        assertEquals("E=mc^{2}", (blocks[3].withId("stable_math") as EditorBlock.MathDisplay).latex)
     }
 }

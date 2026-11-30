@@ -155,7 +155,6 @@ fun DesmosMathBottomSheet(
         }
     }
 
-    val emptyCount = remember(snapshot.root) { MathTreeOps.countEmptySlots(snapshot.root) }
     val enclosingStruct = remember(snapshot) {
         MathTreeOps.findEnclosingMatrixOrCases(snapshot.root, snapshot.cursor.slotId)
     }
@@ -376,26 +375,35 @@ fun DesmosMathBottomSheet(
 
             Spacer(Modifier.height(8.dp))
 
-            // 3. Iconified Navigation Strip (Spacious, Uncrowded, Zero Touch Overlap!)
+            // 3. Balanced Navigation Strip aligned cleanly with key matrix
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(horizontal = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconNavButton(icon = MistIcons.ArrowBack, desc = "上一位") {
+                IconNavButton(
+                    icon = MistIcons.ArrowBack,
+                    desc = "上一位",
+                    modifier = Modifier.weight(1f)
+                ) {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     snapshot = MathTreeOps.moveLeft(snapshot)
                 }
-                IconNavButton(icon = MistIcons.ArrowForward, desc = "下一位") {
+                IconNavButton(
+                    icon = MistIcons.ArrowForward,
+                    desc = "下一位",
+                    modifier = Modifier.weight(1f)
+                ) {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     snapshot = MathTreeOps.moveRight(snapshot)
                 }
                 IconNavButton(
                     icon = MistIcons.Undo,
                     desc = "撤销",
-                    enabled = undoStack.isNotEmpty()
+                    enabled = undoStack.isNotEmpty(),
+                    modifier = Modifier.weight(1f)
                 ) {
                     if (undoStack.isNotEmpty()) {
                         val prev = undoStack.removeAt(undoStack.lastIndex)
@@ -407,37 +415,14 @@ fun DesmosMathBottomSheet(
                 IconNavButton(
                     icon = MistIcons.Redo,
                     desc = "重做",
-                    enabled = redoStack.isNotEmpty()
+                    enabled = redoStack.isNotEmpty(),
+                    modifier = Modifier.weight(1f)
                 ) {
                     if (redoStack.isNotEmpty()) {
                         val nxt = redoStack.removeAt(redoStack.lastIndex)
                         undoStack.add(snapshot)
                         snapshot = nxt
                         rawLatexDraft = LatexCodec.toLatex(nxt.root)
-                    }
-                }
-
-                // Compact Next-Slot Pill (with subtle count badge ONLY if emptyCount > 0)
-                Surface(
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        snapshot = MathTreeOps.jumpNextEmptySlot(snapshot)
-                    },
-                    shape = RoundedCornerShape(11.dp),
-                    color = if (emptyCount > 0) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHighest,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(38.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp)) {
-                        Text(
-                            text = if (emptyCount > 0) "下一空槽 · $emptyCount" else "下一空槽",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = if (emptyCount > 0) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            softWrap = false
-                        )
                     }
                 }
 
@@ -450,17 +435,20 @@ fun DesmosMathBottomSheet(
                     },
                     shape = RoundedCornerShape(11.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                    modifier = Modifier.height(38.dp)
+                    modifier = Modifier
+                        .weight(1.3f)
+                        .height(40.dp)
                 ) {
-                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 11.dp)) {
-                        Text(text = "清空", fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+                        Text(text = "清空", fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
                     }
                 }
 
                 IconNavButton(
                     icon = MistIcons.Backspace,
                     desc = "退格删除",
-                    isDelete = true
+                    isDelete = true,
+                    modifier = Modifier.weight(1.15f)
                 ) {
                     applyEdit(MathTreeOps.deleteBackward(snapshot))
                 }
@@ -555,6 +543,7 @@ private fun ModeTogglePill(label: String, selected: Boolean, onClick: () -> Unit
 private fun IconNavButton(
     icon: ImageVector,
     desc: String,
+    modifier: Modifier = Modifier,
     enabled: Boolean = true,
     isDelete: Boolean = false,
     onClick: () -> Unit
@@ -573,7 +562,7 @@ private fun IconNavButton(
         enabled = enabled,
         shape = RoundedCornerShape(11.dp),
         color = bg,
-        modifier = Modifier.size(width = 40.dp, height = 38.dp)
+        modifier = modifier.height(40.dp)
     ) {
         Box(contentAlignment = Alignment.Center) {
             Icon(icon, contentDescription = desc, tint = fg, modifier = Modifier.size(18.dp))
