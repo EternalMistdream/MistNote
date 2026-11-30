@@ -2385,7 +2385,7 @@ private fun RenderTyporaBlockItem(
                     ) {
                         if (block.latex.isBlank()) {
                             Text(
-                                text = if (isEditMode) "∑ 点击使用 Desmos 模板编辑独立数学公式" else "∑ 空白数学公式",
+                                text = if (isEditMode) "∑ 点击打开可视化结构化公式编辑器" else "∑ 空白数学公式",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.primary
                             )
