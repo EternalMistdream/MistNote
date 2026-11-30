@@ -1,0 +1,317 @@
+package com.mistdream.mistnote.ui.settings
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LargeTopAppBar
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.mistdream.mistnote.data.NoteMeta
+import com.mistdream.mistnote.data.NoteTag
+import com.mistdream.mistnote.ui.icons.MistIcons
+import com.mistdream.mistnote.ui.theme.MistMotion
+
+val TAG_COLOR_SWATCHES = listOf(
+    0xFF3B64B0L,
+    0xFFC62828L,
+    0xFF2E7D32L,
+    0xFFEF6C00L,
+    0xFF6A1B9AL,
+    0xFF00838FL,
+    0xFFAD1457L,
+    0xFF455A64L
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TagManagementScreen(
+    globalTags: List<NoteTag>,
+    notes: List<NoteMeta>,
+    onCreateTag: (name: String, colorArgb: Long) -> Unit,
+    onUpdateTag: (tagId: String, newName: String, newColorArgb: Long) -> Unit,
+    onDeleteTag: (tagId: String) -> Unit,
+    onNavigateBack: () -> Unit
+) {
+    BackHandler { onNavigateBack() }
+    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+
+    var newTagName by remember { mutableStateOf("") }
+    var newTagColor by remember { mutableLongStateOf(TAG_COLOR_SWATCHES.first()) }
+    var editingTag by remember { mutableStateOf<NoteTag?>(null) }
+    var deletingTag by remember { mutableStateOf<NoteTag?>(null) }
+
+    Scaffold(
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+        containerColor = Color.Transparent,
+        topBar = {
+            LargeTopAppBar(
+                title = { Text("全局标签管理", fontWeight = FontWeight.Bold) },
+                navigationIcon = {
+                    IconButton(onClick = onNavigateBack) {
+                        Icon(MistIcons.ArrowBack, contentDescription = "返回设置")
+                    }
+                },
+                scrollBehavior = scrollBehavior,
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = Color.Transparent,
+                    scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.92f)
+                )
+            )
+        }
+    ) { innerPadding ->
+        LazyColumn(
+            contentPadding = PaddingValues(
+                start = 20.dp,
+                end = 20.dp,
+                top = innerPadding.calculateTopPadding() + 8.dp,
+                bottom = innerPadding.calculateBottomPadding() + 40.dp
+            ),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            // Create New Global Tag Card
+            item(key = "create_tag_card") {
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.92f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(18.dp)) {
+                        Text("预创建全局标签", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = newTagName,
+                                onValueChange = { newTagName = it },
+                                placeholder = { Text("输入新标签名称…") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.weight(1f)
+                            )
+                            Button(
+                                onClick = {
+                                    if (newTagName.isNotBlank()) {
+                                        onCreateTag(newTagName.trim(), newTagColor)
+                                        newTagName = ""
+                                    }
+                                },
+                                enabled = newTagName.isNotBlank(),
+                                shape = CircleShape
+                            ) {
+                                Icon(MistIcons.Add, null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("创建")
+                            }
+                        }
+
+                        Spacer(Modifier.height(12.dp))
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            TAG_COLOR_SWATCHES.forEach { argb ->
+                                val selected = newTagColor == argb
+                                Box(
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(argb))
+                                        .border(
+                                            width = if (selected) 2.6.dp else 1.dp,
+                                            color = if (selected) MaterialTheme.colorScheme.onSurface else Color.White.copy(alpha = 0.4f),
+                                            shape = CircleShape
+                                        )
+                                        .clickable { newTagColor = argb }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (globalTags.isEmpty()) {
+                item(key = "empty_tags") {
+                    Text(
+                        text = "暂无全局标签，可在上方预先创建或在任意笔记内随手新建。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 20.dp)
+                    )
+                }
+            }
+
+            items(globalTags, key = { it.id }) { tag ->
+                val usedCount = notes.count { tag.id in it.tagIds }
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.90f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.38f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .animateItem(
+                            fadeInSpec = MistMotion.smoothSpring(),
+                            placementSpec = MistMotion.smoothSpring()
+                        )
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(14.dp)
+                                .clip(CircleShape)
+                                .background(Color(tag.colorArgb))
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(tag.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = "已关联 $usedCount 篇笔记",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        IconButton(onClick = { editingTag = tag }) {
+                            Icon(MistIcons.Edit, contentDescription = "重命名或改色", modifier = Modifier.size(19.dp))
+                        }
+                        IconButton(onClick = { deletingTag = tag }) {
+                            Icon(MistIcons.Delete, contentDescription = "删除标签", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(19.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Rename / Recolor Dialog
+    editingTag?.let { target ->
+        var editName by remember(target) { mutableStateOf(target.name) }
+        var editColor by remember(target) { mutableLongStateOf(target.colorArgb) }
+        AlertDialog(
+            onDismissRequest = { editingTag = null },
+            title = { Text("编辑全局标签") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedTextField(
+                        value = editName,
+                        onValueChange = { editName = it },
+                        label = { Text("标签名称") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        TAG_COLOR_SWATCHES.forEach { argb ->
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(argb))
+                                    .border(
+                                        width = if (editColor == argb) 2.5.dp else 0.8.dp,
+                                        color = if (editColor == argb) MaterialTheme.colorScheme.onSurface else Color.Transparent,
+                                        shape = CircleShape
+                                    )
+                                    .clickable { editColor = argb }
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = editName.isNotBlank(),
+                    onClick = {
+                        onUpdateTag(target.id, editName.trim(), editColor)
+                        editingTag = null
+                    }
+                ) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingTag = null }) { Text("取消") }
+            }
+        )
+    }
+
+    // Delete Tag Confirmation Dialog (synchronously cleans note associations!)
+    deletingTag?.let { target ->
+        val refCount = notes.count { target.id in it.tagIds }
+        AlertDialog(
+            onDismissRequest = { deletingTag = null },
+            title = { Text("删除标签「${target.name}」？") },
+            text = {
+                Text(
+                    if (refCount > 0) {
+                        "该标签当前关联了 $refCount 篇笔记，删除后将自动从所有关联笔记中移除此标签（笔记本身不会被删除）。"
+                    } else {
+                        "确定从全局标签库中移除此标签吗？"
+                    }
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onDeleteTag(target.id)
+                    deletingTag = null
+                }) {
+                    Text("确认删除", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingTag = null }) { Text("取消") }
+            }
+        )
+    }
+}

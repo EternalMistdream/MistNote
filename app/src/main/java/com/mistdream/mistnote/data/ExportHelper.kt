@@ -1,0 +1,362 @@
+package com.mistdream.mistnote.data
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.print.PrintAttributes
+import android.print.PrintManager
+import android.util.Base64
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.core.content.FileProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+
+object ExportHelper {
+
+    suspend fun writeMarkdownToUri(
+        context: Context,
+        uri: Uri,
+        title: String,
+        markdownBody: String
+    ): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val content = "# ${title.ifBlank { "未命名笔记" }}\n\n$markdownBody"
+            context.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use {
+                it.write(content)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    suspend fun writeHtmlToUri(
+        context: Context,
+        uri: Uri,
+        title: String,
+        markdownBody: String
+    ): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val html = buildStyledHtml(title, markdownBody)
+            context.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use {
+                it.write(html)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun shareMarkdownFile(context: Context, diskFile: File, title: String) {
+        if (!diskFile.exists()) return
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            diskFile
+        )
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/markdown"
+            putExtra(Intent.EXTRA_SUBJECT, title)
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(shareIntent, "分享 Markdown 笔记"))
+    }
+
+    fun printNoteAsPdf(context: Context, title: String, markdownBody: String) {
+        val html = buildStyledHtml(title, markdownBody)
+        val webView = WebView(context)
+        webView.settings.javaScriptEnabled = false
+        webView.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView, url: String?) {
+                val printManager = context.getSystemService(Context.PRINT_SERVICE) as? PrintManager ?: return
+                val jobName = "MistNote_${title.ifBlank { "Note" }}"
+                val adapter = view.createPrintDocumentAdapter(jobName)
+                printManager.print(
+                    jobName,
+                    adapter,
+                    PrintAttributes.Builder()
+                        .setMediaSize(PrintAttributes.MediaSize.ISO_A4)
+                        .build()
+                )
+            }
+        }
+        webView.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
+    }
+
+    fun buildStyledHtml(title: String, markdownBody: String): String {
+        val escapedTitle = escapeHtml(title.ifBlank { "未命名笔记" })
+        val bodyHtml = convertMarkdownToCleanHtml(markdownBody)
+        return """
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>$escapedTitle</title>
+<style>
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    max-width: 780px;
+    margin: 36px auto;
+    padding: 0 24px;
+    line-height: 1.75;
+    color: #1F2329;
+    background: #FFFFFF;
+  }
+  h1 { font-size: 2.0em; border-bottom: 1px solid #EAEEF4; padding-bottom: 0.3em; margin-top: 0.5em; }
+  h2 { font-size: 1.55em; border-bottom: 1px solid #F0F3F8; padding-bottom: 0.22em; margin-top: 1.4em; }
+  h3 { font-size: 1.28em; margin-top: 1.2em; }
+  code {
+    font-family: "JetBrains Mono", Consolas, monospace;
+    background: #F2F5FA;
+    padding: 2px 6px;
+    border-radius: 5px;
+    font-size: 0.9em;
+  }
+  pre {
+    background: #1E222A;
+    color: #E6EDF3;
+    padding: 16px;
+    border-radius: 12px;
+    overflow-x: auto;
+  }
+  pre code { background: transparent; color: inherit; padding: 0; }
+  blockquote {
+    margin: 16px 0;
+    padding: 10px 16px;
+    border-left: 4px solid #3B64B0;
+    background: #F5F8FF;
+    border-radius: 0 10px 10px 0;
+  }
+  mark { background: #FFE999; padding: 1px 4px; border-radius: 4px; }
+  table { border-collapse: collapse; width: 100%; margin: 16px 0; }
+  th, td { border: 1px solid #DCE2EC; padding: 9px 12px; }
+  th { background: #F4F7FC; font-weight: 600; }
+  .math-block {
+    margin: 18px 0;
+    padding: 14px 18px;
+    background: #F7F9FC;
+    border-radius: 12px;
+    text-align: center;
+    font-family: "Cambria Math", "Times New Roman", serif;
+    font-size: 1.18em;
+  }
+  .math-inline {
+    font-family: "Cambria Math", "Times New Roman", serif;
+    font-style: italic;
+    padding: 0 2px;
+  }
+  img { max-width: 100%; border-radius: 10px; margin: 12px 0; }
+  hr { border: none; border-top: 1px solid #E3E8F0; margin: 24px 0; }
+</style>
+</head>
+<body>
+<h1>$escapedTitle</h1>
+$bodyHtml
+</body>
+</html>
+        """.trimIndent()
+    }
+
+    private fun convertMarkdownToCleanHtml(md: String): String {
+        val lines = md.lines()
+        val sb = StringBuilder()
+        var i = 0
+        while (i < lines.size) {
+            val line = lines[i]
+            val trimmed = line.trim()
+            when {
+                trimmed.isEmpty() -> i++
+                trimmed == "---" || trimmed == "***" -> {
+                    sb.append("<hr/>\n")
+                    i++
+                }
+                trimmed == "[TOC]" -> {
+                    sb.append("<div style='padding:12px 16px;background:#F4F7FC;border-radius:10px;margin:12px 0;'><strong>目录</strong><ul>")
+                    lines.forEach { l ->
+                        val m = Regex("^(#{1,6})\\s+(.+)$").find(l.trim())
+                        if (m != null) {
+                            sb.append("<li>${escapeHtml(m.groupValues[2])}</li>")
+                        }
+                    }
+                    sb.append("</ul></div>\n")
+                    i++
+                }
+                trimmed.startsWith("```") -> {
+                    i++
+                    val codeLines = mutableListOf<String>()
+                    while (i < lines.size && !lines[i].trim().startsWith("```")) {
+                        codeLines.add(lines[i])
+                        i++
+                    }
+                    if (i < lines.size) i++
+                    sb.append("<pre><code>${escapeHtml(codeLines.joinToString("\n"))}</code></pre>\n")
+                }
+                trimmed.startsWith("$$") -> {
+                    val latex = if (trimmed.endsWith("$$") && trimmed.length > 4) {
+                        trimmed.removePrefix("$$").removeSuffix("$$").trim()
+                    } else {
+                        i++
+                        val mathLines = mutableListOf<String>()
+                        while (i < lines.size && !lines[i].trim().startsWith("$$")) {
+                            mathLines.add(lines[i])
+                            i++
+                        }
+                        mathLines.joinToString(" ")
+                    }
+                    i++
+                    sb.append("<div class='math-block'>${latexToReadableHtml(latex)}</div>\n")
+                }
+                trimmed.startsWith("#") -> {
+                    val m = Regex("^(#{1,6})\\s+(.+)$").find(trimmed)
+                    if (m != null) {
+                        val lv = m.groupValues[1].length
+                        sb.append("<h$lv>${formatInlineHtml(m.groupValues[2])}</h$lv>\n")
+                    } else {
+                        sb.append("<p>${formatInlineHtml(trimmed)}</p>\n")
+                    }
+                    i++
+                }
+                trimmed.startsWith("|") && i + 1 < lines.size && lines[i + 1].trim().startsWith("|") -> {
+                    val headers = trimmed.trim('|').split('|').map { it.trim() }
+                    i += 2 // skip separator
+                    sb.append("<table><thead><tr>")
+                    headers.forEach { sb.append("<th>${formatInlineHtml(it)}</th>") }
+                    sb.append("</tr></thead><tbody>")
+                    while (i < lines.size && lines[i].trim().startsWith("|")) {
+                        val cells = lines[i].trim().trim('|').split('|').map { it.trim() }
+                        sb.append("<tr>")
+                        cells.forEach { sb.append("<td>${formatInlineHtml(it)}</td>") }
+                        sb.append("</tr>")
+                        i++
+                    }
+                    sb.append("</tbody></table>\n")
+                }
+                trimmed.startsWith(">") -> {
+                    val quoteLines = mutableListOf<String>()
+                    while (i < lines.size && lines[i].trim().startsWith(">")) {
+                        quoteLines.add(lines[i].trim().removePrefix(">").trim())
+                        i++
+                    }
+                    sb.append("<blockquote>${quoteLines.joinToString("<br/>") { formatInlineHtml(it) }}</blockquote>\n")
+                }
+                trimmed.startsWith("- ") || trimmed.startsWith("* ") -> {
+                    sb.append("<ul>")
+                    while (i < lines.size && (lines[i].trim().startsWith("- ") || lines[i].trim().startsWith("* "))) {
+                        val content = lines[i].trim().drop(2)
+                        val rendered = when {
+                            content.startsWith("[x] ", ignoreCase = true) -> "&#9745; " + formatInlineHtml(content.drop(4))
+                            content.startsWith("[ ] ") -> "&#9744; " + formatInlineHtml(content.drop(4))
+                            else -> formatInlineHtml(content)
+                        }
+                        sb.append("<li>$rendered</li>")
+                        i++
+                    }
+                    sb.append("</ul>\n")
+                }
+                Regex("^\\d+\\.\\s+.+").matches(trimmed) -> {
+                    sb.append("<ol>")
+                    while (i < lines.size && Regex("^\\d+\\.\\s+.+").matches(lines[i].trim())) {
+                        val content = lines[i].trim().replaceFirst(Regex("^\\d+\\.\\s+"), "")
+                        sb.append("<li>${formatInlineHtml(content)}</li>")
+                        i++
+                    }
+                    sb.append("</ol>\n")
+                }
+                trimmed.startsWith("![") && trimmed.contains("](") && trimmed.endsWith(")") -> {
+                    val alt = trimmed.substringAfter("![").substringBefore("](")
+                    val path = trimmed.substringAfter("](").substringBeforeLast(")")
+                    val src = encodeLocalImageIfPossible(path)
+                    sb.append("<figure><img src='$src' alt='${escapeHtml(alt)}'/><figcaption style='color:#667085;font-size:0.9em;'>${escapeHtml(alt)}</figcaption></figure>\n")
+                    i++
+                }
+                else -> {
+                    sb.append("<p>${formatInlineHtml(trimmed)}</p>\n")
+                    i++
+                }
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun encodeLocalImageIfPossible(path: String): String {
+        val file = File(path)
+        if (!file.exists() || file.length() > 6 * 1024 * 1024) return escapeHtml(path)
+        return try {
+            val b64 = Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
+            val mime = if (path.endsWith(".png", true)) "image/png" else "image/jpeg"
+            "data:$mime;base64,$b64"
+        } catch (_: Exception) {
+            escapeHtml(path)
+        }
+    }
+
+    private fun formatInlineHtml(text: String): String {
+        var s = escapeHtml(text)
+        s = s.replace(Regex("\\$(.+?)\\$")) { "<span class='math-inline'>${latexToReadableHtml(it.groupValues[1])}</span>" }
+        s = s.replace(Regex("`([^`]+)`"), "<code>$1</code>")
+        s = s.replace(Regex("\\*\\*([^*]+)\\*\\*"), "<strong>$1</strong>")
+        s = s.replace(Regex("\\*([^*]+)\\*"), "<em>$1</em>")
+        s = s.replace(Regex("~~([^~]+)~~"), "<del>$1</del>")
+        s = s.replace(Regex("==([^=]+)=="), "<mark>$1</mark>")
+        s = s.replace(Regex("\\[([^]]+)]\\(([^)]+)\\)"), "<a href='$2'>$1</a>")
+        return s
+    }
+
+    private fun latexToReadableHtml(latex: String): String {
+        return escapeHtml(latex)
+            .replace("\\implies", "&#10233;")
+            .replace("\\impliedby", "&#10232;")
+            .replace("\\iff", "&#10234;")
+            .replace("\\Longrightarrow", "&#10233;")
+            .replace("\\Longleftrightarrow", "&#10234;")
+            .replace("\\longrightarrow", "&xrarr;")
+            .replace("\\longleftarrow", "&xlarr;")
+            .replace("\\rightleftharpoons", "&#8652;")
+            .replace("\\therefore", "&there4;")
+            .replace("\\because", "&#8757;")
+            .replace("\\int", "&int;")
+            .replace("\\sum", "&sum;")
+            .replace("\\prod", "&prod;")
+            .replace("\\infty", "&infin;")
+            .replace("\\pi", "&pi;")
+            .replace("\\theta", "&theta;")
+            .replace("\\alpha", "&alpha;")
+            .replace("\\beta", "&beta;")
+            .replace("\\gamma", "&gamma;")
+            .replace("\\Delta", "&Delta;")
+            .replace("\\le", "&le;")
+            .replace("\\leq", "&le;")
+            .replace("\\ge", "&ge;")
+            .replace("\\geq", "&ge;")
+            .replace("\\neq", "&ne;")
+            .replace("\\approx", "&asymp;")
+            .replace("\\equiv", "&equiv;")
+            .replace("\\in", "&isin;")
+            .replace("\\notin", "&notin;")
+            .replace("\\subseteq", "&sube;")
+            .replace("\\forall", "&forall;")
+            .replace("\\exists", "&exist;")
+            .replace("\\Rightarrow", "&rArr;")
+            .replace("\\Leftrightarrow", "&hArr;")
+            .replace("\\to", "&rarr;")
+            .replace("\\rightarrow", "&rarr;")
+            .replace("\\times", "&times;")
+            .replace("\\div", "&divide;")
+            .replace("\\pm", "&plusmn;")
+            .replace(Regex("\\\\xrightarrow\\{([^{}]+)\\}"), "&mdash;[$1]&rarr;")
+            .replace(Regex("\\\\frac\\{([^{}]+)\\}\\{([^{}]+)\\}"), "($1)/($2)")
+            .replace(Regex("\\\\sqrt\\{([^{}]+)\\}"), "&radic;($1)")
+            .replace(Regex("\\^\\{([^{}]+)\\}"), "<sup>$1</sup>")
+            .replace(Regex("_\\{([^{}]+)\\}"), "<sub>$1</sub>")
+    }
+
+    private fun escapeHtml(raw: String): String =
+        raw.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", "&quot;")
+}

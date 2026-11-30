@@ -1,0 +1,3086 @@
+package com.mistdream.mistnote.ui.editor
+
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.view.inputmethod.InputMethodManager
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import com.mistdream.mistnote.data.ExportHelper
+import com.mistdream.mistnote.data.MistNoteRepository
+import com.mistdream.mistnote.data.NoteMeta
+import com.mistdream.mistnote.data.NoteSnapshot
+import com.mistdream.mistnote.data.NoteTag
+import com.mistdream.mistnote.data.NoteViewMode
+import com.mistdream.mistnote.data.Notebook
+import com.mistdream.mistnote.markdown.AlertKind
+import com.mistdream.mistnote.markdown.BlockEnterController
+import com.mistdream.mistnote.markdown.CodeSyntaxHighlighter
+import com.mistdream.mistnote.markdown.EditorBlock
+import com.mistdream.mistnote.markdown.ListKind
+import com.mistdream.mistnote.markdown.MarkdownCodec
+import com.mistdream.mistnote.markdown.RenderedInlineMarkdownCellText
+import com.mistdream.mistnote.markdown.RenderedInlineMarkdownText
+import com.mistdream.mistnote.markdown.TableAlign
+import com.mistdream.mistnote.markdown.TyporaLiveVisualTransformation
+import com.mistdream.mistnote.markdown.editableTextOrNull
+import com.mistdream.mistnote.markdown.findInlineMathAtCursor
+import com.mistdream.mistnote.markdown.luminanceApprox
+import com.mistdream.mistnote.markdown.withUpdatedText
+import com.mistdream.mistnote.math.DesmosMathBottomSheet
+import com.mistdream.mistnote.math.LatexCodec
+import com.mistdream.mistnote.math.MathFormulaCanvas
+import com.mistdream.mistnote.ui.components.FloatingToastEvent
+import com.mistdream.mistnote.ui.components.PhysicsBottomDrawer
+import com.mistdream.mistnote.ui.components.TopFloatingPillToast
+import com.mistdream.mistnote.ui.icons.MistIcons
+import com.mistdream.mistnote.ui.theme.MistMotion
+import com.mistdream.mistnote.ui.theme.horizontalEdgeFade
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private data class DocHistoryEntry(
+    val title: String,
+    val markdown: String
+)
+
+private class ActiveFieldValueHolder {
+    var value: TextFieldValue = TextFieldValue("")
+}
+
+@Stable
+private class EditorBlockCallbacks(
+    val onEnterEditFromReadOnly: (blockId: String) -> Unit,
+    val onConsumePendingFocus: (blockId: String) -> Unit,
+    val onFocusBlockAt: (blockId: String, cursorIndex: Int) -> Unit,
+    val onEnterPressed: (blockId: String, nlIdx: Int, before: String, after: String) -> Unit,
+    val onTextFieldValueChanged: (blockId: String, tfv: TextFieldValue) -> Unit,
+    val onBackspaceAtStart: (blockId: String) -> Unit,
+    val onUpdateBlockDirect: (blockId: String, updated: EditorBlock) -> Unit,
+    val onToggleTaskChecked: (blockId: String, checked: Boolean) -> Unit,
+    val onDeleteBlock: (blockId: String) -> Unit,
+    val onOpenDisplayMathEditor: (blockId: String, currentLatex: String) -> Unit,
+    val onOpenInlineMathEditor: (blockId: String, range: IntRange, latex: String) -> Unit,
+    val onSelectTable: (blockId: String) -> Unit,
+    val onJumpToHeading: (targetBlockId: String) -> Unit,
+    val onPreviewImage: (path: String) -> Unit,
+    val onCopyCode: (code: String) -> Unit
+)
+
+private sealed interface MathEditRequest {
+    data class NewFormula(val preferBlock: Boolean) : MathEditRequest
+    data class EditDisplayBlock(val blockId: String, val currentLatex: String) : MathEditRequest
+    data class EditInlineSpan(val blockId: String, val range: IntRange, val currentLatex: String) : MathEditRequest
+}
+
+/**
+ * Refactored Note Detail Page with Strict Read-Only ↔ Edit Mode State Machine:
+ * 1. Opens in READ_ONLY mode by default: hides keyboard, cursor, floating island, and edit buttons;
+ *    shows ONLY a semi-transparent floating Back button in the Top-Right corner.
+ * 2. Switches to EDIT mode ONLY via intentional Double-Tap inside the note body content region.
+ * 3. Prohibits exiting the note directly from EDIT mode:
+ *    - Clicking "完成" saves draft -> baseline and returns to READ_ONLY mode.
+ *    - System Back in EDIT mode intercepts exit: if clean, returns to READ_ONLY; if dirty, prompts
+ *      MD3 dialog ("保存并退出编辑" / "放弃更改" / "取消").
+ */
+@Composable
+fun TyporaEditorScreen(
+    noteMeta: NoteMeta,
+    initialMarkdown: String,
+    notebooks: List<Notebook>,
+    globalTags: List<NoteTag>,
+    hasGlobalBackground: Boolean,
+    autoContinueListOnEnter: Boolean,
+    repository: MistNoteRepository,
+    onEditorActivityStateChange: (Boolean) -> Unit,
+    onRequestCropInlineImage: (sourceUri: Uri, onCroppedPathReady: (String) -> Unit) -> Unit,
+    onCreateGlobalTag: (name: String, colorArgb: Long) -> NoteTag?,
+    onCommitSaveSnapshot: (NoteSnapshot) -> Unit,
+    onDeleteNote: () -> Unit,
+    onExitReadModeToShelf: () -> Unit
+) {
+    val context = LocalContext.current
+    val hostView = LocalView.current
+    val scope = rememberCoroutineScope()
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val haptic = LocalHapticFeedback.current
+    val listState = rememberLazyListState()
+
+    fun dismissSoftKeyboardForOverlay() {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+        context.getSystemService(InputMethodManager::class.java)
+            ?.hideSoftInputFromWindow(hostView.windowToken, 0)
+    }
+
+    var topToastEvent by remember { mutableStateOf<FloatingToastEvent?>(null) }
+    var toastSeq by remember { mutableLongStateOf(0L) }
+    fun showInsertToast(message: String) {
+        topToastEvent = FloatingToastEvent(++toastSeq, message)
+    }
+
+    // --- Core Read-Only vs Edit Mode State Machine ---
+    var viewMode by remember(noteMeta.id) { mutableStateOf(NoteViewMode.READ_ONLY) }
+    val isEditMode = viewMode == NoteViewMode.EDIT
+
+    var baselineSnapshot by remember(noteMeta.id) {
+        mutableStateOf(
+            NoteSnapshot(
+                title = noteMeta.title,
+                markdownBody = initialMarkdown,
+                notebookId = noteMeta.notebookId,
+                tagIds = noteMeta.tagIds
+            )
+        )
+    }
+
+    var title by remember(noteMeta.id) { mutableStateOf(noteMeta.title) }
+    var currentNotebookId by remember(noteMeta.id) { mutableStateOf(noteMeta.notebookId) }
+    val currentTagIds = remember(noteMeta.id) {
+        mutableStateListOf<String>().apply { addAll(noteMeta.tagIds) }
+    }
+    val blocks = remember(noteMeta.id) {
+        mutableStateListOf<EditorBlock>().apply { addAll(MarkdownCodec.parse(initialMarkdown)) }
+    }
+
+    var isSourceMode by remember { mutableStateOf(false) }
+    var sourceCodeText by remember { mutableStateOf(initialMarkdown) }
+
+    // Focus & Cursor Tracking (non-State holder for live TextFieldValue so typing/cursor moves
+    // NEVER trigger full-screen TyporaEditorScreen recompositions!)
+    var focusedBlockId by remember { mutableStateOf<String?>(null) }
+    val activeFieldHolder = remember { ActiveFieldValueHolder() }
+    var pendingFocusBlockId by remember { mutableStateOf<String?>(null) }
+    var pendingCursorPosition by remember { mutableStateOf<Int?>(null) }
+    var focusRequestNonce by remember { mutableLongStateOf(0L) }
+    var activeTableBlockId by remember { mutableStateOf<String?>(null) }
+
+    fun requestBlockFocus(blockId: String, cursorPos: Int) {
+        val txt = blocks.find { it.id == blockId }?.editableTextOrNull().orEmpty()
+        val safeCursor = cursorPos.coerceIn(0, txt.length)
+        activeFieldHolder.value = TextFieldValue(txt, TextRange(safeCursor))
+        focusedBlockId = blockId
+        pendingFocusBlockId = blockId
+        pendingCursorPosition = safeCursor
+        focusRequestNonce++
+    }
+
+    // Sub-islands & Drawers
+    var showHeadingBar by remember { mutableStateOf(false) }
+    var showFormatBar by remember { mutableStateOf(false) }
+    var showInsertSheet by remember { mutableStateOf(false) }
+    var showTagPickerDrawer by remember { mutableStateOf(false) }
+    var showTopMoreMenu by remember { mutableStateOf(false) }
+    var showOutlineSheet by remember { mutableStateOf(false) }
+    var showNotebookSwitchDialog by remember { mutableStateOf(false) }
+    var showTableWizardDialog by remember { mutableStateOf(false) }
+    var showLinkDialog by remember { mutableStateOf(false) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showUnsavedExitDialog by remember { mutableStateOf(false) }
+    var showFindReplaceBar by remember { mutableStateOf(false) }
+    var showWordStatsDialog by remember { mutableStateOf(false) }
+    var findQuery by remember { mutableStateOf("") }
+    var replaceQuery by remember { mutableStateOf("") }
+    var mathEditRequest by remember { mutableStateOf<MathEditRequest?>(null) }
+    var previewImagePath by remember { mutableStateOf<String?>(null) }
+
+    // Notify LTPO FrameRate Guard whenever scrolling, editing, or drawer is active
+    LaunchedEffect(
+        isEditMode,
+        listState.isScrollInProgress,
+        showInsertSheet,
+        showTagPickerDrawer,
+        mathEditRequest != null,
+        showOutlineSheet
+    ) {
+        onEditorActivityStateChange(
+            isEditMode || listState.isScrollInProgress || showInsertSheet ||
+                showTagPickerDrawer || mathEditRequest != null || showOutlineSheet
+        )
+    }
+
+    // Enforce pure Read-Only cleanup whenever entering READ_ONLY mode
+    LaunchedEffect(viewMode) {
+        if (viewMode == NoteViewMode.READ_ONLY) {
+            focusedBlockId = null
+            pendingFocusBlockId = null
+            pendingCursorPosition = null
+            activeTableBlockId = null
+            showHeadingBar = false
+            showFormatBar = false
+            showFindReplaceBar = false
+            isSourceMode = false
+            dismissSoftKeyboardForOverlay()
+        }
+    }
+
+    // Automatically dismiss IME & floating keyboard window when bottom formula/insert/tag/outline drawers open
+    LaunchedEffect(mathEditRequest != null, showInsertSheet, showTagPickerDrawer, showOutlineSheet) {
+        if (mathEditRequest != null || showInsertSheet || showTagPickerDrawer || showOutlineSheet) {
+            dismissSoftKeyboardForOverlay()
+        }
+    }
+
+    // Undo / Redo Stacks (for active edit session)
+    val undoStack = remember { mutableStateListOf<DocHistoryEntry>() }
+    val redoStack = remember { mutableStateListOf<DocHistoryEntry>() }
+
+    fun currentSerializedMarkdown(): String =
+        if (isSourceMode) sourceCodeText else MarkdownCodec.serialize(blocks)
+
+    fun buildCurrentDraftSnapshot(): NoteSnapshot = NoteSnapshot(
+        title = title,
+        markdownBody = currentSerializedMarkdown(),
+        notebookId = currentNotebookId,
+        tagIds = currentTagIds.toList()
+    )
+
+    fun pushUndoSnapshot() {
+        val snap = DocHistoryEntry(title, currentSerializedMarkdown())
+        if (undoStack.lastOrNull() != snap) {
+            undoStack.add(snap)
+            if (undoStack.size > 50) undoStack.removeAt(0)
+            redoStack.clear()
+        }
+    }
+
+    fun commitDraftAndExitToReadMode() {
+        if (isSourceMode) {
+            blocks.clear()
+            blocks.addAll(MarkdownCodec.parse(sourceCodeText))
+            isSourceMode = false
+        }
+        val committed = buildCurrentDraftSnapshot()
+        onCommitSaveSnapshot(committed)
+        baselineSnapshot = committed
+        undoStack.clear()
+        redoStack.clear()
+        viewMode = NoteViewMode.READ_ONLY
+    }
+
+    fun discardDraftAndExitToReadMode() {
+        title = baselineSnapshot.title
+        currentNotebookId = baselineSnapshot.notebookId
+        currentTagIds.clear()
+        currentTagIds.addAll(baselineSnapshot.tagIds)
+        sourceCodeText = baselineSnapshot.markdownBody
+        blocks.clear()
+        blocks.addAll(MarkdownCodec.parse(baselineSnapshot.markdownBody))
+        isSourceMode = false
+        undoStack.clear()
+        redoStack.clear()
+        viewMode = NoteViewMode.READ_ONLY
+    }
+
+    fun enterEditModeAtBlock(targetBlockId: String?) {
+        if (viewMode == NoteViewMode.EDIT) return
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        viewMode = NoteViewMode.EDIT
+        val resolvedTarget = targetBlockId?.let { id -> blocks.find { it.id == id && it.editableTextOrNull() != null } }
+            ?: blocks.firstOrNull { it.editableTextOrNull() != null }
+        if (resolvedTarget != null) {
+            val txt = resolvedTarget.editableTextOrNull().orEmpty()
+            requestBlockFocus(resolvedTarget.id, txt.length)
+        }
+    }
+
+    // --- System Back Interception Rules ---
+    // Rule A: In READ_ONLY mode, system back exits note to shelf.
+    BackHandler(enabled = viewMode == NoteViewMode.READ_ONLY) {
+        onExitReadModeToShelf()
+    }
+
+    // Rule B: In EDIT mode, NEVER exit note directly! Switch to READ_ONLY or ask to save if dirty.
+    BackHandler(enabled = viewMode == NoteViewMode.EDIT) {
+        when {
+            showHeadingBar || showFormatBar -> {
+                showHeadingBar = false
+                showFormatBar = false
+            }
+            else -> {
+                val draft = buildCurrentDraftSnapshot()
+                if (draft != baselineSnapshot) {
+                    showUnsavedExitDialog = true
+                } else {
+                    viewMode = NoteViewMode.READ_ONLY
+                }
+            }
+        }
+    }
+
+    // --- Media Launchers (ALL routed through UniversalImageCropperOverlay!) ---
+    fun insertBlockAfterFocused(newBlock: EditorBlock, focusNextParagraph: Boolean = false) {
+        pushUndoSnapshot()
+        val idx = blocks.indexOfFirst { it.id == focusedBlockId }.let { if (it >= 0) it else blocks.lastIndex }
+        val insertPos = (idx + 1).coerceAtLeast(0)
+        blocks.add(insertPos, newBlock)
+        if (focusNextParagraph) {
+            val trail = EditorBlock.Paragraph()
+            blocks.add(insertPos + 1, trail)
+            requestBlockFocus(trail.id, 0)
+        }
+    }
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            onRequestCropInlineImage(uri) { croppedPath ->
+                insertBlockAfterFocused(EditorBlock.Image(alt = "图片", uriOrPath = croppedPath), focusNextParagraph = true)
+                showInsertToast("已插入图片")
+            }
+        }
+    }
+
+    var pendingCameraTempUri by remember { mutableStateOf<Uri?>(null) }
+    val takePictureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        val camUri = pendingCameraTempUri
+        if (success && camUri != null) {
+            onRequestCropInlineImage(camUri) { croppedPath ->
+                insertBlockAfterFocused(EditorBlock.Image(alt = "拍摄图片", uriOrPath = croppedPath), focusNextParagraph = true)
+                showInsertToast("已插入拍摄图片")
+            }
+        }
+    }
+
+    fun launchCameraWithTempUri() {
+        val tempFile = repository.createCameraTempFile()
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", tempFile)
+        pendingCameraTempUri = uri
+        takePictureLauncher.launch(uri)
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            launchCameraWithTempUri()
+        } else {
+            showInsertToast("未授予相机权限")
+        }
+    }
+
+    val exportMdLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/markdown")
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val ok = ExportHelper.writeMarkdownToUri(context, uri, title, currentSerializedMarkdown())
+                showInsertToast(if (ok) "已导出 .md 文件" else "导出失败")
+            }
+        }
+    }
+
+    val exportHtmlLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/html")
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val ok = ExportHelper.writeHtmlToUri(context, uri, title, currentSerializedMarkdown())
+                showInsertToast(if (ok) "已导出 HTML 文档" else "导出失败")
+            }
+        }
+    }
+
+    fun applyInlineWrap(prefix: String, suffix: String, placeholderWord: String) {
+        if (!isEditMode || isSourceMode) return
+        val targetIdx = blocks.indexOfFirst { it.id == focusedBlockId }.takeIf { it >= 0 }
+            ?: blocks.indexOfLast { it.editableTextOrNull() != null }.takeIf { it >= 0 }
+            ?: return
+
+        pushUndoSnapshot()
+        val blk = blocks[targetIdx]
+        val raw = if (blk.id == focusedBlockId) activeFieldHolder.value.text else blk.editableTextOrNull().orEmpty()
+        val sel = if (blk.id == focusedBlockId) activeFieldHolder.value.selection else TextRange(raw.length)
+        val minSel = minOf(sel.start, sel.end).coerceIn(0, raw.length)
+        val maxSel = maxOf(sel.start, sel.end).coerceIn(0, raw.length)
+
+        val selectedSub = if (minSel < maxSel) raw.substring(minSel, maxSel) else placeholderWord
+        val updatedText = raw.substring(0, minSel) + prefix + selectedSub + suffix + raw.substring(maxSel)
+        val newCursor = minSel + prefix.length + selectedSub.length
+
+        blocks[targetIdx] = blk.withUpdatedText(updatedText)
+        focusedBlockId = blk.id
+        activeFieldHolder.value = TextFieldValue(updatedText, TextRange(minSel + prefix.length, newCursor))
+        pendingFocusBlockId = blk.id
+        pendingCursorPosition = newCursor
+        focusRequestNonce++
+    }
+
+    fun convertFocusedBlockStructural(converter: (String) -> EditorBlock) {
+        if (!isEditMode || isSourceMode) return
+        pushUndoSnapshot()
+        val idx = blocks.indexOfFirst { it.id == focusedBlockId }.takeIf { it >= 0 } ?: blocks.lastIndex
+        val current = blocks.getOrNull(idx)
+        val existingText = current?.editableTextOrNull()
+        if (current != null && existingText != null) {
+            val converted = converter(existingText)
+            blocks[idx] = converted
+            requestBlockFocus(converted.id, existingText.length)
+        } else {
+            val created = converter("")
+            insertBlockAfterFocused(created)
+            requestBlockFocus(created.id, 0)
+        }
+    }
+
+    val currentNotebook = notebooks.find { it.id == currentNotebookId } ?: notebooks.firstOrNull()
+
+    // Debounced word count via snapshotFlow: avoids synchronous full-document Markdown serialization
+    // on every keystroke or focus change!
+    var liveWordCount by remember(noteMeta.id) {
+        mutableIntStateOf(MistNoteRepository.computeWordCount(noteMeta.title, initialMarkdown))
+    }
+    LaunchedEffect(noteMeta.id) {
+        snapshotFlow {
+            Triple(title, isSourceMode, if (isSourceMode) sourceCodeText else blocks.toList())
+        }.collectLatest { (t, srcMode, content) ->
+            delay(220L)
+            val md = if (srcMode) content as String else MarkdownCodec.serialize(blocks)
+            liveWordCount = MistNoteRepository.computeWordCount(t, md)
+        }
+    }
+
+    val formattedDate = remember(noteMeta.updatedAt) {
+        SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.getDefault()).format(Date(noteMeta.updatedAt))
+    }
+
+    // Derived lightweight snapshots so unfocused blocks NEVER subscribe to the entire SnapshotStateList
+    val tocHeadings by remember { derivedStateOf { blocks.filterIsInstance<EditorBlock.Heading>() } }
+    val isSingleBlock by remember { derivedStateOf { blocks.size == 1 } }
+    val focusedBlockObj by remember { derivedStateOf { blocks.find { it.id == focusedBlockId } } }
+    val activeHeadingLv = (focusedBlockObj as? EditorBlock.Heading)?.level
+    val isBulletFocused = (focusedBlockObj as? EditorBlock.ListItem)?.kind == ListKind.BULLET
+    val isTaskFocused = (focusedBlockObj as? EditorBlock.ListItem)?.kind == ListKind.TASK
+    val isQuoteFocused = focusedBlockObj is EditorBlock.Quote
+
+    // Remembered @Stable callback dispatcher so every LazyColumn item keeps stable references across focus switches!
+    val blockCallbacks = remember(noteMeta.id, autoContinueListOnEnter) {
+        EditorBlockCallbacks(
+            onEnterEditFromReadOnly = { blockId -> enterEditModeAtBlock(blockId) },
+            onConsumePendingFocus = { blockId ->
+                if (pendingFocusBlockId == blockId) {
+                    pendingFocusBlockId = null
+                    pendingCursorPosition = null
+                }
+            },
+            onFocusBlockAt = { blockId, cursorIndex ->
+                if (viewMode == NoteViewMode.EDIT) {
+                    activeTableBlockId = null
+                    requestBlockFocus(blockId, cursorIndex)
+                }
+            },
+            onEnterPressed = { blockId, nlIdx, before, after ->
+                val liveIdx = blocks.indexOfFirst { it.id == blockId }
+                if (liveIdx < 0 || focusedBlockId != blockId) return@EditorBlockCallbacks
+                pushUndoSnapshot()
+                val res = BlockEnterController.applyEnter(
+                    currentBlocks = blocks,
+                    index = liveIdx,
+                    nlIdx = nlIdx,
+                    before = before,
+                    after = after,
+                    autoContinueListOnEnter = autoContinueListOnEnter
+                )
+                blocks.clear()
+                blocks.addAll(res.blocks)
+                requestBlockFocus(res.focusBlockId, res.cursorIndex)
+            },
+            onTextFieldValueChanged = { blockId, tfv ->
+                activeFieldHolder.value = tfv
+                val liveIdx = blocks.indexOfFirst { it.id == blockId }
+                if (liveIdx >= 0) {
+                    handleLiveBlockTextUpdate(
+                        index = liveIdx,
+                        block = blocks[liveIdx],
+                        tfv = tfv,
+                        blocks = blocks,
+                        pushUndo = ::pushUndoSnapshot,
+                        onFocusTarget = ::requestBlockFocus,
+                        onTriggerDisplayMath = { mathBlockId ->
+                            mathEditRequest = MathEditRequest.EditDisplayBlock(mathBlockId, "")
+                        }
+                    )
+                }
+            },
+            onBackspaceAtStart = { blockId ->
+                val liveIdx = blocks.indexOfFirst { it.id == blockId }
+                if (liveIdx >= 0) {
+                    handleBackspaceAtStart(
+                        index = liveIdx,
+                        block = blocks[liveIdx],
+                        blocks = blocks,
+                        pushUndo = ::pushUndoSnapshot,
+                        onFocusTarget = ::requestBlockFocus
+                    )
+                }
+            },
+            onUpdateBlockDirect = { blockId, updated ->
+                if (viewMode == NoteViewMode.EDIT) {
+                    pushUndoSnapshot()
+                    val liveIdx = blocks.indexOfFirst { it.id == blockId }
+                    if (liveIdx in blocks.indices) blocks[liveIdx] = updated
+                }
+            },
+            onToggleTaskChecked = { blockId, checked ->
+                val liveIdx = blocks.indexOfFirst { it.id == blockId }
+                val li = blocks.getOrNull(liveIdx) as? EditorBlock.ListItem
+                if (li != null && li.kind == ListKind.TASK) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    if (viewMode == NoteViewMode.EDIT) {
+                        pushUndoSnapshot()
+                        blocks[liveIdx] = li.copy(checked = checked)
+                    } else {
+                        blocks[liveIdx] = li.copy(checked = checked)
+                        val committed = buildCurrentDraftSnapshot()
+                        onCommitSaveSnapshot(committed)
+                        baselineSnapshot = committed
+                    }
+                }
+            },
+            onDeleteBlock = { blockId ->
+                if (viewMode == NoteViewMode.EDIT) {
+                    pushUndoSnapshot()
+                    val liveIdx = blocks.indexOfFirst { it.id == blockId }
+                    if (blocks.size > 1 && liveIdx in blocks.indices) {
+                        blocks.removeAt(liveIdx)
+                    } else if (liveIdx in blocks.indices) {
+                        blocks[liveIdx] = EditorBlock.Paragraph()
+                    }
+                }
+            },
+            onOpenDisplayMathEditor = { blockId, currentLatex ->
+                if (viewMode == NoteViewMode.EDIT) {
+                    mathEditRequest = MathEditRequest.EditDisplayBlock(blockId, currentLatex)
+                }
+            },
+            onOpenInlineMathEditor = { blockId, range, latex ->
+                if (viewMode == NoteViewMode.EDIT) {
+                    mathEditRequest = MathEditRequest.EditInlineSpan(blockId, range, latex)
+                }
+            },
+            onSelectTable = { blockId ->
+                if (viewMode == NoteViewMode.EDIT) activeTableBlockId = blockId
+            },
+            onJumpToHeading = { targetBlockId ->
+                val targetIdx = blocks.indexOfFirst { it.id == targetBlockId }
+                if (targetIdx >= 0) {
+                    scope.launch { listState.animateScrollToItem(targetIdx + 1) }
+                }
+            },
+            onPreviewImage = { path -> previewImagePath = path },
+            onCopyCode = { code ->
+                context.getSystemService(ClipboardManager::class.java)
+                    ?.setPrimaryClip(ClipData.newPlainText("Code", code))
+                showInsertToast("代码已复制")
+            }
+        )
+    }
+
+    // Smooth synchronized contentPadding transition between EDIT and READ_ONLY modes
+    val animatedContentTopPadding by animateDpAsState(
+        targetValue = if (isEditMode) 74.dp else 66.dp,
+        animationSpec = MistMotion.smoothSpring(),
+        label = "editorContentTopPadding"
+    )
+    val animatedContentBottomPadding by animateDpAsState(
+        targetValue = if (isEditMode) 180.dp else 72.dp,
+        animationSpec = MistMotion.smoothSpring(),
+        label = "editorContentBottomPadding"
+    )
+    val editorScrollScrimProgress by remember {
+        derivedStateOf {
+            if (listState.firstVisibleItemIndex > 0) {
+                1f
+            } else {
+                (listState.firstVisibleItemScrollOffset / 96f).coerceIn(0f, 1f)
+            }
+        }
+    }
+    val animatedEditorTopMaskAlpha by animateFloatAsState(
+        targetValue = if (isSourceMode && isEditMode) 0.90f else editorScrollScrimProgress * 0.88f,
+        animationSpec = MistMotion.snappySpring(),
+        label = "editorTopMaskAlpha"
+    )
+
+    Scaffold(
+        containerColor = if (hasGlobalBackground) Color.Transparent else MaterialTheme.colorScheme.background
+    ) { innerPadding ->
+        val statusBarTop = innerPadding.calculateTopPadding()
+        val navBarBottom = innerPadding.calculateBottomPadding()
+        Box(
+            modifier = Modifier.fillMaxSize()
+        ) {
+            if (animatedEditorTopMaskAlpha > 0.01f) {
+                val maskColor = lerp(
+                    MaterialTheme.colorScheme.background,
+                    MaterialTheme.colorScheme.surfaceContainer,
+                    0.75f
+                )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .zIndex(15f)
+                        .fillMaxWidth()
+                        .height(statusBarTop + 86.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                0.00f to maskColor.copy(alpha = animatedEditorTopMaskAlpha),
+                                0.58f to maskColor.copy(alpha = animatedEditorTopMaskAlpha * 0.82f),
+                                0.82f to maskColor.copy(alpha = animatedEditorTopMaskAlpha * 0.36f),
+                                1.00f to Color.Transparent
+                            )
+                        )
+                )
+            }
+            AnimatedContent(
+                targetState = isSourceMode && isEditMode,
+                transitionSpec = { fadeIn() togetherWith fadeOut() },
+                label = "editorModeSwitch"
+            ) { sourceActive ->
+                if (sourceActive) {
+                    val isDark = MaterialTheme.colorScheme.background.luminanceApprox() < 0.35f
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .statusBarsPadding()
+                            .padding(top = 74.dp, start = 20.dp, end = 20.dp)
+                            .imePadding()
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier.padding(bottom = 10.dp)
+                        ) {
+                            Text(
+                                text = "Markdown 源码模式 · 点击右上角「完成」保存并回到阅读视图",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                            )
+                        }
+                        BasicTextField(
+                            value = sourceCodeText,
+                            onValueChange = { sourceCodeText = it },
+                            textStyle = TextStyle(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 15.sp,
+                                lineHeight = 23.sp,
+                                color = MaterialTheme.colorScheme.onSurface
+                            ),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            visualTransformation = remember(isDark) { CodeSyntaxHighlighter.visualTransformation(isDark) },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(bottom = 84.dp)
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        contentPadding = PaddingValues(
+                            start = 22.dp,
+                            end = 22.dp,
+                            top = statusBarTop + animatedContentTopPadding,
+                            bottom = navBarBottom + animatedContentBottomPadding
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .imePadding()
+                    ) {
+                        // Header Metadata + Multi-Tags + Note Title
+                        item(key = "header_meta_and_title") {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(bottom = 8.dp)
+                                ) {
+                                    Text(
+                                        text = formattedDate,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        text = "  |  ",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.outlineVariant
+                                    )
+                                    Surface(
+                                        onClick = { if (isEditMode) showNotebookSwitchDialog = true },
+                                        enabled = isEditMode,
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f)
+                                    ) {
+                                        Text(
+                                            text = currentNotebook?.name ?: "默认分册",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = "  ·  $liveWordCount 字",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = if (isEditMode) Modifier.clickable { showWordStatsDialog = true } else Modifier
+                                    )
+                                }
+
+                                // Multi-Tag Bar with Drag-and-Drop Reordering
+                                NoteTagReorderBar(
+                                    boundTagIds = currentTagIds,
+                                    globalTags = globalTags,
+                                    isEditMode = isEditMode,
+                                    onUpdateOrderedTagIds = { reordered ->
+                                        currentTagIds.clear()
+                                        currentTagIds.addAll(reordered)
+                                    },
+                                    onOpenTagPicker = { showTagPickerDrawer = true },
+                                    modifier = Modifier.padding(bottom = 10.dp)
+                                )
+
+                                AnimatedVisibility(
+                                    visible = showFindReplaceBar && isEditMode,
+                                    enter = expandVertically() + fadeIn(),
+                                    exit = shrinkVertically() + fadeOut()
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(bottom = 12.dp)
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                OutlinedTextField(
+                                                    value = findQuery,
+                                                    onValueChange = { findQuery = it },
+                                                    placeholder = { Text("查找内容…") },
+                                                    singleLine = true,
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                IconButton(onClick = { showFindReplaceBar = false }) {
+                                                    Icon(MistIcons.Close, contentDescription = "关闭查找")
+                                                }
+                                            }
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                OutlinedTextField(
+                                                    value = replaceQuery,
+                                                    onValueChange = { replaceQuery = it },
+                                                    placeholder = { Text("替换为…") },
+                                                    singleLine = true,
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                TextButton(
+                                                    enabled = findQuery.isNotEmpty(),
+                                                    onClick = {
+                                                        pushUndoSnapshot()
+                                                        var replacedCount = 0
+                                                        for (bIdx in blocks.indices) {
+                                                            val txt = blocks[bIdx].editableTextOrNull()
+                                                            if (txt != null && txt.contains(findQuery)) {
+                                                                replacedCount += Regex.escape(findQuery).toRegex().findAll(txt).count()
+                                                                blocks[bIdx] = blocks[bIdx].withUpdatedText(txt.replace(findQuery, replaceQuery))
+                                                            }
+                                                        }
+                                                        showInsertToast("已完成 $replacedCount 处替换")
+                                                    }
+                                                ) {
+                                                    Text("全部替换")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Title: Pure Text in Read-Only (double-tap or long-press enters Edit mode!), BasicTextField in Edit mode
+                                if (!isEditMode) {
+                                    Text(
+                                        text = title.ifBlank { "未命名笔记" },
+                                        style = MaterialTheme.typography.headlineMedium.copy(
+                                            color = if (title.isBlank()) {
+                                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurface
+                                            },
+                                            fontWeight = FontWeight.Bold
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(bottom = 8.dp)
+                                            .pointerInput(Unit) {
+                                                detectTapGestures(
+                                                    onDoubleTap = { enterEditModeAtBlock(null) },
+                                                    onLongPress = { enterEditModeAtBlock(null) }
+                                                )
+                                            }
+                                    )
+                                } else {
+                                    BasicTextField(
+                                        value = title,
+                                        onValueChange = { newVal ->
+                                            if (newVal.contains('\n')) {
+                                                title = newVal.replace("\n", "")
+                                                val firstEditable = blocks.firstOrNull { it.editableTextOrNull() != null }
+                                                if (firstEditable != null) {
+                                                    focusedBlockId = firstEditable.id
+                                                    pendingFocusBlockId = firstEditable.id
+                                                    pendingCursorPosition = 0
+                                                }
+                                            } else {
+                                                title = newVal
+                                            }
+                                        },
+                                        textStyle = MaterialTheme.typography.headlineMedium.copy(
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            fontWeight = FontWeight.Bold
+                                        ),
+                                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                        decorationBox = { inner ->
+                                            Box {
+                                                if (title.isEmpty()) {
+                                                    Text(
+                                                        text = "标题",
+                                                        style = MaterialTheme.typography.headlineMedium.copy(
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.40f),
+                                                            fontWeight = FontWeight.Bold
+                                                        )
+                                                    )
+                                                }
+                                                inner()
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(bottom = 8.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        // Document Blocks (strictly isolated per-row inputs so switching focus from line i -> j
+                        // ONLY recomposes rows i and j while every other row skips recomposition!)
+                        itemsIndexed(
+                            items = blocks,
+                            key = { _, blk -> blk.id }
+                        ) { _, block ->
+                            val isRowFocused = isEditMode && focusedBlockId == block.id
+                            val isRowPendingFocus = isEditMode && pendingFocusBlockId == block.id
+                            val rowPendingCursor = if (isRowPendingFocus) pendingCursorPosition else null
+                            val rowFocusNonce = if (isRowFocused || isRowPendingFocus) focusRequestNonce else 0L
+                            val rowIsActiveTable = isEditMode && activeTableBlockId == block.id
+                            val rowTocHeadings = if (block is EditorBlock.Toc) tocHeadings else emptyList()
+                            val rowIsSingleBlock = if (block is EditorBlock.Paragraph) isSingleBlock else false
+
+                            Box(
+                                modifier = Modifier.animateItem(
+                                    fadeInSpec = MistMotion.smoothSpring(),
+                                    placementSpec = MistMotion.smoothSpring()
+                                )
+                            ) {
+                                RenderTyporaBlockItem(
+                                    block = block,
+                                    isSingleBlock = rowIsSingleBlock,
+                                    tocHeadings = rowTocHeadings,
+                                    isEditMode = isEditMode,
+                                    isFocused = isRowFocused,
+                                    pendingFocus = isRowPendingFocus,
+                                    pendingCursorPos = rowPendingCursor,
+                                    focusRequestNonce = rowFocusNonce,
+                                    isActiveTable = rowIsActiveTable,
+                                    callbacks = blockCallbacks
+                                )
+                            }
+                        }
+
+                        // Intentional Content Zone below blocks:
+                        // - In READ_ONLY mode: Double-Tap or Long-Press enters Edit Mode!
+                        // - In EDIT mode: Single-Tap focuses/appends trailing paragraph!
+                        item(key = "trailing_intent_zone") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(140.dp)
+                                    .pointerInput(isEditMode) {
+                                        detectTapGestures(
+                                            onDoubleTap = if (!isEditMode) {
+                                                { enterEditModeAtBlock(blocks.lastOrNull()?.id) }
+                                            } else null,
+                                            onLongPress = if (!isEditMode) {
+                                                { enterEditModeAtBlock(blocks.lastOrNull()?.id) }
+                                            } else null,
+                                            onTap = {
+                                                if (isEditMode) {
+                                                    val last = blocks.lastOrNull()
+                                                    if (last is EditorBlock.Paragraph) {
+                                                        requestBlockFocus(last.id, last.text.length)
+                                                    } else {
+                                                        val fresh = EditorBlock.Paragraph()
+                                                        blocks.add(fresh)
+                                                        requestBlockFocus(fresh.id, 0)
+                                                    }
+                                                }
+                                            }
+                                        )
+                                    },
+                                contentAlignment = Alignment.TopCenter
+                            ) {
+                                if (!isEditMode) {
+                                    Text(
+                                        text = "双击或长按正文任意区域进入编辑模式",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f),
+                                        modifier = Modifier.padding(top = 18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // MD3 Tinted Circular Floating Back Button in Top-Left (hovering over the article)
+            AnimatedVisibility(
+                visible = !isEditMode,
+                enter = fadeIn(tween(200, easing = MistMotion.EmphasizedDecelerate)) +
+                    scaleIn(initialScale = 0.82f, animationSpec = MistMotion.smoothSpring()),
+                exit = fadeOut(animationSpec = tween(150)) +
+                    scaleOut(targetScale = 0.82f, animationSpec = MistMotion.gentleNoBounceSpring()),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .zIndex(20f)
+                    .statusBarsPadding()
+                    .padding(top = 10.dp, start = 16.dp)
+            ) {
+                Surface(
+                    onClick = onExitReadModeToShelf,
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
+                    shadowElevation = 6.dp,
+                    tonalElevation = 3.dp,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.38f)),
+                    modifier = Modifier.size(44.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = MistIcons.ArrowBack,
+                            contentDescription = "返回书架",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+            }
+
+            // Top Floating Control Island ("顶部悬浮控件岛") hovering over the article in EDIT mode
+            AnimatedVisibility(
+                visible = isEditMode,
+                enter = slideInVertically(
+                    initialOffsetY = { -it },
+                    animationSpec = MistMotion.smoothSpring()
+                ) + fadeIn(tween(220, easing = MistMotion.EmphasizedDecelerate)) +
+                    scaleIn(initialScale = 0.94f, animationSpec = MistMotion.smoothSpring()),
+                exit = slideOutVertically(
+                    targetOffsetY = { -it },
+                    animationSpec = MistMotion.gentleNoBounceSpring()
+                ) + fadeOut(tween(170)) +
+                    scaleOut(targetScale = 0.94f, animationSpec = MistMotion.gentleNoBounceSpring()),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .zIndex(20f)
+                    .statusBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.95f),
+                    shadowElevation = 8.dp,
+                    tonalElevation = 3.dp,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.38f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Text(
+                                text = "编辑中",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                            )
+                        }
+
+                        Spacer(Modifier.weight(1f))
+
+                        CircularTopBtn(
+                            icon = MistIcons.Undo,
+                            desc = "撤销",
+                            enabled = undoStack.isNotEmpty()
+                        ) {
+                            if (undoStack.isNotEmpty()) {
+                                val currentSnap = DocHistoryEntry(title, currentSerializedMarkdown())
+                                redoStack.add(currentSnap)
+                                val prev = undoStack.removeAt(undoStack.lastIndex)
+                                title = prev.title
+                                if (isSourceMode) {
+                                    sourceCodeText = prev.markdown
+                                } else {
+                                    blocks.clear()
+                                    blocks.addAll(MarkdownCodec.parse(prev.markdown))
+                                }
+                                focusedBlockId = null
+                            }
+                        }
+
+                        Spacer(Modifier.width(6.dp))
+
+                        CircularTopBtn(
+                            icon = MistIcons.Redo,
+                            desc = "重做",
+                            enabled = redoStack.isNotEmpty()
+                        ) {
+                            if (redoStack.isNotEmpty()) {
+                                val currentSnap = DocHistoryEntry(title, currentSerializedMarkdown())
+                                undoStack.add(currentSnap)
+                                val nxt = redoStack.removeAt(redoStack.lastIndex)
+                                title = nxt.title
+                                if (isSourceMode) {
+                                    sourceCodeText = nxt.markdown
+                                } else {
+                                    blocks.clear()
+                                    blocks.addAll(MarkdownCodec.parse(nxt.markdown))
+                                }
+                                focusedBlockId = null
+                            }
+                        }
+
+                        Spacer(Modifier.width(6.dp))
+
+                        Box {
+                            CircularTopBtn(icon = MistIcons.MoreVert, desc = "更多菜单") {
+                                showTopMoreMenu = true
+                            }
+
+                            DropdownMenu(
+                                expanded = showTopMoreMenu,
+                                onDismissRequest = { showTopMoreMenu = false },
+                                shape = RoundedCornerShape(18.dp),
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("大纲目录 (TOC)") },
+                                    leadingIcon = { Icon(MistIcons.OutlineToc, null, modifier = Modifier.size(20.dp)) },
+                                    onClick = {
+                                        showTopMoreMenu = false
+                                        dismissSoftKeyboardForOverlay()
+                                        showOutlineSheet = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("绑定与排序标签") },
+                                    leadingIcon = { Icon(MistIcons.Tag, null, modifier = Modifier.size(20.dp)) },
+                                    onClick = {
+                                        showTopMoreMenu = false
+                                        dismissSoftKeyboardForOverlay()
+                                        showTagPickerDrawer = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("页内查找与替换") },
+                                    leadingIcon = { Icon(MistIcons.Search, null, modifier = Modifier.size(20.dp)) },
+                                    onClick = {
+                                        showTopMoreMenu = false
+                                        showFindReplaceBar = !showFindReplaceBar
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("字数与阅读统计") },
+                                    onClick = {
+                                        showTopMoreMenu = false
+                                        showWordStatsDialog = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(if (isSourceMode) "切换为实时预览" else "切换为 Markdown 源码") },
+                                    leadingIcon = { Icon(MistIcons.CodeBrackets, null, modifier = Modifier.size(20.dp)) },
+                                    onClick = {
+                                        showTopMoreMenu = false
+                                        if (isSourceMode) {
+                                            blocks.clear()
+                                            blocks.addAll(MarkdownCodec.parse(sourceCodeText))
+                                            isSourceMode = false
+                                        } else {
+                                            sourceCodeText = MarkdownCodec.serialize(blocks)
+                                            focusedBlockId = null
+                                            isSourceMode = true
+                                        }
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("移动到其他分册…") },
+                                    leadingIcon = { Icon(MistIcons.Book, null, modifier = Modifier.size(20.dp)) },
+                                    onClick = {
+                                        showTopMoreMenu = false
+                                        showNotebookSwitchDialog = true
+                                    }
+                                )
+                                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                                DropdownMenuItem(
+                                    text = { Text("导出为 .md 文件") },
+                                    onClick = {
+                                        showTopMoreMenu = false
+                                        exportMdLauncher.launch("${title.ifBlank { "MistNote" }}.md")
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("导出为 .html 网页") },
+                                    onClick = {
+                                        showTopMoreMenu = false
+                                        exportHtmlLauncher.launch("${title.ifBlank { "MistNote" }}.html")
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("打印 / 导出 PDF") },
+                                    onClick = {
+                                        showTopMoreMenu = false
+                                        ExportHelper.printNoteAsPdf(context, title, currentSerializedMarkdown())
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("系统分享 .md 笔记") },
+                                    leadingIcon = { Icon(MistIcons.Share, null, modifier = Modifier.size(20.dp)) },
+                                    onClick = {
+                                        showTopMoreMenu = false
+                                        onCommitSaveSnapshot(buildCurrentDraftSnapshot())
+                                        ExportHelper.shareMarkdownFile(
+                                            context,
+                                            repository.getRawDiskFile(noteMeta.copy(notebookId = currentNotebookId)),
+                                            title
+                                        )
+                                    }
+                                )
+                                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                                DropdownMenuItem(
+                                    text = { Text("删除笔记", color = MaterialTheme.colorScheme.error) },
+                                    leadingIcon = { Icon(MistIcons.Delete, null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(20.dp)) },
+                                    onClick = {
+                                        showTopMoreMenu = false
+                                        showDeleteConfirm = true
+                                    }
+                                )
+                            }
+                        }
+
+                        Spacer(Modifier.width(6.dp))
+
+                        // "完成" Pill Button -> Saves changes and returns to pure Read-Only mode!
+                        Surface(
+                            onClick = ::commitDraftAndExitToReadMode,
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primary,
+                            shadowElevation = 2.dp
+                        ) {
+                            Text(
+                                text = "完成",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Non-Intrusive Top Floating Pill Toast (below safe area & avoiding top-left button & keyboard!)
+            TopFloatingPillToast(
+                event = topToastEvent,
+                onExpired = { topToastEvent = null },
+                modifier = Modifier.align(Alignment.TopCenter)
+            )
+
+            // Floating Control Island ("控件岛") ONLY visible in EDIT mode when drawers are closed!
+            AnimatedVisibility(
+                visible = isEditMode && mathEditRequest == null && !showInsertSheet && !showTagPickerDrawer && !showOutlineSheet,
+                enter = slideInVertically(initialOffsetY = { it }, animationSpec = MistMotion.smoothSpring()) + fadeIn(animationSpec = tween(220)),
+                exit = slideOutVertically(targetOffsetY = { it }, animationSpec = MistMotion.smoothSpring()) + fadeOut(animationSpec = tween(220)),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .imePadding()
+                    .navigationBarsPadding()
+            ) {
+                val headingCnNames = listOf("", "一级标题", "二级标题", "三级标题", "四级标题", "五级标题", "六级标题")
+                FloatingControlIsland(
+                    showHeadingBar = showHeadingBar,
+                    showFormatBar = showFormatBar,
+                    activeHeadingLevel = activeHeadingLv,
+                    isBulletActive = isBulletFocused,
+                    isTaskActive = isTaskFocused,
+                    isQuoteActive = isQuoteFocused,
+                    onToggleHeadingBar = {
+                        showHeadingBar = !showHeadingBar
+                        if (showHeadingBar) showFormatBar = false
+                    },
+                    onToggleFormatBar = {
+                        showFormatBar = !showFormatBar
+                        if (showFormatBar) showHeadingBar = false
+                    },
+                    onSelectHeading = { lv ->
+                        showHeadingBar = false
+                        if (lv == null) {
+                            convertFocusedBlockStructural { txt -> EditorBlock.Paragraph(text = txt) }
+                            showInsertToast("已切换为正文")
+                        } else {
+                            convertFocusedBlockStructural { txt -> EditorBlock.Heading(level = lv, text = txt) }
+                            showInsertToast("已插入${headingCnNames.getOrElse(lv) { "标题" }}")
+                        }
+                    },
+                    onToggleBulletList = {
+                        if (isBulletFocused) {
+                            convertFocusedBlockStructural { txt -> EditorBlock.Paragraph(text = txt) }
+                            showInsertToast("已退出无序列表")
+                        } else {
+                            convertFocusedBlockStructural { txt -> EditorBlock.ListItem(kind = ListKind.BULLET, text = txt) }
+                            showInsertToast("已插入无序列表")
+                        }
+                    },
+                    onToggleTask = {
+                        if (isTaskFocused) {
+                            convertFocusedBlockStructural { txt -> EditorBlock.Paragraph(text = txt) }
+                            showInsertToast("已退出待办事项")
+                        } else {
+                            convertFocusedBlockStructural { txt -> EditorBlock.ListItem(kind = ListKind.TASK, checked = false, text = txt) }
+                            showInsertToast("已插入待办事项")
+                        }
+                    },
+                    onToggleQuote = {
+                        if (isQuoteFocused) {
+                            convertFocusedBlockStructural { txt -> EditorBlock.Paragraph(text = txt) }
+                            showInsertToast("已退出引用块")
+                        } else {
+                            convertFocusedBlockStructural { txt -> EditorBlock.Quote(text = txt) }
+                            showInsertToast("已插入引用块")
+                        }
+                    },
+                    onOpenMath = {
+                        dismissSoftKeyboardForOverlay()
+                        mathEditRequest = MathEditRequest.NewFormula(preferBlock = focusedBlockId == null)
+                    },
+                    onInlineFormat = { action ->
+                        when (action) {
+                            FormatInlineAction.BOLD -> {
+                                applyInlineWrap("**", "**", "加粗文字")
+                                showInsertToast("已应用粗体")
+                            }
+                            FormatInlineAction.ITALIC -> {
+                                applyInlineWrap("*", "*", "斜体文字")
+                                showInsertToast("已应用斜体")
+                            }
+                            FormatInlineAction.UNDERLINE -> {
+                                applyInlineWrap("<u>", "</u>", "下划线文字")
+                                showInsertToast("已应用下划线")
+                            }
+                            FormatInlineAction.STRIKE -> {
+                                applyInlineWrap("~~", "~~", "删除文字")
+                                showInsertToast("已应用删除线")
+                            }
+                            FormatInlineAction.HIGHLIGHT -> {
+                                applyInlineWrap("==", "==", "重点内容")
+                                showInsertToast("已应用高亮标记")
+                            }
+                            FormatInlineAction.TEXT_SUP -> {
+                                applyInlineWrap("^", "^", "2")
+                                showInsertToast("已插入上标")
+                            }
+                            FormatInlineAction.TEXT_SUB -> {
+                                applyInlineWrap("~", "~", "0")
+                                showInsertToast("已插入下标")
+                            }
+                            FormatInlineAction.INLINE_CODE -> {
+                                applyInlineWrap("`", "`", "code")
+                                showInsertToast("已插入行内代码")
+                            }
+                            FormatInlineAction.QUOTE -> {
+                                convertFocusedBlockStructural { txt -> EditorBlock.Quote(text = txt) }
+                                showInsertToast("已插入引用块")
+                            }
+                            FormatInlineAction.BULLET_LIST -> {
+                                convertFocusedBlockStructural { txt -> EditorBlock.ListItem(kind = ListKind.BULLET, text = txt) }
+                                showInsertToast("已插入无序列表")
+                            }
+                            FormatInlineAction.ORDERED_LIST -> {
+                                convertFocusedBlockStructural { txt -> EditorBlock.ListItem(kind = ListKind.ORDERED, orderNumber = 1, text = txt) }
+                                showInsertToast("已插入有序列表")
+                            }
+                            FormatInlineAction.INDENT -> {
+                                val idx = blocks.indexOfFirst { it.id == focusedBlockId }
+                                val li = blocks.getOrNull(idx) as? EditorBlock.ListItem
+                                if (li != null && li.indent < 4) {
+                                    pushUndoSnapshot()
+                                    blocks[idx] = li.copy(indent = li.indent + 1)
+                                    showInsertToast("已增加列表缩进")
+                                }
+                            }
+                            FormatInlineAction.OUTDENT -> {
+                                val idx = blocks.indexOfFirst { it.id == focusedBlockId }
+                                val li = blocks.getOrNull(idx) as? EditorBlock.ListItem
+                                if (li != null && li.indent > 0) {
+                                    pushUndoSnapshot()
+                                    blocks[idx] = li.copy(indent = li.indent - 1)
+                                    showInsertToast("已减少列表缩进")
+                                }
+                            }
+                            FormatInlineAction.LINK -> showLinkDialog = true
+                        }
+                    },
+                    onOpenAddSheet = {
+                        dismissSoftKeyboardForOverlay()
+                        showInsertSheet = true
+                    }
+                )
+            }
+
+            // 120Hz In-Window Physics Drawers (kept inside root Box so zIndex layers cleanly!)
+            TyporaInsertBottomSheet(
+                visible = showInsertSheet && isEditMode,
+                onDismiss = { showInsertSheet = false },
+                onSelectAction = { action ->
+                    showInsertSheet = false
+                    when (action) {
+                        InsertTileAction.GALLERY_IMAGE -> {
+                            photoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        }
+                        InsertTileAction.CAMERA_PHOTO -> {
+                            val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                            if (granted) launchCameraWithTempUri() else cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                        }
+                        InsertTileAction.MATH_BLOCK -> {
+                            dismissSoftKeyboardForOverlay()
+                            mathEditRequest = MathEditRequest.NewFormula(preferBlock = true)
+                        }
+                        InsertTileAction.MATH_INLINE -> {
+                            dismissSoftKeyboardForOverlay()
+                            mathEditRequest = MathEditRequest.NewFormula(preferBlock = false)
+                        }
+                        InsertTileAction.TABLE -> showTableWizardDialog = true
+                        InsertTileAction.CODE_BLOCK -> {
+                            insertBlockAfterFocused(EditorBlock.CodeFence(language = "kotlin", code = ""), focusNextParagraph = false)
+                            showInsertToast("已插入代码块")
+                        }
+                        InsertTileAction.BULLET_LIST -> {
+                            convertFocusedBlockStructural { txt -> EditorBlock.ListItem(kind = ListKind.BULLET, text = txt) }
+                            showInsertToast("已插入无序列表")
+                        }
+                        InsertTileAction.ALERT_TIP -> {
+                            val alert = EditorBlock.Alert(kind = AlertKind.TIP, text = "在此输入提示内容…")
+                            insertBlockAfterFocused(alert)
+                            requestBlockFocus(alert.id, alert.text.length)
+                            showInsertToast("已插入提示卡片")
+                        }
+                        InsertTileAction.QUOTE_BLOCK -> {
+                            convertFocusedBlockStructural { txt -> EditorBlock.Quote(text = txt) }
+                            showInsertToast("已插入引用块")
+                        }
+                        InsertTileAction.TOC -> {
+                            pushUndoSnapshot()
+                            if (blocks.none { it is EditorBlock.Toc }) {
+                                blocks.add(0, EditorBlock.Toc())
+                                showInsertToast("已插入目录大纲")
+                            } else {
+                                showInsertToast("文档已包含目录大纲")
+                            }
+                        }
+                        InsertTileAction.DIVIDER -> {
+                            insertBlockAfterFocused(EditorBlock.Divider(), focusNextParagraph = true)
+                            showInsertToast("已插入分割线")
+                        }
+                        InsertTileAction.HYPERLINK -> showLinkDialog = true
+                        InsertTileAction.FOOTNOTE -> {
+                            val nextNum = blocks.count { it is EditorBlock.FootnoteDef } + 1
+                            applyInlineWrap("[^$nextNum]", "", "")
+                            blocks.add(EditorBlock.FootnoteDef(label = nextNum.toString(), text = "脚注说明内容"))
+                            showInsertToast("已插入脚注")
+                        }
+                    }
+                }
+            )
+
+            // Tag Picker & Order Drawer
+            NoteTagPickerDrawer(
+                visible = showTagPickerDrawer && isEditMode,
+                boundTagIds = currentTagIds,
+                globalTags = globalTags,
+                onToggleBindTag = { tagId ->
+                    if (tagId in currentTagIds) {
+                        currentTagIds.remove(tagId)
+                    } else {
+                        currentTagIds.add(tagId)
+                    }
+                },
+                onCreateAndBindTag = { name, color ->
+                    val created = onCreateGlobalTag(name, color)
+                    if (created != null && created.id !in currentTagIds) {
+                        currentTagIds.add(created.id)
+                    }
+                },
+                onMoveTagLeft = { tid ->
+                    val idx = currentTagIds.indexOf(tid)
+                    if (idx > 0) {
+                        val item = currentTagIds.removeAt(idx)
+                        currentTagIds.add(idx - 1, item)
+                    }
+                },
+                onMoveTagRight = { tid ->
+                    val idx = currentTagIds.indexOf(tid)
+                    if (idx >= 0 && idx < currentTagIds.lastIndex) {
+                        val item = currentTagIds.removeAt(idx)
+                        currentTagIds.add(idx + 1, item)
+                    }
+                },
+                onDismiss = { showTagPickerDrawer = false }
+            )
+
+            // Desmos-Style Visual Formula Drawer
+            mathEditRequest?.let { req ->
+                val (initLatex, initBlock, allowSwitch) = when (req) {
+                    is MathEditRequest.NewFormula -> Triple("", req.preferBlock, true)
+                    is MathEditRequest.EditDisplayBlock -> Triple(req.currentLatex, true, false)
+                    is MathEditRequest.EditInlineSpan -> Triple(req.currentLatex, false, false)
+                }
+
+                DesmosMathBottomSheet(
+                    visible = true,
+                    initialLatex = initLatex,
+                    initialIsBlock = initBlock,
+                    allowModeSwitch = allowSwitch,
+                    onDismiss = { mathEditRequest = null },
+                    onConfirm = { finalLatex, asBlock ->
+                        pushUndoSnapshot()
+                        when (req) {
+                            is MathEditRequest.EditDisplayBlock -> {
+                                val idx = blocks.indexOfFirst { it.id == req.blockId }
+                                if (idx >= 0) {
+                                    blocks[idx] = EditorBlock.MathDisplay(id = req.blockId, latex = finalLatex)
+                                }
+                            }
+                            is MathEditRequest.EditInlineSpan -> {
+                                val idx = blocks.indexOfFirst { it.id == req.blockId }
+                                if (idx >= 0) {
+                                    val blk = blocks[idx]
+                                    val old = blk.editableTextOrNull().orEmpty()
+                                    val safeStart = req.range.first.coerceIn(0, old.length)
+                                    val safeEnd = (req.range.last + 1).coerceIn(safeStart, old.length)
+                                    val updated = old.substring(0, safeStart) + "$$finalLatex$" + old.substring(safeEnd)
+                                    blocks[idx] = blk.withUpdatedText(updated)
+                                    if (focusedBlockId == blk.id) {
+                                        val cPos = safeStart + finalLatex.length + 2
+                                        activeFieldHolder.value = TextFieldValue(updated, TextRange(cPos))
+                                    }
+                                }
+                            }
+                            is MathEditRequest.NewFormula -> {
+                                if (asBlock) {
+                                    insertBlockAfterFocused(EditorBlock.MathDisplay(latex = finalLatex), focusNextParagraph = true)
+                                    showInsertToast("已插入数学公式")
+                                } else {
+                                    if (isSourceMode) {
+                                        sourceCodeText += "$$finalLatex$"
+                                    } else {
+                                        applyInlineWrap("$$finalLatex$", "", "")
+                                    }
+                                    showInsertToast("已插入行内公式")
+                                }
+                            }
+                        }
+                        if (req !is MathEditRequest.NewFormula) {
+                            showInsertToast("已更新数学公式")
+                        }
+                        mathEditRequest = null
+                    }
+                )
+            }
+
+            // Outline TOC Physics Drawer
+            PhysicsBottomDrawer(
+                visible = showOutlineSheet,
+                onDismissRequest = { showOutlineSheet = false }
+            ) { requestClose ->
+                val headings = blocks.mapIndexedNotNull { idx, b ->
+                    (b as? EditorBlock.Heading)?.let { idx to it }
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 12.dp)
+                ) {
+                    Text("文档大纲", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(12.dp))
+                    if (headings.isEmpty()) {
+                        Text(
+                            "当前文档暂无标题段落",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(vertical = 20.dp)
+                        )
+                    } else {
+                        headings.forEach { (blkIdx, h) ->
+                            Surface(
+                                onClick = {
+                                    requestClose()
+                                    scope.launch { listState.animateScrollToItem(blkIdx + 1) }
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color.Transparent,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = h.text.ifBlank { "未命名标题" },
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = if (h.level <= 2) FontWeight.SemiBold else FontWeight.Normal,
+                                    modifier = Modifier.padding(
+                                        start = ((h.level - 1) * 16).dp,
+                                        top = 9.dp,
+                                        bottom = 9.dp
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(14.dp))
+                }
+            }
+        }
+    }
+
+    // --- MD3 Unsaved Changes Interception Dialog (System Back in Edit Mode!) ---
+    if (showUnsavedExitDialog) {
+        AlertDialog(
+            onDismissRequest = { showUnsavedExitDialog = false },
+            title = { Text("是否保存当前更改？") },
+            text = { Text("当前处于编辑模式且存在未保存的内容修改，请选择退出编辑前的操作：") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showUnsavedExitDialog = false
+                        commitDraftAndExitToReadMode()
+                    }
+                ) {
+                    Text("保存并退出编辑", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(
+                        onClick = {
+                            showUnsavedExitDialog = false
+                            discardDraftAndExitToReadMode()
+                        }
+                    ) {
+                        Text("放弃更改", color = MaterialTheme.colorScheme.error)
+                    }
+                    TextButton(onClick = { showUnsavedExitDialog = false }) {
+                        Text("取消")
+                    }
+                }
+            }
+        )
+    }
+
+    // Table Size Wizard Dialog
+    if (showTableWizardDialog) {
+        var rowsCount by remember { mutableFloatStateOf(3f) }
+        var colsCount by remember { mutableFloatStateOf(3f) }
+        AlertDialog(
+            onDismissRequest = { showTableWizardDialog = false },
+            title = { Text("插入可视化表格") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("列数：${colsCount.toInt()} 列")
+                    Slider(value = colsCount, onValueChange = { colsCount = it }, valueRange = 2f..6f, steps = 3)
+                    Text("数据行数：${rowsCount.toInt()} 行")
+                    Slider(value = rowsCount, onValueChange = { rowsCount = it }, valueRange = 1f..8f, steps = 6)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val c = colsCount.toInt()
+                    val r = rowsCount.toInt()
+                    val tbl = EditorBlock.Table(
+                        headers = List(c) { "表头 ${it + 1}" },
+                        alignments = List(c) { TableAlign.LEFT },
+                        rows = List(r) { List(c) { "" } }
+                    )
+                    insertBlockAfterFocused(tbl, focusNextParagraph = true)
+                    activeTableBlockId = tbl.id
+                    showTableWizardDialog = false
+                    showInsertToast("已插入 ${r}×${c} 表格")
+                }) { Text("插入") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showTableWizardDialog = false }) { Text("取消") }
+            }
+        )
+    }
+
+    // Hyperlink Dialog
+    if (showLinkDialog) {
+        var linkLabel by remember { mutableStateOf("") }
+        var linkUrl by remember { mutableStateOf("https://") }
+        AlertDialog(
+            onDismissRequest = { showLinkDialog = false },
+            title = { Text("插入 Markdown 超链接") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = linkLabel,
+                        onValueChange = { linkLabel = it },
+                        label = { Text("显示文字") },
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = linkUrl,
+                        onValueChange = { linkUrl = it },
+                        label = { Text("链接地址 URL") },
+                        singleLine = true
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val lbl = linkLabel.ifBlank { "链接" }
+                    applyInlineWrap("[$lbl]($linkUrl)", "", "")
+                    showLinkDialog = false
+                    showInsertToast("已插入超链接")
+                }) { Text("插入") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLinkDialog = false }) { Text("取消") }
+            }
+        )
+    }
+
+    // Move to Notebook Dialog
+    if (showNotebookSwitchDialog) {
+        AlertDialog(
+            onDismissRequest = { showNotebookSwitchDialog = false },
+            title = { Text("所属分册") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    notebooks.forEach { nb ->
+                        val selected = nb.id == currentNotebookId
+                        Surface(
+                            onClick = {
+                                currentNotebookId = nb.id
+                                showNotebookSwitchDialog = false
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(MistIcons.Book, null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(10.dp))
+                                Text(nb.name, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showNotebookSwitchDialog = false }) { Text("关闭") }
+            }
+        )
+    }
+
+    // Full-screen Image Preview Dialog
+    previewImagePath?.let { path ->
+        AlertDialog(
+            onDismissRequest = { previewImagePath = null },
+            confirmButton = {
+                TextButton(onClick = { previewImagePath = null }) { Text("关闭预览") }
+            },
+            text = {
+                LocalMarkdownImage(
+                    path = path,
+                    alt = "",
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp)
+                )
+            }
+        )
+    }
+
+    if (showWordStatsDialog) {
+        val rawMd = currentSerializedMarkdown()
+        val charCountNoSpace = rawMd.count { !it.isWhitespace() } + title.count { !it.isWhitespace() }
+        val mathBlockCount = blocks.count { it is EditorBlock.MathDisplay }
+        val inlineMathCount = Regex("(?<!\\$)\\$([^$\\n]+)\\$(?!\\$)").findAll(rawMd).count()
+        val readMinutes = ((liveWordCount / 320.0).coerceAtLeast(0.5)).let {
+            if (it < 1.0) "约 1 分钟" else "约 ${it.toInt()} 分钟"
+        }
+        AlertDialog(
+            onDismissRequest = { showWordStatsDialog = false },
+            title = { Text("文档统计详情") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("中英文词数：$liveWordCount 字")
+                    Text("非空白字符数：$charCountNoSpace 字符")
+                    Text("结构化段落块：${blocks.size} 个")
+                    Text("数学公式总数：${mathBlockCount + inlineMathCount} 处（独立块 $mathBlockCount / 行内 $inlineMathCount）")
+                    Text("预计阅读时长：$readMinutes")
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showWordStatsDialog = false }) { Text("关闭") }
+            }
+        )
+    }
+
+    if (showDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            title = { Text("删除这篇笔记？") },
+            text = { Text("删除后对应的本地 .md 文件也会一并移除，此操作无法恢复。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDeleteConfirm = false
+                    onDeleteNote()
+                }) { Text("确认删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirm = false }) { Text("取消") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun CircularTopBtn(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    desc: String,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        shape = CircleShape,
+        color = if (enabled) {
+            MaterialTheme.colorScheme.surfaceContainerHigh
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.50f)
+        },
+        border = BorderStroke(
+            1.dp,
+            MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (enabled) 0.35f else 0.16f)
+        ),
+        modifier = Modifier.size(38.dp)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = icon,
+                contentDescription = desc,
+                tint = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.30f),
+                modifier = Modifier.size(19.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun RenderTyporaBlockItem(
+    block: EditorBlock,
+    isSingleBlock: Boolean,
+    tocHeadings: List<EditorBlock.Heading>,
+    isEditMode: Boolean,
+    isFocused: Boolean,
+    pendingFocus: Boolean,
+    pendingCursorPos: Int?,
+    focusRequestNonce: Long,
+    isActiveTable: Boolean,
+    callbacks: EditorBlockCallbacks
+) {
+    when (block) {
+        is EditorBlock.Heading -> {
+            val hStyle = when (block.level) {
+                1 -> MaterialTheme.typography.headlineMedium.copy(fontSize = 25.sp, fontWeight = FontWeight.Bold)
+                2 -> MaterialTheme.typography.titleLarge.copy(fontSize = 21.sp, fontWeight = FontWeight.Bold)
+                3 -> MaterialTheme.typography.titleMedium.copy(fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                4 -> MaterialTheme.typography.bodyLarge.copy(fontSize = 16.5.sp, fontWeight = FontWeight.SemiBold)
+                else -> MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            }.copy(color = MaterialTheme.colorScheme.onSurface)
+
+            Column(modifier = Modifier.fillMaxWidth().padding(top = if (block.level <= 2) 8.dp else 4.dp)) {
+                EditableTyporaRichLine(
+                    blockId = block.id,
+                    rawText = block.text,
+                    placeholder = if (isEditMode) "${"#".repeat(block.level)} 标题 ${block.level}" else "",
+                    textStyle = hStyle,
+                    isEditMode = isEditMode,
+                    isFocused = isFocused,
+                    pendingFocus = pendingFocus,
+                    pendingCursorPos = pendingCursorPos,
+                    focusRequestNonce = focusRequestNonce,
+                    callbacks = callbacks
+                )
+                if (block.level <= 2) {
+                    HorizontalDivider(
+                        modifier = Modifier.padding(top = 6.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                    )
+                }
+            }
+        }
+
+        is EditorBlock.Paragraph -> {
+            val hint = when {
+                !isEditMode && isSingleBlock && block.text.isEmpty() -> "双击或长按此处开始输入正文…"
+                isEditMode && isSingleBlock -> "轻触输入正文，或点击下方控件岛插入公式与排版…"
+                else -> ""
+            }
+            EditableTyporaRichLine(
+                blockId = block.id,
+                rawText = block.text,
+                placeholder = hint,
+                textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+                isEditMode = isEditMode,
+                isFocused = isFocused,
+                pendingFocus = pendingFocus,
+                pendingCursorPos = pendingCursorPos,
+                focusRequestNonce = focusRequestNonce,
+                callbacks = callbacks
+            )
+        }
+
+        is EditorBlock.ListItem -> {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = (block.indent * 18).dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                when (block.kind) {
+                    ListKind.BULLET -> {
+                        Text(
+                            text = "•",
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(top = 1.dp, end = 10.dp)
+                        )
+                    }
+                    ListKind.ORDERED -> {
+                        Text(
+                            text = "${block.orderNumber}.",
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(top = 1.dp, end = 8.dp)
+                        )
+                    }
+                    ListKind.TASK -> {
+                        Checkbox(
+                            checked = block.checked,
+                            enabled = true,
+                            onCheckedChange = { checked -> callbacks.onToggleTaskChecked(block.id, checked) },
+                            modifier = Modifier
+                                .size(26.dp)
+                                .padding(top = 2.dp, end = 6.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                    }
+                }
+
+                val itemStyle = MaterialTheme.typography.bodyLarge.copy(
+                    color = if (block.kind == ListKind.TASK && block.checked) {
+                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
+                    textDecoration = if (block.kind == ListKind.TASK && block.checked) TextDecoration.LineThrough else TextDecoration.None
+                )
+
+                EditableTyporaRichLine(
+                    blockId = block.id,
+                    rawText = block.text,
+                    placeholder = if (isEditMode) (if (block.kind == ListKind.TASK) "待办事项…" else "列表项…") else "",
+                    textStyle = itemStyle,
+                    isEditMode = isEditMode,
+                    isFocused = isFocused,
+                    pendingFocus = pendingFocus,
+                    pendingCursorPos = pendingCursorPos,
+                    focusRequestNonce = focusRequestNonce,
+                    callbacks = callbacks,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        is EditorBlock.Quote -> {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(topEnd = 12.dp, bottomEnd = 12.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.88f))
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(4.dp)
+                        .heightIn(min = 38.dp)
+                        .background(MaterialTheme.colorScheme.primary)
+                )
+                Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp).weight(1f)) {
+                    EditableTyporaRichLine(
+                        blockId = block.id,
+                        rawText = block.text,
+                        placeholder = if (isEditMode) "引用文字…" else "",
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontStyle = FontStyle.Italic
+                        ),
+                        isEditMode = isEditMode,
+                        isFocused = isFocused,
+                        pendingFocus = pendingFocus,
+                        pendingCursorPos = pendingCursorPos,
+                        focusRequestNonce = focusRequestNonce,
+                        callbacks = callbacks
+                    )
+                }
+            }
+        }
+
+        is EditorBlock.Alert -> {
+            val accent = when (block.kind) {
+                AlertKind.NOTE -> MaterialTheme.colorScheme.primary
+                AlertKind.TIP -> MaterialTheme.colorScheme.tertiary
+                AlertKind.IMPORTANT -> MaterialTheme.colorScheme.secondary
+                AlertKind.WARNING -> lerp(Color(0xFFD97706), MaterialTheme.colorScheme.tertiary, 0.35f)
+                AlertKind.CAUTION -> MaterialTheme.colorScheme.error
+            }
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = accent.copy(alpha = 0.09f),
+                border = BorderStroke(1.dp, accent.copy(alpha = 0.32f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Surface(
+                            onClick = {
+                                if (isEditMode) {
+                                    val entries = AlertKind.entries
+                                    val next = entries[(entries.indexOf(block.kind) + 1) % entries.size]
+                                    callbacks.onUpdateBlockDirect(block.id, block.copy(kind = next))
+                                }
+                            },
+                            enabled = isEditMode,
+                            shape = CircleShape,
+                            color = accent.copy(alpha = 0.16f)
+                        ) {
+                            Text(
+                                text = if (isEditMode) "${block.kind.title} ↻" else block.kind.title,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = accent,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                        Spacer(Modifier.weight(1f))
+                        if (isEditMode) {
+                            IconButton(onClick = { callbacks.onDeleteBlock(block.id) }, modifier = Modifier.size(26.dp)) {
+                                Icon(MistIcons.Close, contentDescription = "移除提示块", modifier = Modifier.size(15.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    EditableTyporaRichLine(
+                        blockId = block.id,
+                        rawText = block.text,
+                        placeholder = if (isEditMode) "提示内容…" else "",
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
+                        isEditMode = isEditMode,
+                        isFocused = isFocused,
+                        pendingFocus = pendingFocus,
+                        pendingCursorPos = pendingCursorPos,
+                        focusRequestNonce = focusRequestNonce,
+                        callbacks = callbacks
+                    )
+                }
+            }
+        }
+
+        is EditorBlock.CodeFence -> {
+            val isDark = MaterialTheme.colorScheme.background.luminanceApprox() < 0.35f
+            val langs = listOf("kotlin", "python", "cpp", "java", "javascript", "rust", "sql", "bash", "json", "plain")
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .pointerInput(isEditMode, block.id) {
+                        if (!isEditMode) {
+                            detectTapGestures(
+                                onDoubleTap = { callbacks.onEnterEditFromReadOnly(block.id) },
+                                onLongPress = { callbacks.onEnterEditFromReadOnly(block.id) }
+                            )
+                        }
+                    }
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.65f))
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            onClick = {
+                                if (isEditMode) {
+                                    val next = langs[(langs.indexOf(block.language) + 1) % langs.size]
+                                    callbacks.onUpdateBlockDirect(block.id, block.copy(language = next))
+                                }
+                            },
+                            enabled = isEditMode,
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer
+                        ) {
+                            Text(
+                                text = if (isEditMode) "${block.language} ▾" else block.language,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                        Spacer(Modifier.weight(1f))
+                        IconButton(onClick = { callbacks.onCopyCode(block.code) }, modifier = Modifier.size(28.dp)) {
+                            Icon(MistIcons.Copy, contentDescription = "复制代码", modifier = Modifier.size(16.dp))
+                        }
+                        if (isEditMode) {
+                            IconButton(onClick = { callbacks.onDeleteBlock(block.id) }, modifier = Modifier.size(28.dp)) {
+                                Icon(MistIcons.Close, contentDescription = "删除代码块", modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(12.dp)
+                    ) {
+                        val lineCount = block.code.lines().size.coerceAtLeast(1)
+                        Text(
+                            text = (1..lineCount).joinToString("\n"),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 13.5.sp,
+                            lineHeight = 20.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                            modifier = Modifier.padding(end = 12.dp)
+                        )
+                        if (!isEditMode) {
+                            val highlightedCode = remember(block.code, isDark) {
+                                CodeSyntaxHighlighter.highlight(block.code, isDark)
+                            }
+                            Text(
+                                text = highlightedCode,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 13.5.sp,
+                                lineHeight = 20.sp,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        } else {
+                            BasicTextField(
+                                value = block.code,
+                                onValueChange = { callbacks.onUpdateBlockDirect(block.id, block.copy(code = it)) },
+                                textStyle = TextStyle(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 13.5.sp,
+                                    lineHeight = 20.sp,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                ),
+                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                visualTransformation = remember(isDark) { CodeSyntaxHighlighter.visualTransformation(isDark) },
+                                decorationBox = { inner ->
+                                    Box(modifier = Modifier.widthIn(min = 240.dp)) {
+                                        if (block.code.isEmpty()) {
+                                            Text(
+                                                "// 在此输入代码…",
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 13.5.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                                            )
+                                        }
+                                        inner()
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        is EditorBlock.MathDisplay -> {
+            val slot = remember(block.latex) { LatexCodec.parseLatex(block.latex) }
+            val hScroll = rememberScrollState()
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.90f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .pointerInput(isEditMode, block.id, block.latex) {
+                        detectTapGestures(
+                            onDoubleTap = if (!isEditMode) {
+                                { callbacks.onEnterEditFromReadOnly(block.id) }
+                            } else null,
+                            onLongPress = if (!isEditMode) {
+                                { callbacks.onEnterEditFromReadOnly(block.id) }
+                            } else null,
+                            onTap = {
+                                if (isEditMode) callbacks.onOpenDisplayMathEditor(block.id, block.latex)
+                            }
+                        )
+                    }
+            ) {
+                Box(modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp, horizontal = 12.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalEdgeFade(hScroll, fadeWidth = 22.dp)
+                            .horizontalScroll(hScroll),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (block.latex.isBlank()) {
+                            Text(
+                                text = if (isEditMode) "∑ 点击使用 Desmos 模板编辑独立数学公式" else "∑ 空白数学公式",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        } else {
+                            MathFormulaCanvas(
+                                slot = slot,
+                                fontSize = 22.sp,
+                                interactive = false
+                            )
+                        }
+                    }
+                    if (isEditMode) {
+                        IconButton(
+                            onClick = { callbacks.onDeleteBlock(block.id) },
+                            modifier = Modifier.align(Alignment.TopEnd).size(24.dp)
+                        ) {
+                            Icon(
+                                MistIcons.Close,
+                                contentDescription = "移除公式块",
+                                modifier = Modifier.size(14.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        is EditorBlock.Table -> {
+            val tableHScroll = rememberScrollState()
+            val dividerColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.48f)
+            val colCount = block.headers.size.coerceAtLeast(1)
+            Column(modifier = Modifier.fillMaxWidth()) {
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    val colWidth = if (colCount <= 3) {
+                        (maxWidth / colCount).coerceAtLeast(96.dp)
+                    } else {
+                        maxOf(124.dp, maxWidth / colCount)
+                    }
+                    val totalTableWidth = colWidth * colCount
+
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.92f),
+                        border = BorderStroke(
+                            width = if (isActiveTable) 1.5.dp else 1.dp,
+                            color = if (isActiveTable) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .pointerInput(isEditMode, block.id) {
+                                detectTapGestures(
+                                    onDoubleTap = if (!isEditMode) {
+                                        { callbacks.onEnterEditFromReadOnly(block.id) }
+                                    } else null,
+                                    onLongPress = if (!isEditMode) {
+                                        { callbacks.onEnterEditFromReadOnly(block.id) }
+                                    } else null,
+                                    onTap = { if (isEditMode) callbacks.onSelectTable(block.id) }
+                                )
+                            }
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalEdgeFade(tableHScroll, fadeWidth = 18.dp)
+                                .horizontalScroll(tableHScroll)
+                        ) {
+                            Column(modifier = Modifier.width(totalTableWidth)) {
+                                // Header Row (uniform IntrinsicSize.Max cell height)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(IntrinsicSize.Max)
+                                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                ) {
+                                    block.headers.forEachIndexed { colIdx, hText ->
+                                        val align = block.alignments.getOrNull(colIdx) ?: TableAlign.LEFT
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .fillMaxHeight()
+                                                .padding(horizontal = 10.dp, vertical = 9.dp),
+                                            contentAlignment = Alignment.CenterStart
+                                        ) {
+                                            if (!isEditMode) {
+                                                RenderedInlineMarkdownCellText(
+                                                    markdown = hText,
+                                                    style = MaterialTheme.typography.labelLarge.copy(
+                                                        fontSize = 13.5.sp,
+                                                        lineHeight = 19.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = MaterialTheme.colorScheme.onSurface,
+                                                        textAlign = align.toComposeAlign()
+                                                    ),
+                                                    modifier = Modifier.fillMaxWidth()
+                                                )
+                                            } else {
+                                                BasicTextField(
+                                                    value = hText,
+                                                    onValueChange = { updatedCell ->
+                                                        callbacks.onSelectTable(block.id)
+                                                        val newHeaders = block.headers.toMutableList()
+                                                        newHeaders[colIdx] = updatedCell
+                                                        callbacks.onUpdateBlockDirect(block.id, block.copy(headers = newHeaders))
+                                                    },
+                                                    textStyle = MaterialTheme.typography.labelLarge.copy(
+                                                        fontSize = 13.5.sp,
+                                                        lineHeight = 19.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = MaterialTheme.colorScheme.onSurface,
+                                                        textAlign = align.toComposeAlign()
+                                                    ),
+                                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                                    modifier = Modifier.fillMaxWidth()
+                                                )
+                                            }
+                                        }
+                                        if (colIdx < colCount - 1) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .width(0.8.dp)
+                                                    .fillMaxHeight()
+                                                    .background(dividerColor)
+                                            )
+                                        }
+                                    }
+                                }
+                                HorizontalDivider(thickness = 0.8.dp, color = dividerColor)
+
+                                // Body Rows (uniform IntrinsicSize.Max cell height + inline Markdown rendering)
+                                block.rows.forEachIndexed { rowIdx, rowCells ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(IntrinsicSize.Max)
+                                            .background(
+                                                if (rowIdx % 2 == 1) {
+                                                    MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.42f)
+                                                } else {
+                                                    Color.Transparent
+                                                }
+                                            )
+                                    ) {
+                                        for (colIdx in block.headers.indices) {
+                                            val cellVal = rowCells.getOrNull(colIdx).orEmpty()
+                                            val align = block.alignments.getOrNull(colIdx) ?: TableAlign.LEFT
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .fillMaxHeight()
+                                                    .padding(horizontal = 10.dp, vertical = 9.dp),
+                                                contentAlignment = Alignment.CenterStart
+                                            ) {
+                                                if (!isEditMode) {
+                                                    RenderedInlineMarkdownCellText(
+                                                        markdown = cellVal.ifEmpty { "—" },
+                                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                                            fontSize = 13.5.sp,
+                                                            lineHeight = 19.sp,
+                                                            color = MaterialTheme.colorScheme.onSurface,
+                                                            textAlign = align.toComposeAlign()
+                                                        ),
+                                                        modifier = Modifier.fillMaxWidth()
+                                                    )
+                                                } else {
+                                                    BasicTextField(
+                                                        value = cellVal,
+                                                        onValueChange = { updatedVal ->
+                                                            callbacks.onSelectTable(block.id)
+                                                            val newRows = block.rows.mapIndexed { rI, rList ->
+                                                                if (rI == rowIdx) {
+                                                                    List(block.headers.size) { cI ->
+                                                                        if (cI == colIdx) updatedVal else rList.getOrNull(cI).orEmpty()
+                                                                    }
+                                                                } else rList
+                                                            }
+                                                            callbacks.onUpdateBlockDirect(block.id, block.copy(rows = newRows))
+                                                        },
+                                                        textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                                            fontSize = 13.5.sp,
+                                                            lineHeight = 19.sp,
+                                                            color = MaterialTheme.colorScheme.onSurface,
+                                                            textAlign = align.toComposeAlign()
+                                                        ),
+                                                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                                        decorationBox = { inner ->
+                                                            Box {
+                                                                if (cellVal.isEmpty()) {
+                                                                    Text("—", color = MaterialTheme.colorScheme.outlineVariant, fontSize = 12.sp)
+                                                                }
+                                                                inner()
+                                                            }
+                                                        },
+                                                        modifier = Modifier.fillMaxWidth()
+                                                    )
+                                                }
+                                            }
+                                            if (colIdx < colCount - 1) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .width(0.8.dp)
+                                                        .fillMaxHeight()
+                                                        .background(dividerColor)
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (rowIdx < block.rows.lastIndex) {
+                                        HorizontalDivider(thickness = 0.8.dp, color = dividerColor)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                AnimatedVisibility(visible = isActiveTable && isEditMode) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        TableActionChip("+ 行") {
+                            val newRow = List(block.headers.size) { "" }
+                            callbacks.onUpdateBlockDirect(block.id, block.copy(rows = block.rows + listOf(newRow)))
+                        }
+                        TableActionChip("- 行") {
+                            if (block.rows.size > 1) {
+                                callbacks.onUpdateBlockDirect(block.id, block.copy(rows = block.rows.dropLast(1)))
+                            }
+                        }
+                        TableActionChip("+ 列") {
+                            callbacks.onUpdateBlockDirect(
+                                block.id,
+                                block.copy(
+                                    headers = block.headers + "新列",
+                                    alignments = block.alignments + TableAlign.LEFT,
+                                    rows = block.rows.map { it + "" }
+                                )
+                            )
+                        }
+                        TableActionChip("- 列") {
+                            if (block.headers.size > 1) {
+                                callbacks.onUpdateBlockDirect(
+                                    block.id,
+                                    block.copy(
+                                        headers = block.headers.dropLast(1),
+                                        alignments = block.alignments.dropLast(1),
+                                        rows = block.rows.map { it.dropLast(1) }
+                                    )
+                                )
+                            }
+                        }
+                        TableActionChip("对齐") {
+                            val cycled = block.alignments.map {
+                                when (it) {
+                                    TableAlign.LEFT -> TableAlign.CENTER
+                                    TableAlign.CENTER -> TableAlign.RIGHT
+                                    TableAlign.RIGHT -> TableAlign.LEFT
+                                }
+                            }
+                            callbacks.onUpdateBlockDirect(block.id, block.copy(alignments = cycled))
+                        }
+                        Spacer(Modifier.weight(1f))
+                        TableActionChip("删除", isDanger = true, onClick = { callbacks.onDeleteBlock(block.id) })
+                    }
+                }
+            }
+        }
+
+        is EditorBlock.Image -> {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.90f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(10.dp)
+                ) {
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        LocalMarkdownImage(
+                            path = block.uriOrPath,
+                            alt = block.alt,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 120.dp, max = 280.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .pointerInput(isEditMode, block.id, block.uriOrPath) {
+                                    detectTapGestures(
+                                        onDoubleTap = if (!isEditMode) {
+                                            { callbacks.onEnterEditFromReadOnly(block.id) }
+                                        } else null,
+                                        onLongPress = if (!isEditMode) {
+                                            { callbacks.onEnterEditFromReadOnly(block.id) }
+                                        } else null,
+                                        onTap = { callbacks.onPreviewImage(block.uriOrPath) }
+                                    )
+                                }
+                        )
+                        if (isEditMode) {
+                            IconButton(
+                                onClick = { callbacks.onDeleteBlock(block.id) },
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(6.dp)
+                                    .size(28.dp)
+                                    .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.55f), CircleShape)
+                            ) {
+                                Icon(MistIcons.Close, contentDescription = "移除图片", tint = MaterialTheme.colorScheme.inverseOnSurface, modifier = Modifier.size(15.dp))
+                            }
+                        }
+                    }
+                    if (block.alt.isNotBlank() || isEditMode) {
+                        Spacer(Modifier.height(6.dp))
+                        if (!isEditMode) {
+                            Text(
+                                text = block.alt,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center
+                            )
+                        } else {
+                            BasicTextField(
+                                value = block.alt,
+                                onValueChange = { callbacks.onUpdateBlockDirect(block.id, block.copy(alt = it)) },
+                                textStyle = MaterialTheme.typography.bodySmall.copy(
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        is EditorBlock.Toc -> {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.90f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(MistIcons.OutlineToc, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("目录 [TOC]", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.weight(1f))
+                        if (isEditMode) {
+                            IconButton(onClick = { callbacks.onDeleteBlock(block.id) }, modifier = Modifier.size(24.dp)) {
+                                Icon(MistIcons.Close, null, modifier = Modifier.size(14.dp))
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    if (tocHeadings.isEmpty()) {
+                        Text("暂无标题段落", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    } else {
+                        tocHeadings.forEach { h ->
+                            Text(
+                                text = "• ${h.text.ifBlank { "未命名标题" }}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { callbacks.onJumpToHeading(h.id) }
+                                    .padding(start = ((h.level - 1) * 14).dp, top = 3.dp, bottom = 3.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        is EditorBlock.Divider -> {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 10.dp)
+                    .then(if (isEditMode) Modifier.clickable { callbacks.onDeleteBlock(block.id) } else Modifier),
+                contentAlignment = Alignment.Center
+            ) {
+                HorizontalDivider(thickness = 1.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+            }
+        }
+
+        is EditorBlock.FootnoteDef -> {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "[^${block.label}]: ",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontFamily = FontFamily.Monospace
+                )
+                EditableTyporaRichLine(
+                    blockId = block.id,
+                    rawText = block.text,
+                    placeholder = if (isEditMode) "脚注解释…" else "",
+                    textStyle = MaterialTheme.typography.bodySmall.copy(color = MaterialTheme.colorScheme.onSurfaceVariant),
+                    isEditMode = isEditMode,
+                    isFocused = isFocused,
+                    pendingFocus = pendingFocus,
+                    pendingCursorPos = pendingCursorPos,
+                    focusRequestNonce = focusRequestNonce,
+                    callbacks = callbacks,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditableTyporaRichLine(
+    blockId: String,
+    rawText: String,
+    placeholder: String,
+    textStyle: TextStyle,
+    isEditMode: Boolean,
+    isFocused: Boolean,
+    pendingFocus: Boolean,
+    pendingCursorPos: Int?,
+    focusRequestNonce: Long,
+    callbacks: EditorBlockCallbacks,
+    modifier: Modifier = Modifier
+) {
+    if (!isEditMode || (!isFocused && !pendingFocus)) {
+        val readOnlyEnterAction = remember(blockId, isEditMode, callbacks) {
+            if (!isEditMode) {
+                { callbacks.onEnterEditFromReadOnly(blockId) }
+            } else {
+                null
+            }
+        }
+        RenderedInlineMarkdownText(
+            markdown = rawText,
+            style = textStyle,
+            placeholder = placeholder,
+            allowSingleTapFocus = isEditMode,
+            onFocusBlock = { tappedRawCursor -> callbacks.onFocusBlockAt(blockId, tappedRawCursor) },
+            onDoubleTapBlock = readOnlyEnterAction,
+            onLongPressBlock = readOnlyEnterAction,
+            onEditInlineMath = if (isEditMode) {
+                { range, latex -> callbacks.onOpenInlineMathEditor(blockId, range, latex) }
+            } else null,
+            modifier = modifier.fillMaxWidth()
+        )
+        return
+    }
+
+    val focusRequester = remember { FocusRequester() }
+    var tfv by remember(blockId, isFocused) {
+        val pos = (pendingCursorPos ?: rawText.length).coerceIn(0, rawText.length)
+        mutableStateOf(TextFieldValue(rawText, TextRange(pos)))
+    }
+    // Single-fire Enter guard preventing duplicate IME batchEdit / finishComposingText callbacks
+    var enterConsumedInCycle by remember(blockId, focusRequestNonce) { mutableStateOf(false) }
+
+    if (tfv.text != rawText && tfv.composition == null) {
+        val safeCursor = (pendingCursorPos ?: tfv.selection.end).coerceIn(0, rawText.length)
+        tfv = TextFieldValue(rawText, TextRange(safeCursor))
+    }
+
+    LaunchedEffect(pendingFocus, isFocused, focusRequestNonce) {
+        if (pendingFocus || isFocused) {
+            enterConsumedInCycle = false
+            if (pendingCursorPos != null) {
+                val safe = pendingCursorPos.coerceIn(0, rawText.length)
+                tfv = TextFieldValue(rawText, TextRange(safe))
+            }
+            try {
+                focusRequester.requestFocus()
+            } catch (_: Exception) {
+            }
+            callbacks.onConsumePendingFocus(blockId)
+        }
+    }
+
+    val colorScheme = MaterialTheme.colorScheme
+    val visualTrans = remember(colorScheme) {
+        TyporaLiveVisualTransformation(
+            markerColor = colorScheme.onSurfaceVariant.copy(alpha = 0.38f),
+            codeBgColor = colorScheme.surfaceContainerHighest,
+            codeTextColor = colorScheme.primary,
+            highlightBgColor = colorScheme.tertiaryContainer,
+            highlightTextColor = colorScheme.onTertiaryContainer,
+            linkColor = colorScheme.primary,
+            mathColor = colorScheme.tertiary,
+            mathBgColor = colorScheme.tertiaryContainer.copy(alpha = 0.35f)
+        )
+    }
+
+    val activeInlineMath = remember(tfv.text, tfv.selection.end) {
+        findInlineMathAtCursor(tfv.text, tfv.selection.end)
+    }
+
+    Column(modifier = modifier.fillMaxWidth()) {
+        AnimatedVisibility(
+            visible = activeInlineMath != null,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            if (activeInlineMath != null) {
+                Surface(
+                    onClick = { callbacks.onOpenInlineMathEditor(blockId, activeInlineMath.range, activeInlineMath.latex) },
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.padding(bottom = 4.dp)
+                ) {
+                    Text(
+                        text = "∑ 用模板编辑此行内公式",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
+        }
+
+        BasicTextField(
+            value = tfv,
+            onValueChange = { updated ->
+                val newText = updated.text
+                if (newText.contains('\n')) {
+                    if (!enterConsumedInCycle && isFocused) {
+                        enterConsumedInCycle = true
+                        val nlIdx = newText.indexOf('\n')
+                        val before = newText.substring(0, nlIdx)
+                        val after = newText.substring(nlIdx + 1).replace("\n", "")
+                        // Immediately strip '\n' from local TextFieldValue so any trailing IME batch callback
+                        // NEVER sees '\n' a second time!
+                        val cleanLocalText = if (nlIdx == 0 && after.isNotEmpty()) after else before
+                        tfv = TextFieldValue(cleanLocalText, TextRange(0))
+                        callbacks.onEnterPressed(blockId, nlIdx, before, after)
+                    }
+                    return@BasicTextField
+                }
+
+                val wasEmpty = tfv.text.isEmpty()
+                tfv = updated
+                callbacks.onTextFieldValueChanged(blockId, updated)
+                if (wasEmpty && updated.text.isEmpty()) {
+                    callbacks.onBackspaceAtStart(blockId)
+                }
+            },
+            textStyle = textStyle,
+            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+            visualTransformation = visualTrans,
+            decorationBox = { inner ->
+                Box {
+                    if (tfv.text.isEmpty() && placeholder.isNotEmpty()) {
+                        Text(
+                            text = placeholder,
+                            style = textStyle.copy(color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f))
+                        )
+                    }
+                    inner()
+                }
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .focusRequester(focusRequester)
+                .onFocusChanged { st -> if (st.isFocused && !isFocused) callbacks.onFocusBlockAt(blockId, tfv.selection.end) }
+                .onPreviewKeyEvent { ev ->
+                    if (ev.type == KeyEventType.KeyDown && ev.key == Key.Backspace &&
+                        tfv.selection.collapsed && tfv.selection.start == 0
+                    ) {
+                        callbacks.onBackspaceAtStart(blockId)
+                        true
+                    } else {
+                        false
+                    }
+                }
+        )
+    }
+}
+
+@Composable
+private fun TableActionChip(label: String, isDanger: Boolean = false, onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(8.dp),
+        color = if (isDanger) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceContainerHigh
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (isDanger) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+        )
+    }
+}
+
+@Composable
+private fun LocalMarkdownImage(
+    path: String,
+    alt: String,
+    modifier: Modifier = Modifier
+) {
+    val bitmap by produceState<android.graphics.Bitmap?>(initialValue = null, key1 = path) {
+        value = withContext(Dispatchers.IO) {
+            try {
+                val f = File(path)
+                if (!f.exists()) return@withContext null
+                val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(f.absolutePath, boundsOpts)
+                var sample = 1
+                while (boundsOpts.outWidth / sample > 1440 || boundsOpts.outHeight / sample > 1440) {
+                    sample *= 2
+                }
+                BitmapFactory.decodeFile(f.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    if (bitmap != null) {
+        Image(
+            bitmap = bitmap!!.asImageBitmap(),
+            contentDescription = alt,
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+        )
+    } else {
+        Box(
+            modifier = modifier
+                .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(alt.ifBlank { "图片加载中…" }, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+private fun TableAlign.toComposeAlign(): TextAlign = when (this) {
+    TableAlign.LEFT -> TextAlign.Start
+    TableAlign.CENTER -> TextAlign.Center
+    TableAlign.RIGHT -> TextAlign.End
+}
+
+private fun handleLiveBlockTextUpdate(
+    index: Int,
+    block: EditorBlock,
+    tfv: TextFieldValue,
+    blocks: MutableList<EditorBlock>,
+    pushUndo: () -> Unit,
+    onFocusTarget: (String, Int) -> Unit,
+    onTriggerDisplayMath: (String) -> Unit
+) {
+    if (index !in blocks.indices) return
+    val text = tfv.text.replace("\n", "")
+
+    if (block is EditorBlock.Paragraph && tfv.composition == null) {
+        Regex("^(#{1,6})\\s(.*)$").matchEntire(text)?.let { m ->
+            pushUndo()
+            val h = EditorBlock.Heading(level = m.groupValues[1].length, text = m.groupValues[2])
+            blocks[index] = h
+            onFocusTarget(h.id, h.text.length)
+            return
+        }
+        Regex("^[-*+]\\s\\[([ xX])]\\s(.*)$").matchEntire(text)?.let { m ->
+            pushUndo()
+            val item = EditorBlock.ListItem(kind = ListKind.TASK, checked = m.groupValues[1].equals("x", true), text = m.groupValues[2])
+            blocks[index] = item
+            onFocusTarget(item.id, item.text.length)
+            return
+        }
+        Regex("^[-*+]\\s(.*)$").matchEntire(text)?.let { m ->
+            pushUndo()
+            val item = EditorBlock.ListItem(kind = ListKind.BULLET, text = m.groupValues[1])
+            blocks[index] = item
+            onFocusTarget(item.id, item.text.length)
+            return
+        }
+        Regex("^(\\d+)\\.\\s(.*)$").matchEntire(text)?.let { m ->
+            pushUndo()
+            val item = EditorBlock.ListItem(kind = ListKind.ORDERED, orderNumber = m.groupValues[1].toIntOrNull() ?: 1, text = m.groupValues[2])
+            blocks[index] = item
+            onFocusTarget(item.id, item.text.length)
+            return
+        }
+        if (text.startsWith("> ")) {
+            pushUndo()
+            val q = EditorBlock.Quote(text = text.removePrefix("> "))
+            blocks[index] = q
+            onFocusTarget(q.id, q.text.length)
+            return
+        }
+        if (text == "---" || text == "***") {
+            pushUndo()
+            blocks[index] = EditorBlock.Divider()
+            val trail = EditorBlock.Paragraph()
+            blocks.add(index + 1, trail)
+            onFocusTarget(trail.id, 0)
+            return
+        }
+        if (text.equals("[TOC]", ignoreCase = true)) {
+            pushUndo()
+            blocks[index] = EditorBlock.Toc()
+            val trail = EditorBlock.Paragraph()
+            blocks.add(index + 1, trail)
+            onFocusTarget(trail.id, 0)
+            return
+        }
+        if (text == "$$") {
+            pushUndo()
+            val mBlk = EditorBlock.MathDisplay(latex = "")
+            blocks[index] = mBlk
+            val trail = EditorBlock.Paragraph()
+            blocks.add(index + 1, trail)
+            onTriggerDisplayMath(mBlk.id)
+            return
+        }
+        if (text.startsWith("```") && text.length >= 3) {
+            val lang = text.removePrefix("```").trim()
+            if (text.endsWith(" ")) {
+                pushUndo()
+                blocks[index] = EditorBlock.CodeFence(language = lang.ifBlank { "kotlin" }, code = "")
+                return
+            }
+        }
+    }
+
+    blocks[index] = block.withUpdatedText(text)
+}
+
+private fun handleBackspaceAtStart(
+    index: Int,
+    block: EditorBlock,
+    blocks: MutableList<EditorBlock>,
+    pushUndo: () -> Unit,
+    onFocusTarget: (String, Int) -> Unit
+) {
+    if (index !in blocks.indices) return
+    val currentText = block.editableTextOrNull().orEmpty()
+
+    if (block !is EditorBlock.Paragraph) {
+        pushUndo()
+        val unwrapped = EditorBlock.Paragraph(text = currentText)
+        blocks[index] = unwrapped
+        onFocusTarget(unwrapped.id, 0)
+        return
+    }
+
+    if (index > 0) {
+        val prev = blocks[index - 1]
+        val prevText = prev.editableTextOrNull()
+        if (prevText != null) {
+            pushUndo()
+            val joinCursor = prevText.length
+            val merged = prev.withUpdatedText(prevText + currentText)
+            blocks[index - 1] = merged
+            blocks.removeAt(index)
+            onFocusTarget(merged.id, joinCursor)
+        } else if (currentText.isEmpty()) {
+            pushUndo()
+            blocks.removeAt(index)
+        }
+    }
+}

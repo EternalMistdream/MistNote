@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Monochrome M + Integral strictly inside the 66% safe zone (18..90) -->
+    <path
+        android:fillColor="#000000"
+        android:pathData="M30,72V38C30,36.8 31,36 32.2,36H36.6C37.4,36 38.2,36.4 38.7,37.1L54,57.4L69.3,37.1C69.8,36.4 70.6,36 71.4,36H75.8C77,36 78,36.8 78,38V72C78,73.2 77,74 75.8,74H72.2C71,74 70,73.2 70,72V47.5L56.3,65.5C55.1,67 52.9,67 51.7,65.5L38,47.5V72C38,73.2 37,74 35.8,74H32.2C31,74 30,73.2 30,72Z" />
+    <path
+        android:fillColor="#000000"
+        android:pathData="M58.5,27C54.2,27 51.8,31.2 50.8,39.5L48.2,64.8C47.5,71.2 45.8,75 43.2,75C41.8,75 40.9,74.2 40.5,73.2C39.2,73.8 38.5,75.1 38.8,76.6C39.2,78.8 41.3,80.4 43.9,80.4C48.5,80.4 51.6,76.1 52.7,67.5L55.3,42.3C56.0,35.8 57.6,32.2 60.1,32.2C61.3,32.2 62.1,32.9 62.5,33.9C63.8,33.3 64.5,32.0 64.2,30.5C63.8,28.4 61.5,27 58.5,27Z" />
+</vector>

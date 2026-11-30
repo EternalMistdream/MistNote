@@ -1,0 +1,318 @@
+package com.mistdream.mistnote
+
+import android.graphics.BitmapFactory
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import com.mistdream.mistnote.data.CropTargetCategory
+import com.mistdream.mistnote.data.MistNoteRepository
+import com.mistdream.mistnote.data.NoteDocument
+import com.mistdream.mistnote.data.WorkspaceStateHolder
+import com.mistdream.mistnote.ui.components.PendingCropRequest
+import com.mistdream.mistnote.ui.components.UniversalImageCropperOverlay
+import com.mistdream.mistnote.ui.editor.TyporaEditorScreen
+import com.mistdream.mistnote.ui.home.NotebookShelfScreen
+import com.mistdream.mistnote.ui.perf.HighRefreshRateController
+import com.mistdream.mistnote.ui.perf.LtpoFrameRateGuard
+import com.mistdream.mistnote.ui.settings.SettingsScreen
+import com.mistdream.mistnote.ui.settings.TagManagementScreen
+import com.mistdream.mistnote.ui.theme.MistMotion
+import com.mistdream.mistnote.ui.theme.MistNoteTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+private sealed interface AppRoute {
+    data object Shelf : AppRoute
+    data class NoteDetail(val doc: NoteDocument) : AppRoute
+    data object Settings : AppRoute
+    data object TagManagement : AppRoute
+}
+
+class MainActivity : ComponentActivity() {
+
+    private var lockedHz by mutableIntStateOf(120)
+    private lateinit var stateHolder: WorkspaceStateHolder
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        lockedHz = HighRefreshRateController.lockWindowHighRefreshRate(this)
+        stateHolder = WorkspaceStateHolder(MistNoteRepository(applicationContext))
+
+        setContent {
+            MistNoteRoot(
+                stateHolder = stateHolder,
+                lockedRefreshHz = lockedHz
+            )
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            // Re-assert 120Hz display mode whenever returning from system photo picker / camera intents
+            lockedHz = HighRefreshRateController.lockWindowHighRefreshRate(this)
+        }
+    }
+}
+
+@Composable
+private fun MistNoteRoot(
+    stateHolder: WorkspaceStateHolder,
+    lockedRefreshHz: Int
+) {
+    val scope = rememberCoroutineScope()
+    val uiState by stateHolder.uiState.collectAsState()
+    val isSaving by stateHolder.isSaving.collectAsState()
+
+    var selectedNotebookId by remember { mutableStateOf<String?>(null) }
+    var currentRoute by remember { mutableStateOf<AppRoute>(AppRoute.Shelf) }
+    var pendingCropRequest by remember { mutableStateOf<PendingCropRequest?>(null) }
+    var screenActivityBusy by remember { mutableStateOf(false) }
+
+    val bgBitmap by produceState<android.graphics.Bitmap?>(
+        initialValue = null,
+        key1 = uiState.globalBackgroundUri
+    ) {
+        val p = uiState.globalBackgroundUri
+        value = if (p.isNullOrBlank()) {
+            null
+        } else {
+            withContext(Dispatchers.IO) {
+                try {
+                    val f = File(p)
+                    if (!f.exists()) return@withContext null
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeFile(f.absolutePath, bounds)
+                    var sample = 1
+                    while (bounds.outWidth / sample > 1600 || bounds.outHeight / sample > 2400) sample *= 2
+                    BitmapFactory.decodeFile(f.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
+    }
+
+    MistNoteTheme(themeMode = uiState.themeMode, dynamicColor = uiState.dynamicColor) {
+        LtpoFrameRateGuard(
+            externalBusySignal = isSaving || screenActivityBusy || pendingCropRequest != null
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background)
+            ) {
+                // Global Custom Background Wallpaper + Readability Scrim Layer
+                if (bgBitmap != null) {
+                    Image(
+                        bitmap = bgBitmap!!.asImageBitmap(),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.background.copy(alpha = uiState.backgroundMaskAlpha))
+                    )
+                }
+
+                // Silky 120Hz Physics Navigation Transitions
+                AnimatedContent(
+                    targetState = currentRoute,
+                    transitionSpec = {
+                        val isForward = targetState !is AppRoute.Shelf &&
+                            !(initialState is AppRoute.TagManagement && targetState is AppRoute.Settings)
+                        if (isForward) {
+                            (slideInHorizontally(
+                                initialOffsetX = { it / 4 },
+                                animationSpec = MistMotion.smoothSpring()
+                            ) + fadeIn(tween(220, easing = MistMotion.EmphasizedDecelerate)) + scaleIn(initialScale = 0.97f, animationSpec = MistMotion.smoothSpring())) togetherWith
+                                (slideOutHorizontally(
+                                    targetOffsetX = { -it / 6 },
+                                    animationSpec = MistMotion.gentleNoBounceSpring()
+                                ) + fadeOut(tween(180)))
+                        } else {
+                            (slideInHorizontally(
+                                initialOffsetX = { -it / 6 },
+                                animationSpec = MistMotion.smoothSpring()
+                            ) + fadeIn(tween(220, easing = MistMotion.EmphasizedDecelerate))) togetherWith
+                                (slideOutHorizontally(
+                                    targetOffsetX = { it / 4 },
+                                    animationSpec = MistMotion.gentleNoBounceSpring()
+                                ) + fadeOut(tween(180)) + scaleOut(targetScale = 0.97f))
+                        }
+                    },
+                    contentKey = { route ->
+                        when (route) {
+                            AppRoute.Shelf -> "shelf"
+                            is AppRoute.NoteDetail -> "note_${route.doc.meta.id}"
+                            AppRoute.Settings -> "settings"
+                            AppRoute.TagManagement -> "tag_mgmt"
+                        }
+                    },
+                    label = "appRouteTransition"
+                ) { route ->
+                    when (route) {
+                        AppRoute.Shelf -> {
+                            NotebookShelfScreen(
+                                notebooks = uiState.notebooks,
+                                notes = uiState.notes,
+                                globalTags = uiState.globalTags,
+                                selectedNotebookId = selectedNotebookId,
+                                hasGlobalBackground = bgBitmap != null,
+                                repository = stateHolder.repository,
+                                onShelfScrollOrSheetActive = { screenActivityBusy = it },
+                                onSelectNotebook = { selectedNotebookId = it },
+                                onCreateNote = { targetNbId ->
+                                    val newDoc = stateHolder.createNewNote(targetNbId)
+                                    currentRoute = AppRoute.NoteDetail(newDoc)
+                                },
+                                onOpenNote = { meta ->
+                                    // Always use freshest NoteMeta from StateFlow!
+                                    val latestMeta = uiState.notes.find { it.id == meta.id } ?: meta
+                                    val md = stateHolder.repository.readNoteMarkdown(latestMeta)
+                                    currentRoute = AppRoute.NoteDetail(NoteDocument(latestMeta, md))
+                                },
+                                onSaveNotebook = { savedNb ->
+                                    stateHolder.upsertNotebook(savedNb)
+                                },
+                                onDeleteNotebook = { targetNb ->
+                                    stateHolder.deleteNotebook(targetNb.id)
+                                    if (selectedNotebookId == targetNb.id) selectedNotebookId = null
+                                },
+                                onRequestCropNotebookCover = { srcUri, onReady ->
+                                    pendingCropRequest = PendingCropRequest(
+                                        sourceUri = srcUri,
+                                        category = CropTargetCategory.NOTEBOOK_COVER,
+                                        onCroppedSaved = onReady
+                                    )
+                                },
+                                onTogglePinNote = { meta -> stateHolder.togglePinNote(meta.id) },
+                                onMoveNote = { meta, targetNbId -> stateHolder.moveNote(meta.id, targetNbId) },
+                                onDeleteNote = { meta -> stateHolder.deleteNote(meta.id) },
+                                onImportMdUri = { uri, targetNbId ->
+                                    scope.launch {
+                                        val imported = stateHolder.importMarkdown(uri, targetNbId)
+                                        if (imported != null) {
+                                            currentRoute = AppRoute.NoteDetail(imported)
+                                        }
+                                    }
+                                },
+                                onOpenSettings = { currentRoute = AppRoute.Settings }
+                            )
+                        }
+
+                        is AppRoute.NoteDetail -> {
+                            val liveMeta = uiState.notes.find { it.id == route.doc.meta.id } ?: route.doc.meta
+                            TyporaEditorScreen(
+                                noteMeta = liveMeta,
+                                initialMarkdown = route.doc.markdownBody,
+                                notebooks = uiState.notebooks,
+                                globalTags = uiState.globalTags,
+                                hasGlobalBackground = bgBitmap != null,
+                                autoContinueListOnEnter = uiState.autoContinueListOnEnter,
+                                repository = stateHolder.repository,
+                                onEditorActivityStateChange = { screenActivityBusy = it },
+                                onRequestCropInlineImage = { srcUri, onReady ->
+                                    pendingCropRequest = PendingCropRequest(
+                                        sourceUri = srcUri,
+                                        category = CropTargetCategory.NOTE_INLINE_IMAGE,
+                                        onCroppedSaved = onReady
+                                    )
+                                },
+                                onCreateGlobalTag = { name, color ->
+                                    stateHolder.createOrGetGlobalTag(name, color)
+                                },
+                                onCommitSaveSnapshot = { snapshot ->
+                                    stateHolder.saveNoteSnapshot(route.doc.meta.id, snapshot)
+                                },
+                                onDeleteNote = {
+                                    stateHolder.deleteNote(route.doc.meta.id)
+                                    currentRoute = AppRoute.Shelf
+                                },
+                                onExitReadModeToShelf = {
+                                    screenActivityBusy = false
+                                    currentRoute = AppRoute.Shelf
+                                }
+                            )
+                        }
+
+                        AppRoute.Settings -> {
+                            SettingsScreen(
+                                themeMode = uiState.themeMode,
+                                dynamicColor = uiState.dynamicColor,
+                                globalBackgroundUri = uiState.globalBackgroundUri,
+                                backgroundMaskAlpha = uiState.backgroundMaskAlpha,
+                                autoContinueListOnEnter = uiState.autoContinueListOnEnter,
+                                globalTags = uiState.globalTags,
+                                lockedRefreshHz = lockedRefreshHz,
+                                onUpdateTheme = { mode, dyn -> stateHolder.updateTheme(mode, dyn) },
+                                onRequestCropGlobalBackground = { srcUri ->
+                                    pendingCropRequest = PendingCropRequest(
+                                        sourceUri = srcUri,
+                                        category = CropTargetCategory.GLOBAL_BACKGROUND,
+                                        onCroppedSaved = { path -> stateHolder.updateGlobalBackground(path) }
+                                    )
+                                },
+                                onClearGlobalBackground = { stateHolder.updateGlobalBackground(null) },
+                                onUpdateMaskAlpha = { alpha -> stateHolder.updateBackgroundMaskAlpha(alpha) },
+                                onUpdateAutoContinueList = { enabled -> stateHolder.updateAutoContinueListOnEnter(enabled) },
+                                onOpenTagManagement = { currentRoute = AppRoute.TagManagement },
+                                onNavigateBack = { currentRoute = AppRoute.Shelf }
+                            )
+                        }
+
+                        AppRoute.TagManagement -> {
+                            TagManagementScreen(
+                                globalTags = uiState.globalTags,
+                                notes = uiState.notes,
+                                onCreateTag = { name, color -> stateHolder.createOrGetGlobalTag(name, color) },
+                                onUpdateTag = { id, name, color -> stateHolder.updateGlobalTag(id, name, color) },
+                                onDeleteTag = { id -> stateHolder.deleteGlobalTag(id) },
+                                onNavigateBack = { currentRoute = AppRoute.Settings }
+                            )
+                        }
+                    }
+                }
+
+                // Universal Pre-Save Image Cropper Overlay (Covers, Global Background, Note Images)
+                UniversalImageCropperOverlay(
+                    request = pendingCropRequest,
+                    repository = stateHolder.repository,
+                    onDismiss = { pendingCropRequest = null }
+                )
+            }
+        }
+    }
+}
