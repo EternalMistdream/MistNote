@@ -189,6 +189,7 @@ private fun MistNoteRoot(
                                 notebooks = uiState.notebooks,
                                 notes = uiState.notes,
                                 globalTags = uiState.globalTags,
+                                recentTagIds = uiState.recentTagIds,
                                 selectedNotebookId = selectedNotebookId,
                                 hasGlobalBackground = bgBitmap != null,
                                 repository = stateHolder.repository,
@@ -219,6 +220,13 @@ private fun MistNoteRoot(
                                     )
                                 },
                                 onTogglePinNote = { meta -> stateHolder.togglePinNote(meta.id) },
+                                onUpdateNoteTags = { noteId, orderedTagIds ->
+                                    stateHolder.updateNoteTagsImmediately(noteId, orderedTagIds)
+                                },
+                                onCreateGlobalTag = { name, color ->
+                                    stateHolder.createOrGetGlobalTag(name, color)
+                                },
+                                onRecordTagUsed = { tagId -> stateHolder.recordTagUsed(tagId) },
                                 onMoveNote = { meta, targetNbId -> stateHolder.moveNote(meta.id, targetNbId) },
                                 onDeleteNote = { meta -> stateHolder.deleteNote(meta.id) },
                                 onImportMdUri = { uri, targetNbId ->
@@ -240,6 +248,7 @@ private fun MistNoteRoot(
                                 initialMarkdown = route.doc.markdownBody,
                                 notebooks = uiState.notebooks,
                                 globalTags = uiState.globalTags,
+                                recentTagIds = uiState.recentTagIds,
                                 hasGlobalBackground = bgBitmap != null,
                                 autoContinueListOnEnter = uiState.autoContinueListOnEnter,
                                 repository = stateHolder.repository,
@@ -254,6 +263,7 @@ private fun MistNoteRoot(
                                 onCreateGlobalTag = { name, color ->
                                     stateHolder.createOrGetGlobalTag(name, color)
                                 },
+                                onRecordTagUsed = { tagId -> stateHolder.recordTagUsed(tagId) },
                                 onCommitSaveSnapshot = { snapshot ->
                                     stateHolder.saveNoteSnapshot(route.doc.meta.id, snapshot)
                                 },

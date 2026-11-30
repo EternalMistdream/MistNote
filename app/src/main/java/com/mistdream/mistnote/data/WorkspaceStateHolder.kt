@@ -122,18 +122,32 @@ class WorkspaceStateHolder(
             val updatedNbs = state.notebooks.map {
                 if (it.id == snapshot.notebookId) it.copy(updatedAt = System.currentTimeMillis()) else it
             }
-            state.copy(notes = updatedNotes, notebooks = updatedNbs)
+            val addedTagIds = existing?.let { snapshot.tagIds.filterNot { id -> id in it.tagIds } } ?: snapshot.tagIds
+            state.copy(
+                notes = updatedNotes,
+                notebooks = updatedNbs,
+                recentTagIds = mergeRecentTagIds(state.recentTagIds, addedTagIds)
+            )
         }
         return savedMeta
     }
 
     fun updateNoteTagsImmediately(noteId: String, orderedTagIds: List<String>) {
         commitAndPersist { cur ->
+            val prevIds = cur.notes.find { it.id == noteId }?.tagIds.orEmpty()
+            val newlyAdded = orderedTagIds.filterNot { it in prevIds }
             cur.copy(
                 notes = cur.notes.map { n ->
                     if (n.id == noteId) n.copy(tagIds = orderedTagIds, updatedAt = System.currentTimeMillis()) else n
-                }
+                },
+                recentTagIds = mergeRecentTagIds(cur.recentTagIds, newlyAdded)
             )
+        }
+    }
+
+    fun recordTagUsed(tagId: String) {
+        commitAndPersist { cur ->
+            cur.copy(recentTagIds = mergeRecentTagIds(cur.recentTagIds, listOf(tagId)))
         }
     }
 
@@ -184,11 +198,17 @@ class WorkspaceStateHolder(
         val clean = rawName.trim()
         if (clean.isEmpty()) return null
         val existing = _uiState.value.globalTags.find { it.name.equals(clean, ignoreCase = true) }
-        if (existing != null) return existing
+        if (existing != null) {
+            recordTagUsed(existing.id)
+            return existing
+        }
 
         val newTag = NoteTag(name = clean, colorArgb = colorArgb)
         commitAndPersist { cur ->
-            cur.copy(globalTags = cur.globalTags + newTag)
+            cur.copy(
+                globalTags = cur.globalTags + newTag,
+                recentTagIds = mergeRecentTagIds(cur.recentTagIds, listOf(newTag.id))
+            )
         }
         return newTag
     }
@@ -209,12 +229,19 @@ class WorkspaceStateHolder(
         commitAndPersist { cur ->
             cur.copy(
                 globalTags = cur.globalTags.filterNot { it.id == tagId },
+                recentTagIds = cur.recentTagIds.filterNot { it == tagId },
                 // Synchronously clean up association across ALL notes!
                 notes = cur.notes.map { n ->
                     if (tagId in n.tagIds) n.copy(tagIds = n.tagIds.filterNot { it == tagId }) else n
                 }
             )
         }
+    }
+
+    private fun mergeRecentTagIds(existing: List<String>, used: List<String>): List<String> {
+        if (used.isEmpty()) return existing
+        val head = used.distinct()
+        return (head + existing.filterNot { it in head }).take(24)
     }
 
     // --- Theme & Global Background Management ---

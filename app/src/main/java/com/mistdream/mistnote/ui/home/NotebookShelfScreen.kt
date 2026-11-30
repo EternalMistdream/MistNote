@@ -73,9 +73,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.ViewConfiguration
 import androidx.compose.ui.text.font.FontFamily
@@ -88,6 +90,7 @@ import com.mistdream.mistnote.data.MistNoteRepository
 import com.mistdream.mistnote.data.NoteMeta
 import com.mistdream.mistnote.data.NoteTag
 import com.mistdream.mistnote.data.Notebook
+import com.mistdream.mistnote.ui.editor.NoteTagPickerDrawer
 import com.mistdream.mistnote.ui.icons.MistIcons
 import com.mistdream.mistnote.ui.theme.MistMotion
 import kotlinx.coroutines.launch
@@ -102,6 +105,7 @@ fun NotebookShelfScreen(
     notebooks: List<Notebook>,
     notes: List<NoteMeta>,
     globalTags: List<NoteTag>,
+    recentTagIds: List<String>,
     selectedNotebookId: String?,
     hasGlobalBackground: Boolean,
     repository: MistNoteRepository,
@@ -113,12 +117,16 @@ fun NotebookShelfScreen(
     onDeleteNotebook: (Notebook) -> Unit,
     onRequestCropNotebookCover: (sourceUri: Uri, onCroppedReady: (String) -> Unit) -> Unit,
     onTogglePinNote: (NoteMeta) -> Unit,
+    onUpdateNoteTags: (noteId: String, orderedTagIds: List<String>) -> Unit,
+    onCreateGlobalTag: (name: String, colorArgb: Long) -> NoteTag?,
+    onRecordTagUsed: (tagId: String) -> Unit,
     onMoveNote: (NoteMeta, String) -> Unit,
     onDeleteNote: (NoteMeta) -> Unit,
     onImportMdUri: (Uri, String) -> Unit,
     onOpenSettings: () -> Unit
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val shelfRowState = rememberLazyListState()
@@ -132,15 +140,18 @@ fun NotebookShelfScreen(
     var editingNotebook by remember { mutableStateOf<Notebook?>(null) }
     var creatingNotebook by remember { mutableStateOf(false) }
     var movingNoteTarget by remember { mutableStateOf<NoteMeta?>(null) }
+    var tagEditingNoteId by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(
         listState.isScrollInProgress,
         shelfRowState.isScrollInProgress,
         editingNotebook != null,
-        creatingNotebook
+        creatingNotebook,
+        tagEditingNoteId != null
     ) {
         onShelfScrollOrSheetActive(
-            listState.isScrollInProgress || shelfRowState.isScrollInProgress || editingNotebook != null || creatingNotebook
+            listState.isScrollInProgress || shelfRowState.isScrollInProgress ||
+                editingNotebook != null || creatingNotebook || tagEditingNoteId != null
         )
     }
 
@@ -584,6 +595,10 @@ fun NotebookShelfScreen(
                         notebookName = nbName,
                         orderedTags = orderedNoteTags,
                         onClick = { onOpenNote(note) },
+                        onLongClickManageTags = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            tagEditingNoteId = note.id
+                        },
                         onTogglePin = { onTogglePinNote(note) },
                         onMove = { movingNoteTarget = note },
                         onShare = {
@@ -656,6 +671,59 @@ fun NotebookShelfScreen(
                 if (target != null) onDeleteNotebook(target)
             }
         )
+
+        // Note Tag Add/Remove/Reorder Drawer (Long-press note card in shelf)
+        val tagTargetNote = notes.find { it.id == tagEditingNoteId }
+        NoteTagPickerDrawer(
+            visible = tagTargetNote != null,
+            noteTitle = tagTargetNote?.title?.ifBlank { "未命名笔记" },
+            boundTagIds = tagTargetNote?.tagIds.orEmpty(),
+            globalTags = globalTags,
+            recentTagIds = recentTagIds,
+            onToggleBindTag = { tagId ->
+                val target = tagTargetNote ?: return@NoteTagPickerDrawer
+                val current = target.tagIds
+                val next = if (tagId in current) {
+                    current.filterNot { it == tagId }
+                } else {
+                    onRecordTagUsed(tagId)
+                    current + tagId
+                }
+                onUpdateNoteTags(target.id, next)
+            },
+            onCreateAndBindTag = { name, colorArgb ->
+                val target = tagTargetNote ?: return@NoteTagPickerDrawer
+                val created = onCreateGlobalTag(name, colorArgb)
+                if (created != null) {
+                    if (created.id !in target.tagIds) {
+                        onUpdateNoteTags(target.id, target.tagIds + created.id)
+                    } else {
+                        onRecordTagUsed(created.id)
+                    }
+                }
+            },
+            onMoveTagLeft = { tid ->
+                val target = tagTargetNote ?: return@NoteTagPickerDrawer
+                val list = target.tagIds.toMutableList()
+                val idx = list.indexOf(tid)
+                if (idx > 0) {
+                    val item = list.removeAt(idx)
+                    list.add(idx - 1, item)
+                    onUpdateNoteTags(target.id, list)
+                }
+            },
+            onMoveTagRight = { tid ->
+                val target = tagTargetNote ?: return@NoteTagPickerDrawer
+                val list = target.tagIds.toMutableList()
+                val idx = list.indexOf(tid)
+                if (idx >= 0 && idx < list.lastIndex) {
+                    val item = list.removeAt(idx)
+                    list.add(idx + 1, item)
+                    onUpdateNoteTags(target.id, list)
+                }
+            },
+            onDismiss = { tagEditingNoteId = null }
+        )
     }
 
     // Move Note Dialog
@@ -702,6 +770,7 @@ private fun NoteListCard(
     notebookName: String,
     orderedTags: List<NoteTag>,
     onClick: () -> Unit,
+    onLongClickManageTags: () -> Unit,
     onTogglePin: () -> Unit,
     onMove: () -> Unit,
     onShare: () -> Unit,
@@ -721,7 +790,7 @@ private fun NoteListCard(
             .fillMaxWidth()
             .combinedClickable(
                 onClick = onClick,
-                onLongClick = { menuExpanded = true }
+                onLongClick = onLongClickManageTags
             )
     ) {
         Column(modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp)) {
@@ -759,6 +828,10 @@ private fun NoteListCard(
                         shape = RoundedCornerShape(16.dp),
                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
                     ) {
+                        DropdownMenuItem(
+                            text = { Text("管理笔记标签") },
+                            onClick = { menuExpanded = false; onLongClickManageTags() }
+                        )
                         DropdownMenuItem(
                             text = { Text(if (note.isPinned) "取消置顶" else "置顶笔记") },
                             onClick = { menuExpanded = false; onTogglePin() }

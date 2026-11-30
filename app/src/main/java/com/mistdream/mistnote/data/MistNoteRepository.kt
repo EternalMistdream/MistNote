@@ -118,6 +118,23 @@ class MistNoteRepository(private val context: Context) {
                 }
             }
 
+            val recentArr = root.optJSONArray("recentTagIds")
+            val recentTagIds = if (recentArr != null) {
+                buildList {
+                    for (i in 0 until recentArr.length()) {
+                        val tid = recentArr.optString(i, "")
+                        if (tid in validTagIds && tid !in this) add(tid)
+                    }
+                }
+            } else {
+                buildList {
+                    notes.sortedByDescending { it.updatedAt }.forEach { n ->
+                        n.tagIds.forEach { tid -> if (tid in validTagIds && tid !in this) add(tid) }
+                    }
+                    globalTags.forEach { t -> if (t.id !in this) add(t.id) }
+                }
+            }
+
             if (notebooks.isEmpty()) {
                 val initial = createInitialSeed()
                 saveWorkspaceInternal(initial)
@@ -127,6 +144,7 @@ class MistNoteRepository(private val context: Context) {
                     notebooks = notebooks,
                     notes = notes,
                     globalTags = globalTags,
+                    recentTagIds = recentTagIds,
                     themeMode = themeMode,
                     dynamicColor = dynamicColor,
                     globalBackgroundUri = globalBg,
@@ -166,6 +184,10 @@ class MistNoteRepository(private val context: Context) {
             tagsArr.put(obj)
         }
         root.put("globalTags", tagsArr)
+
+        val recentArr = JSONArray()
+        state.recentTagIds.forEach { recentArr.put(it) }
+        root.put("recentTagIds", recentArr)
 
         val nbArr = JSONArray()
         state.notebooks.forEach { nb ->
@@ -427,6 +449,7 @@ class MistNoteRepository(private val context: Context) {
             notebooks = listOf(nbDefault, nbMath, nbCs, nbJournal),
             notes = listOf(n1, n2, n3, n4),
             globalTags = starterTags,
+            recentTagIds = starterTags.map { it.id },
             themeMode = AppThemeMode.SYSTEM,
             dynamicColor = true,
             globalBackgroundUri = null,

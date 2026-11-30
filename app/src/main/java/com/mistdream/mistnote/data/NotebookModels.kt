@@ -121,6 +121,7 @@ data class WorkspaceUiState(
     val notebooks: List<Notebook> = emptyList(),
     val notes: List<NoteMeta> = emptyList(),
     val globalTags: List<NoteTag> = emptyList(),
+    val recentTagIds: List<String> = emptyList(),
     val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
     val dynamicColor: Boolean = true,
     val globalBackgroundUri: String? = null,

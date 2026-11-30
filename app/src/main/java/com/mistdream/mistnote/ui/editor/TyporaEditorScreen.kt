@@ -30,6 +30,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -40,11 +41,13 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -88,6 +91,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -108,6 +112,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -158,12 +163,16 @@ import com.mistdream.mistnote.ui.theme.horizontalEdgeFade
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private data class DocHistoryEntry(
     val title: String,
@@ -215,18 +224,21 @@ fun TyporaEditorScreen(
     initialMarkdown: String,
     notebooks: List<Notebook>,
     globalTags: List<NoteTag>,
+    recentTagIds: List<String>,
     hasGlobalBackground: Boolean,
     autoContinueListOnEnter: Boolean,
     repository: MistNoteRepository,
     onEditorActivityStateChange: (Boolean) -> Unit,
     onRequestCropInlineImage: (sourceUri: Uri, onCroppedPathReady: (String) -> Unit) -> Unit,
     onCreateGlobalTag: (name: String, colorArgb: Long) -> NoteTag?,
+    onRecordTagUsed: (tagId: String) -> Unit,
     onCommitSaveSnapshot: (NoteSnapshot) -> Unit,
     onDeleteNote: () -> Unit,
     onExitReadModeToShelf: () -> Unit
 ) {
     val context = LocalContext.current
     val hostView = LocalView.current
+    val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -248,7 +260,13 @@ fun TyporaEditorScreen(
 
     // --- Core Read-Only vs Edit Mode State Machine ---
     var viewMode by remember(noteMeta.id) { mutableStateOf(NoteViewMode.READ_ONLY) }
+    var previousViewMode by remember(noteMeta.id) { mutableStateOf(NoteViewMode.READ_ONLY) }
     val isEditMode = viewMode == NoteViewMode.EDIT
+
+    // Anchors for centering the edited cursor line when returning to Read-Only mode
+    var lastEditedBlockId by remember(noteMeta.id) { mutableStateOf<String?>(null) }
+    var lastEditedBlockIndex by remember(noteMeta.id) { mutableIntStateOf(-1) }
+    var lastEditedCursorFraction by remember(noteMeta.id) { mutableFloatStateOf(0.5f) }
 
     var baselineSnapshot by remember(noteMeta.id) {
         mutableStateOf(
@@ -326,9 +344,16 @@ fun TyporaEditorScreen(
         )
     }
 
-    // Enforce pure Read-Only cleanup whenever entering READ_ONLY mode
+    val imeInsets = WindowInsets.ime
+
+    // Enforce pure Read-Only cleanup & smoothly center the cursor's line in viewport when entering READ_ONLY mode
     LaunchedEffect(viewMode) {
+        val wasEdit = previousViewMode == NoteViewMode.EDIT
+        previousViewMode = viewMode
         if (viewMode == NoteViewMode.READ_ONLY) {
+            val anchorBlockId = lastEditedBlockId
+            val anchorFallbackIdx = lastEditedBlockIndex
+            val anchorCursorFrac = lastEditedCursorFraction
             focusedBlockId = null
             pendingFocusBlockId = null
             pendingCursorPosition = null
@@ -338,6 +363,36 @@ fun TyporaEditorScreen(
             showFindReplaceBar = false
             isSourceMode = false
             dismissSoftKeyboardForOverlay()
+
+            if (wasEdit) {
+                withTimeoutOrNull(360L) {
+                    snapshotFlow { imeInsets.getBottom(density) }.first { it == 0 }
+                }
+                withFrameNanos { }
+
+                val blkIdx = anchorBlockId?.let { id -> blocks.indexOfFirst { it.id == id } }
+                    ?.takeIf { it >= 0 }
+                    ?: anchorFallbackIdx.takeIf { it in blocks.indices }
+                    ?: -1
+                if (blkIdx >= 0) {
+                    val targetItemIndex = blkIdx + 1 // +1 for header_meta_and_title item
+                    if (listState.layoutInfo.visibleItemsInfo.none { it.index == targetItemIndex }) {
+                        listState.scrollToItem(targetItemIndex)
+                        withFrameNanos { }
+                    }
+                    val layoutInfo = listState.layoutInfo
+                    val itemInfo = layoutInfo.visibleItemsInfo.find { it.index == targetItemIndex }
+                    if (itemInfo != null) {
+                        val cursorYInItem = (itemInfo.size * anchorCursorFrac).roundToInt()
+                        val itemCursorY = itemInfo.offset + cursorYInItem
+                        val viewportCenterY = (layoutInfo.viewportStartOffset + layoutInfo.viewportEndOffset) / 2
+                        val delta = (itemCursorY - viewportCenterY).toFloat()
+                        if (abs(delta) > 4f) {
+                            listState.animateScrollBy(delta, animationSpec = MistMotion.smoothSpring())
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -371,7 +426,17 @@ fun TyporaEditorScreen(
         }
     }
 
+    fun captureCursorAnchorBeforeExit() {
+        val fId = focusedBlockId
+        lastEditedBlockId = fId
+        lastEditedBlockIndex = fId?.let { id -> blocks.indexOfFirst { it.id == id } } ?: -1
+        val txt = fId?.let { id -> blocks.find { it.id == id }?.editableTextOrNull() }.orEmpty()
+        val sel = activeFieldHolder.value.selection.end.coerceIn(0, txt.length)
+        lastEditedCursorFraction = if (txt.isEmpty()) 0.5f else (sel.toFloat() / txt.length.toFloat()).coerceIn(0f, 1f)
+    }
+
     fun commitDraftAndExitToReadMode() {
+        captureCursorAnchorBeforeExit()
         if (isSourceMode) {
             blocks.clear()
             blocks.addAll(MarkdownCodec.parse(sourceCodeText))
@@ -386,6 +451,7 @@ fun TyporaEditorScreen(
     }
 
     fun discardDraftAndExitToReadMode() {
+        captureCursorAnchorBeforeExit()
         title = baselineSnapshot.title
         currentNotebookId = baselineSnapshot.notebookId
         currentTagIds.clear()
@@ -429,6 +495,7 @@ fun TyporaEditorScreen(
                 if (draft != baselineSnapshot) {
                     showUnsavedExitDialog = true
                 } else {
+                    captureCursorAnchorBeforeExit()
                     viewMode = NoteViewMode.READ_ONLY
                 }
             }
@@ -1559,19 +1626,26 @@ fun TyporaEditorScreen(
             // Tag Picker & Order Drawer
             NoteTagPickerDrawer(
                 visible = showTagPickerDrawer && isEditMode,
+                noteTitle = title.ifBlank { "未命名笔记" },
                 boundTagIds = currentTagIds,
                 globalTags = globalTags,
+                recentTagIds = recentTagIds,
                 onToggleBindTag = { tagId ->
                     if (tagId in currentTagIds) {
                         currentTagIds.remove(tagId)
                     } else {
                         currentTagIds.add(tagId)
+                        onRecordTagUsed(tagId)
                     }
                 },
                 onCreateAndBindTag = { name, color ->
                     val created = onCreateGlobalTag(name, color)
-                    if (created != null && created.id !in currentTagIds) {
-                        currentTagIds.add(created.id)
+                    if (created != null) {
+                        if (created.id !in currentTagIds) {
+                            currentTagIds.add(created.id)
+                        } else {
+                            onRecordTagUsed(created.id)
+                        }
                     }
                 },
                 onMoveTagLeft = { tid ->

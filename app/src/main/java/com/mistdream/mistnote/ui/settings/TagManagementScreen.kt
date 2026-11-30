@@ -37,6 +37,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -47,8 +48,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.mistdream.mistnote.data.NoteMeta
 import com.mistdream.mistnote.data.NoteTag
 import com.mistdream.mistnote.ui.icons.MistIcons
@@ -64,6 +67,116 @@ val TAG_COLOR_SWATCHES = listOf(
     0xFFAD1457L,
     0xFF455A64L
 )
+
+/**
+ * Parses a `#RGB`, `#RRGGBB`, or `#AARRGGBB` hex string (with or without leading `#`) into ARGB Long.
+ */
+fun parseHexColorArgb(raw: String): Long? {
+    val clean = raw.trim().removePrefix("#").uppercase()
+    if (clean.isEmpty() || !clean.all { it in '0'..'9' || it in 'A'..'F' }) return null
+    return when (clean.length) {
+        3 -> {
+            val r = clean[0].toString().repeat(2)
+            val g = clean[1].toString().repeat(2)
+            val b = clean[2].toString().repeat(2)
+            ("FF$r$g$b").toLongOrNull(16)
+        }
+        6 -> ("FF$clean").toLongOrNull(16)
+        8 -> clean.toLongOrNull(16)
+        else -> null
+    }
+}
+
+/**
+ * Formats an ARGB Long color into uppercase `#RRGGBB` (or `#AARRGGBB` when translucent).
+ */
+fun formatHexColor(argb: Long): String {
+    val alpha = (argb ushr 24) and 0xFFL
+    return if (alpha == 0xFFL) {
+        "#%06X".format(argb and 0xFFFFFFL)
+    } else {
+        "#%08X".format(argb and 0xFFFFFFFFL)
+    }
+}
+
+/**
+ * Reusable preset swatches + hex color input picker shared across Tag Management and Note Tag Drawer.
+ */
+@Composable
+fun TagColorPickerSection(
+    selectedColorArgb: Long,
+    onColorSelected: (Long) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var hexInput by remember { mutableStateOf(formatHexColor(selectedColorArgb)) }
+
+    LaunchedEffect(selectedColorArgb) {
+        if (parseHexColorArgb(hexInput) != selectedColorArgb) {
+            hexInput = formatHexColor(selectedColorArgb)
+        }
+    }
+
+    val parsedHex = parseHexColorArgb(hexInput)
+    val isHexInvalid = hexInput.isNotBlank() && parsedHex == null
+
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            TAG_COLOR_SWATCHES.forEach { argb ->
+                val selected = selectedColorArgb == argb
+                Box(
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(Color(argb))
+                        .border(
+                            width = if (selected) 2.6.dp else 1.dp,
+                            color = if (selected) MaterialTheme.colorScheme.onSurface else Color.White.copy(alpha = 0.4f),
+                            shape = CircleShape
+                        )
+                        .clickable { onColorSelected(argb) }
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(32.dp)
+                    .clip(CircleShape)
+                    .background(Color(parsedHex ?: selectedColorArgb))
+                    .border(
+                        width = 1.6.dp,
+                        color = if (isHexInvalid) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outline,
+                        shape = CircleShape
+                    )
+            )
+            OutlinedTextField(
+                value = hexInput,
+                onValueChange = { raw ->
+                    val filtered = raw.filter { it == '#' || it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }.take(9)
+                    hexInput = filtered
+                    parseHexColorArgb(filtered)?.let(onColorSelected)
+                },
+                label = { Text("十六进制取色 (#RRGGBB)", fontSize = 12.sp) },
+                placeholder = { Text("#3B64B0", fontFamily = FontFamily.Monospace) },
+                isError = isHexInvalid,
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -153,28 +266,10 @@ fun TagManagementScreen(
 
                         Spacer(Modifier.height(12.dp))
 
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            TAG_COLOR_SWATCHES.forEach { argb ->
-                                val selected = newTagColor == argb
-                                Box(
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(argb))
-                                        .border(
-                                            width = if (selected) 2.6.dp else 1.dp,
-                                            color = if (selected) MaterialTheme.colorScheme.onSurface else Color.White.copy(alpha = 0.4f),
-                                            shape = CircleShape
-                                        )
-                                        .clickable { newTagColor = argb }
-                                )
-                            }
-                        }
+                        TagColorPickerSection(
+                            selectedColorArgb = newTagColor,
+                            onColorSelected = { newTagColor = it }
+                        )
                     }
                 }
             }
@@ -250,25 +345,10 @@ fun TagManagementScreen(
                         singleLine = true,
                         shape = RoundedCornerShape(12.dp)
                     )
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        TAG_COLOR_SWATCHES.forEach { argb ->
-                            Box(
-                                modifier = Modifier
-                                    .size(28.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(argb))
-                                    .border(
-                                        width = if (editColor == argb) 2.5.dp else 0.8.dp,
-                                        color = if (editColor == argb) MaterialTheme.colorScheme.onSurface else Color.Transparent,
-                                        shape = CircleShape
-                                    )
-                                    .clickable { editColor = argb }
-                            )
-                        }
-                    }
+                    TagColorPickerSection(
+                        selectedColorArgb = editColor,
+                        onColorSelected = { editColor = it }
+                    )
                 }
             },
             confirmButton = {

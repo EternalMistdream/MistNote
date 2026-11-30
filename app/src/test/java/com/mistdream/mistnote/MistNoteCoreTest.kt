@@ -324,4 +324,17 @@ class MistNoteCoreTest {
         // With optional hidden block prefix compensation (e.g. "# " = 2 chars)
         assertEquals(2 + 4, com.mistdream.mistnote.markdown.mapRenderedOffsetToRawCursor(boldLine, 2, hiddenBlockPrefixLen = 2))
     }
+
+    @Test
+    fun hexColorParserAndFormatterWorkAccurately() {
+        assertEquals(0xFF3B64B0L, com.mistdream.mistnote.ui.settings.parseHexColorArgb("#3b64b0"))
+        assertEquals(0xFF3B64B0L, com.mistdream.mistnote.ui.settings.parseHexColorArgb("3B64B0"))
+        assertEquals(0xFFFF6600L, com.mistdream.mistnote.ui.settings.parseHexColorArgb("#f60"))
+        assertEquals(0x80112233L, com.mistdream.mistnote.ui.settings.parseHexColorArgb("#80112233"))
+        assertEquals(null, com.mistdream.mistnote.ui.settings.parseHexColorArgb("#GGGGGG"))
+        assertEquals(null, com.mistdream.mistnote.ui.settings.parseHexColorArgb("#12345"))
+
+        assertEquals("#3B64B0", com.mistdream.mistnote.ui.settings.formatHexColor(0xFF3B64B0L))
+        assertEquals("#80112233", com.mistdream.mistnote.ui.settings.formatHexColor(0x80112233L))
+    }
 }
