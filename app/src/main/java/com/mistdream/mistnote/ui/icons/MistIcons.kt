@@ -472,4 +472,42 @@ object MistIcons {
             moveTo(10.6f, 8.9f); lineTo(13.8f, 12f); lineTo(10.6f, 15.1f)
         }
     }
+
+    val SwapVert: ImageVector = vector("SwapVert") {
+        path(
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.9f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        ) {
+            moveTo(8f, 18f); lineTo(8f, 6f)
+            moveTo(4.8f, 9.2f); lineTo(8f, 6f); lineTo(11.2f, 9.2f)
+            moveTo(16f, 6f); lineTo(16f, 18f)
+            moveTo(12.8f, 14.8f); lineTo(16f, 18f); lineTo(19.2f, 14.8f)
+        }
+    }
+
+    val ArrowUp: ImageVector = vector("ArrowUp") {
+        path(
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 2.0f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        ) {
+            moveTo(12f, 18.5f); lineTo(12f, 5.5f)
+            moveTo(6.5f, 11f); lineTo(12f, 5.5f); lineTo(17.5f, 11f)
+        }
+    }
+
+    val ArrowDown: ImageVector = vector("ArrowDown") {
+        path(
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 2.0f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        ) {
+            moveTo(12f, 5.5f); lineTo(12f, 18.5f)
+            moveTo(6.5f, 13f); lineTo(12f, 18.5f); lineTo(17.5f, 13f)
+        }
+    }
 }

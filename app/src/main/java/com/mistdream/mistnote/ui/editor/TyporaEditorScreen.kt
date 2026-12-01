@@ -60,6 +60,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -985,7 +986,8 @@ fun TyporaEditorScreen(
     )
 
     Scaffold(
-        containerColor = if (hasGlobalBackground) Color.Transparent else MaterialTheme.colorScheme.background
+        containerColor = if (hasGlobalBackground) Color.Transparent else MaterialTheme.colorScheme.background,
+        contentColor = MaterialTheme.colorScheme.onBackground
     ) { innerPadding ->
         val statusBarTop = innerPadding.calculateTopPadding()
         val navBarBottom = innerPadding.calculateBottomPadding()
@@ -1365,6 +1367,39 @@ fun TyporaEditorScreen(
                             contentDescription = "返回书架",
                             tint = MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+            }
+
+            // Mirror-Symmetric Circular Floating Outline TOC Button in Top-Right (Read-Only Mode)
+            AnimatedVisibility(
+                visible = !isEditMode,
+                enter = fadeIn(tween(200, easing = MistMotion.EmphasizedDecelerate)) +
+                    scaleIn(initialScale = 0.82f, animationSpec = MistMotion.smoothSpring()),
+                exit = fadeOut(animationSpec = tween(150)) +
+                    scaleOut(targetScale = 0.82f, animationSpec = MistMotion.gentleNoBounceSpring()),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .zIndex(20f)
+                    .statusBarsPadding()
+                    .padding(top = 10.dp, end = 16.dp)
+            ) {
+                Surface(
+                    onClick = { showOutlineSheet = true },
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
+                    shadowElevation = 6.dp,
+                    tonalElevation = 3.dp,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.38f)),
+                    modifier = Modifier.size(44.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = MistIcons.OutlineToc,
+                            contentDescription = "预览大纲目录",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(21.dp)
                         )
                     }
                 }
@@ -1953,7 +1988,24 @@ fun TyporaEditorScreen(
                         .fillMaxWidth()
                         .padding(horizontal = 20.dp, vertical = 12.dp)
                 ) {
-                    Text("文档大纲", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "文档大纲",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (headings.isNotEmpty()) {
+                            Text(
+                                text = "共 ${headings.size} 节",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
                     Spacer(Modifier.height(12.dp))
                     if (headings.isEmpty()) {
                         Text(
@@ -1963,26 +2015,34 @@ fun TyporaEditorScreen(
                             modifier = Modifier.padding(vertical = 20.dp)
                         )
                     } else {
-                        headings.forEach { (blkIdx, h) ->
-                            Surface(
-                                onClick = {
-                                    requestClose()
-                                    scope.launch { listState.animateScrollToItem(blkIdx + 1) }
-                                },
-                                shape = RoundedCornerShape(10.dp),
-                                color = Color.Transparent,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(
-                                    text = h.text.ifBlank { "未命名标题" },
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    fontWeight = if (h.level <= 2) FontWeight.SemiBold else FontWeight.Normal,
-                                    modifier = Modifier.padding(
-                                        start = ((h.level - 1) * 16).dp,
-                                        top = 9.dp,
-                                        bottom = 9.dp
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 420.dp)
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            headings.forEach { (blkIdx, h) ->
+                                Surface(
+                                    onClick = {
+                                        requestClose()
+                                        scope.launch { listState.animateScrollToItem(blkIdx + 1) }
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = Color.Transparent,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = h.text.ifBlank { "未命名标题" },
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        fontWeight = if (h.level <= 2) FontWeight.SemiBold else FontWeight.Normal,
+                                        modifier = Modifier.padding(
+                                            start = ((h.level - 1) * 16).dp,
+                                            top = 9.dp,
+                                            bottom = 9.dp
+                                        )
                                     )
-                                )
+                                }
                             }
                         }
                     }

@@ -50,11 +50,29 @@ class WorkspaceStateHolder(
         commitAndPersist { cur ->
             val exists = cur.notebooks.any { it.id == stamped.id }
             val updatedList = if (exists) {
-                cur.notebooks.map { if (it.id == stamped.id) stamped else it }
+                cur.notebooks.map { if (it.id == stamped.id) stamped.copy(sortOrder = it.sortOrder) else it }
             } else {
-                listOf(stamped) + cur.notebooks
+                val sortedExisting = cur.notebooks.sortedBy { it.sortOrder }
+                val insertIdx = if (stamped.isPinned) {
+                    0
+                } else {
+                    sortedExisting.indexOfLast { it.isPinned }.let { if (it >= 0) it + 1 else 0 }
+                }
+                val mutable = sortedExisting.toMutableList()
+                mutable.add(insertIdx, stamped)
+                mutable.mapIndexed { idx, nb -> nb.copy(sortOrder = idx) }
             }
             cur.copy(notebooks = updatedList)
+        }
+    }
+
+    fun reorderNotebooks(orderedIds: List<String>) {
+        commitAndPersist { cur ->
+            val byId = cur.notebooks.associateBy { it.id }
+            val ordered = orderedIds.mapNotNull { byId[it] }
+            val remaining = cur.notebooks.filterNot { it.id in orderedIds }
+            val renumbered = (ordered + remaining).mapIndexed { idx, nb -> nb.copy(sortOrder = idx) }
+            cur.copy(notebooks = renumbered)
         }
     }
 
@@ -249,6 +267,12 @@ class WorkspaceStateHolder(
     fun updateTheme(mode: AppThemeMode, dynamicColor: Boolean) {
         commitAndPersist { cur ->
             cur.copy(themeMode = mode, dynamicColor = dynamicColor)
+        }
+    }
+
+    fun updateCustomThemeColor(colorArgb: Long?) {
+        commitAndPersist { cur ->
+            cur.copy(customThemeColorArgb = colorArgb)
         }
     }
 

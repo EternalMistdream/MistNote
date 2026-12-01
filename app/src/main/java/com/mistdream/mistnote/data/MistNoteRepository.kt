@@ -8,8 +8,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.InputStream
+import java.net.URLDecoder
 import java.util.UUID
+import java.util.zip.ZipInputStream
 
 class MistNoteRepository(private val context: Context) {
 
@@ -31,6 +36,11 @@ class MistNoteRepository(private val context: Context) {
             val root = JSONObject(metaFile.readText(Charsets.UTF_8))
             val themeMode = AppThemeMode.fromName(root.optString("themeMode", AppThemeMode.SYSTEM.name))
             val dynamicColor = root.optBoolean("dynamicColor", true)
+            val customThemeColorArgb = if (root.has("customThemeColorArgb") && !root.isNull("customThemeColorArgb")) {
+                root.getLong("customThemeColorArgb")
+            } else {
+                null
+            }
             val globalBg = root.optString("globalBackgroundUri", "").takeIf { it.isNotBlank() && File(it).exists() }
             val maskAlpha = root.optDouble("backgroundMaskAlpha", 0.80).toFloat().coerceIn(0.30f, 0.96f)
             val autoContinueList = root.optBoolean("autoContinueListOnEnter", true)
@@ -55,7 +65,8 @@ class MistNoteRepository(private val context: Context) {
             }
 
             val notebooksArr = root.optJSONArray("notebooks") ?: JSONArray()
-            val notebooks = buildList {
+            var hasExplicitSortOrder = false
+            val rawNotebooks = buildList {
                 for (i in 0 until notebooksArr.length()) {
                     val obj = notebooksArr.getJSONObject(i)
                     // Backward-compatible migration from v1 fields (`coverPreset`, `customColorArgb`, `customCoverImagePath`)
@@ -69,6 +80,12 @@ class MistNoteRepository(private val context: Context) {
                     val resolvedCoverUri = obj.optString("coverImageUri", "")
                         .ifBlank { obj.optString("customCoverImagePath", "") }
                         .takeIf { it.isNotBlank() && File(it).exists() }
+                    val explicitOrder = if (obj.has("sortOrder")) {
+                        hasExplicitSortOrder = true
+                        obj.getInt("sortOrder")
+                    } else {
+                        i
+                    }
 
                     add(
                         Notebook(
@@ -79,11 +96,19 @@ class MistNoteRepository(private val context: Context) {
                             coverPattern = CoverPattern.fromName(obj.optString("coverPattern", CoverPattern.CLASSIC_SPINE.name)),
                             coverImageUri = resolvedCoverUri,
                             isPinned = obj.optBoolean("isPinned", false),
+                            sortOrder = explicitOrder,
                             createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
                             updatedAt = obj.optLong("updatedAt", System.currentTimeMillis())
                         )
                     )
                 }
+            }
+            val notebooks = if (hasExplicitSortOrder) {
+                rawNotebooks.sortedBy { it.sortOrder }.mapIndexed { idx, nb -> nb.copy(sortOrder = idx) }
+            } else {
+                rawNotebooks
+                    .sortedWith(compareByDescending<Notebook> { it.isPinned }.thenByDescending { it.updatedAt })
+                    .mapIndexed { idx, nb -> nb.copy(sortOrder = idx) }
             }
 
             val notesArr = root.optJSONArray("notes") ?: JSONArray()
@@ -147,6 +172,7 @@ class MistNoteRepository(private val context: Context) {
                     recentTagIds = recentTagIds,
                     themeMode = themeMode,
                     dynamicColor = dynamicColor,
+                    customThemeColorArgb = customThemeColorArgb,
                     globalBackgroundUri = globalBg,
                     backgroundMaskAlpha = maskAlpha,
                     autoContinueListOnEnter = autoContinueList
@@ -168,6 +194,9 @@ class MistNoteRepository(private val context: Context) {
         val root = JSONObject()
         root.put("themeMode", state.themeMode.name)
         root.put("dynamicColor", state.dynamicColor)
+        if (state.customThemeColorArgb != null) {
+            root.put("customThemeColorArgb", state.customThemeColorArgb)
+        }
         if (!state.globalBackgroundUri.isNullOrBlank()) {
             root.put("globalBackgroundUri", state.globalBackgroundUri)
         }
@@ -201,6 +230,7 @@ class MistNoteRepository(private val context: Context) {
                 obj.put("coverImageUri", nb.coverImageUri)
             }
             obj.put("isPinned", nb.isPinned)
+            obj.put("sortOrder", nb.sortOrder)
             obj.put("createdAt", nb.createdAt)
             obj.put("updatedAt", nb.updatedAt)
             nbArr.put(obj)
@@ -332,19 +362,27 @@ class MistNoteRepository(private val context: Context) {
     suspend fun importMarkdownUri(uri: Uri, targetNotebookId: String): Pair<NoteMeta, String>? =
         withContext(Dispatchers.IO) {
             try {
-                val rawText = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
-                    it.readText()
-                } ?: return@withContext null
+                val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: return@withContext null
+                val displayName = queryDisplayName(uri)
+                val looksLikeZip = (displayName?.endsWith(".zip", ignoreCase = true) == true) ||
+                    (rawBytes.size >= 4 &&
+                        rawBytes[0] == 0x50.toByte() &&
+                        rawBytes[1] == 0x4B.toByte() &&
+                        (rawBytes[2] == 0x03.toByte() || rawBytes[2] == 0x05.toByte()))
 
-                val fileName = queryDisplayName(uri)?.removeSuffix(".md")?.removeSuffix(".markdown")?.removeSuffix(".txt")
-                val lines = rawText.lines()
-                val firstLine = lines.firstOrNull()?.trim().orEmpty()
-                val (parsedTitle, parsedBody) = if (firstLine.startsWith("# ")) {
-                    firstLine.removePrefix("# ").trim() to lines.drop(1).joinToString("\n").trimStart('\n')
-                } else {
-                    (fileName?.ifBlank { "导入笔记" } ?: "导入笔记") to rawText
+                if (looksLikeZip) {
+                    val fallbackTitle = displayName?.removeSuffix(".zip")?.ifBlank { "导入笔记" } ?: "导入笔记"
+                    return@withContext importZipBundleFromStream(
+                        inputStream = ByteArrayInputStream(rawBytes),
+                        fallbackTitle = fallbackTitle,
+                        targetNotebookId = targetNotebookId
+                    )
                 }
 
+                val rawText = rawBytes.toString(Charsets.UTF_8)
+                val fileName = displayName?.removeSuffix(".md")?.removeSuffix(".markdown")?.removeSuffix(".txt")
+                val (parsedTitle, parsedBody) = splitImportedTitleAndBody(rawText, fileName)
                 val noteId = UUID.randomUUID().toString()
                 val meta = writeNoteMarkdown(
                     notebookId = targetNotebookId,
@@ -357,6 +395,92 @@ class MistNoteRepository(private val context: Context) {
                 null
             }
         }
+
+    fun importZipBundleFromStream(
+        inputStream: InputStream,
+        fallbackTitle: String,
+        targetNotebookId: String
+    ): Pair<NoteMeta, String>? {
+        return try {
+            var chosenMdPath: String? = null
+            var chosenMdText: String? = null
+            val savedAssetMap = linkedMapOf<String, String>()
+
+            ZipInputStream(BufferedInputStream(inputStream)).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    if (!entry.isDirectory) {
+                        val normalized = normalizeZipEntryPath(entry.name)
+                        if (normalized != null) {
+                            val lower = normalized.lowercase()
+                            if (lower.endsWith(".md") || lower.endsWith(".markdown")) {
+                                val text = zis.readBytes().toString(Charsets.UTF_8)
+                                val currentDepth = chosenMdPath?.count { it == '/' } ?: Int.MAX_VALUE
+                                val newDepth = normalized.count { it == '/' }
+                                if (chosenMdPath == null || newDepth < currentDepth) {
+                                    chosenMdPath = normalized
+                                    chosenMdText = text
+                                }
+                            } else if (!lower.startsWith("__macosx/")) {
+                                val dotIdx = normalized.lastIndexOf('.')
+                                val ext = if (dotIdx > normalized.lastIndexOf('/')) {
+                                    normalized.substring(dotIdx).take(10)
+                                } else {
+                                    ""
+                                }
+                                mediaDir.mkdirs()
+                                val dest = File(
+                                    mediaDir,
+                                    "imp_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}$ext"
+                                )
+                                dest.outputStream().use { out -> zis.copyTo(out) }
+                                savedAssetMap[normalized] = dest.absolutePath
+                            }
+                        }
+                    }
+                    zis.closeEntry()
+                    entry = zis.nextEntry
+                }
+            }
+
+            val mdText = chosenMdText ?: return null
+            val mdEntryPath = chosenMdPath ?: ""
+            val mdBaseDir = mdEntryPath.substringBeforeLast('/', "")
+            val mdFileName = mdEntryPath.substringAfterLast('/')
+                .removeSuffix(".md")
+                .removeSuffix(".markdown")
+                .ifBlank { fallbackTitle }
+
+            val rewrittenText = rewriteImportedMarkdownAssetPaths(
+                markdown = mdText,
+                mdBaseDir = mdBaseDir,
+                savedAssetMap = savedAssetMap
+            )
+            val (parsedTitle, parsedBody) = splitImportedTitleAndBody(rewrittenText, mdFileName)
+            val noteId = UUID.randomUUID().toString()
+            val meta = writeNoteMarkdown(
+                notebookId = targetNotebookId,
+                noteId = noteId,
+                title = parsedTitle,
+                bodyMarkdown = parsedBody
+            )
+            meta to parsedBody
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun splitImportedTitleAndBody(rawText: String, fallbackName: String?): Pair<String, String> =
+        Companion.splitImportedTitleAndBody(rawText, fallbackName)
+
+    private fun normalizeZipEntryPath(rawName: String): String? =
+        Companion.normalizeZipEntryPath(rawName)
+
+    private fun rewriteImportedMarkdownAssetPaths(
+        markdown: String,
+        mdBaseDir: String,
+        savedAssetMap: Map<String, String>
+    ): String = Companion.rewriteImportedMarkdownAssetPaths(markdown, mdBaseDir, savedAssetMap)
 
     private fun queryDisplayName(uri: Uri): String? {
         return try {
@@ -396,6 +520,7 @@ class MistNoteRepository(private val context: Context) {
             themeColor = CoverPreset.MIST_INDIGO.primaryHex,
             coverPattern = CoverPattern.CLASSIC_SPINE,
             isPinned = true,
+            sortOrder = 0,
             createdAt = now - 40_000,
             updatedAt = now
         )
@@ -406,6 +531,7 @@ class MistNoteRepository(private val context: Context) {
             themeColor = CoverPreset.OCEAN_CYAN.primaryHex,
             coverPattern = CoverPattern.MATH_GRID,
             isPinned = true,
+            sortOrder = 1,
             createdAt = now - 30_000,
             updatedAt = now - 5_000
         )
@@ -415,6 +541,7 @@ class MistNoteRepository(private val context: Context) {
             subtitle = "数据结构与代码片段",
             themeColor = CoverPreset.OBSIDIAN_INK.primaryHex,
             coverPattern = CoverPattern.DOT_MATRIX,
+            sortOrder = 2,
             createdAt = now - 20_000,
             updatedAt = now - 10_000
         )
@@ -424,6 +551,7 @@ class MistNoteRepository(private val context: Context) {
             subtitle = "读书摘录与生活清单",
             themeColor = CoverPreset.SAKURA_ROSE.primaryHex,
             coverPattern = CoverPattern.GEOMETRIC_ARCS,
+            sortOrder = 3,
             createdAt = now - 10_000,
             updatedAt = now - 15_000
         )
@@ -458,6 +586,87 @@ class MistNoteRepository(private val context: Context) {
     }
 
     companion object {
+        internal fun splitImportedTitleAndBody(rawText: String, fallbackName: String?): Pair<String, String> {
+            val normalizedText = rawText.removePrefix("\uFEFF")
+            val lines = normalizedText.lines()
+            val firstLine = lines.firstOrNull()?.trim().orEmpty()
+            return if (firstLine.startsWith("# ")) {
+                firstLine.removePrefix("# ").trim() to lines.drop(1).joinToString("\n").trimStart('\n')
+            } else {
+                (fallbackName?.ifBlank { "导入笔记" } ?: "导入笔记") to normalizedText
+            }
+        }
+
+        internal fun normalizeZipEntryPath(rawName: String): String? {
+            val unified = rawName.replace('\\', '/').trimStart('/')
+            if (unified.isEmpty()) return null
+            val segments = unified.split('/').filter { it.isNotEmpty() && it != "." }
+            if (segments.isEmpty() || segments.any { it == ".." }) return null
+            return segments.joinToString("/")
+        }
+
+        internal fun rewriteImportedMarkdownAssetPaths(
+            markdown: String,
+            mdBaseDir: String,
+            savedAssetMap: Map<String, String>
+        ): String {
+            if (savedAssetMap.isEmpty()) return markdown
+            val byLowerPath = savedAssetMap.entries.associate { it.key.lowercase() to it.value }
+            val byFileNameUnique = savedAssetMap.entries
+                .groupBy { it.key.substringAfterLast('/').lowercase() }
+                .mapValues { (_, list) -> if (list.size == 1) list.first().value else null }
+
+            val linkRegex = Regex("""(!?)\[([^]]*)]\(([^)\r\n]+)\)""")
+            return linkRegex.replace(markdown) { match ->
+                val bang = match.groupValues[1]
+                val altOrLabel = match.groupValues[2]
+                val rawInside = match.groupValues[3].trim()
+
+                val titleMatch = Regex("""^(.+?)\s+(["'].*["'])$""").matchEntire(rawInside)
+                val rawPathPart = (titleMatch?.groupValues?.get(1) ?: rawInside).trim()
+                val titleSuffix = titleMatch?.groupValues?.get(2)?.let { " $it" } ?: ""
+                val unwrappedPath = if (rawPathPart.startsWith("<") && rawPathPart.endsWith(">") && rawPathPart.length >= 2) {
+                    rawPathPart.substring(1, rawPathPart.length - 1).trim()
+                } else {
+                    rawPathPart
+                }
+
+                val lower = unwrappedPath.lowercase()
+                val isRemoteOrSpecial = lower.startsWith("http://") ||
+                    lower.startsWith("https://") ||
+                    lower.startsWith("mailto:") ||
+                    lower.startsWith("tel:") ||
+                    lower.startsWith("data:") ||
+                    lower.startsWith("content://") ||
+                    lower.startsWith("#")
+                if (isRemoteOrSpecial || unwrappedPath.isEmpty()) return@replace match.value
+
+                val decoded = if ('%' in unwrappedPath) {
+                    try {
+                        URLDecoder.decode(unwrappedPath, "UTF-8")
+                    } catch (_: Exception) {
+                        unwrappedPath
+                    }
+                } else {
+                    unwrappedPath
+                }
+                val cleanedRel = decoded.replace('\\', '/').removePrefix("./").trimStart('/')
+                val combinedRel = if (mdBaseDir.isNotEmpty()) "$mdBaseDir/$cleanedRel" else cleanedRel
+
+                val resolvedLocalPath = savedAssetMap[combinedRel]
+                    ?: savedAssetMap[cleanedRel]
+                    ?: byLowerPath[combinedRel.lowercase()]
+                    ?: byLowerPath[cleanedRel.lowercase()]
+                    ?: byFileNameUnique[cleanedRel.substringAfterLast('/').lowercase()]
+
+                if (resolvedLocalPath != null) {
+                    "$bang[$altOrLabel]($resolvedLocalPath$titleSuffix)"
+                } else {
+                    match.value
+                }
+            }
+        }
+
         fun computeWordCount(title: String, body: String): Int {
             val combined = "$title\n$body"
             var count = 0

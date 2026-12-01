@@ -3,12 +3,16 @@ package com.mistdream.mistnote.ui.home
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.MutatePriority
@@ -16,6 +20,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.stopScroll
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -28,6 +33,8 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -39,6 +46,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -61,6 +69,8 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -83,13 +93,16 @@ import androidx.compose.ui.platform.ViewConfiguration
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.mistdream.mistnote.data.ExportHelper
 import com.mistdream.mistnote.data.MistNoteRepository
 import com.mistdream.mistnote.data.NoteMeta
 import com.mistdream.mistnote.data.NoteTag
 import com.mistdream.mistnote.data.Notebook
+import com.mistdream.mistnote.ui.components.PhysicsBottomDrawer
 import com.mistdream.mistnote.ui.editor.NoteTagPickerDrawer
 import com.mistdream.mistnote.ui.icons.MistIcons
 import com.mistdream.mistnote.ui.theme.MistMotion
@@ -98,6 +111,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -114,6 +128,7 @@ fun NotebookShelfScreen(
     onCreateNote: (targetNotebookId: String) -> Unit,
     onOpenNote: (NoteMeta) -> Unit,
     onSaveNotebook: (Notebook) -> Unit,
+    onReorderNotebooks: (List<String>) -> Unit,
     onDeleteNotebook: (Notebook) -> Unit,
     onRequestCropNotebookCover: (sourceUri: Uri, onCroppedReady: (String) -> Unit) -> Unit,
     onTogglePinNote: (NoteMeta) -> Unit,
@@ -137,6 +152,8 @@ fun NotebookShelfScreen(
     var searchQuery by remember { mutableStateOf("") }
     var selectedTagFilterId by remember { mutableStateOf<String?>(null) }
     var showFullShelfGrid by remember { mutableStateOf(false) }
+    var showShelfMenu by remember { mutableStateOf(false) }
+    var showReorderDrawer by remember { mutableStateOf(false) }
     var editingNotebook by remember { mutableStateOf<Notebook?>(null) }
     var creatingNotebook by remember { mutableStateOf(false) }
     var pendingScrollNotebookId by remember { mutableStateOf<String?>(null) }
@@ -148,11 +165,12 @@ fun NotebookShelfScreen(
         shelfRowState.isScrollInProgress,
         editingNotebook != null,
         creatingNotebook,
+        showReorderDrawer,
         tagEditingNoteId != null
     ) {
         onShelfScrollOrSheetActive(
             listState.isScrollInProgress || shelfRowState.isScrollInProgress ||
-                editingNotebook != null || creatingNotebook || tagEditingNoteId != null
+                editingNotebook != null || creatingNotebook || showReorderDrawer || tagEditingNoteId != null
         )
     }
 
@@ -167,7 +185,11 @@ fun NotebookShelfScreen(
     }
 
     val sortedNotebooks = remember(notebooks) {
-        notebooks.sortedWith(compareByDescending<Notebook> { it.isPinned }.thenByDescending { it.updatedAt })
+        notebooks.sortedWith(
+            compareBy<Notebook> { it.sortOrder }
+                .thenByDescending { it.isPinned }
+                .thenByDescending { it.updatedAt }
+        )
     }
 
     LaunchedEffect(sortedNotebooks, pendingScrollNotebookId, showFullShelfGrid) {
@@ -217,6 +239,7 @@ fun NotebookShelfScreen(
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
             containerColor = if (hasGlobalBackground) Color.Transparent else MaterialTheme.colorScheme.background,
+            contentColor = MaterialTheme.colorScheme.onBackground,
             topBar = {
                 TopAppBar(
                     title = {
@@ -244,9 +267,18 @@ fun NotebookShelfScreen(
                             Icon(MistIcons.Search, contentDescription = "搜索笔记")
                         }
                         IconButton(onClick = {
-                            importMdLauncher.launch(arrayOf("text/markdown", "text/plain", "text/*", "application/octet-stream"))
+                            importMdLauncher.launch(
+                                arrayOf(
+                                    "application/zip",
+                                    "application/x-zip-compressed",
+                                    "text/markdown",
+                                    "text/plain",
+                                    "text/*",
+                                    "application/octet-stream"
+                                )
+                            )
                         }) {
-                            Icon(MistIcons.ImportFile, contentDescription = "导入 .md 文件")
+                            Icon(MistIcons.ImportFile, contentDescription = "导入 .md 或 .zip 笔记")
                         }
                         IconButton(onClick = onOpenSettings) {
                             Icon(MistIcons.Settings, contentDescription = "设置中心")
@@ -317,7 +349,7 @@ fun NotebookShelfScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 20.dp),
+                                .padding(start = 20.dp, end = 10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
@@ -326,52 +358,89 @@ fun NotebookShelfScreen(
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier.weight(1f)
                             )
-                            TextButton(onClick = { showFullShelfGrid = !showFullShelfGrid }) {
-                                Text(if (showFullShelfGrid) "横滑书架" else "展开书柜")
-                            }
-                            TextButton(onClick = { creatingNotebook = true }) {
-                                Icon(MistIcons.Add, null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("新建分册")
+                            Box {
+                                IconButton(onClick = { showShelfMenu = true }) {
+                                    Icon(MistIcons.MoreVert, contentDescription = "分册书架选项")
+                                }
+                                DropdownMenu(
+                                    expanded = showShelfMenu,
+                                    onDismissRequest = { showShelfMenu = false },
+                                    shape = RoundedCornerShape(16.dp),
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("新建分册") },
+                                        leadingIcon = { Icon(MistIcons.Add, null, modifier = Modifier.size(18.dp)) },
+                                        onClick = {
+                                            showShelfMenu = false
+                                            creatingNotebook = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(if (showFullShelfGrid) "切换为横滑书架" else "展开书柜") },
+                                        leadingIcon = { Icon(MistIcons.Book, null, modifier = Modifier.size(18.dp)) },
+                                        onClick = {
+                                            showShelfMenu = false
+                                            showFullShelfGrid = !showFullShelfGrid
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("调整分册摆放顺序") },
+                                        leadingIcon = { Icon(MistIcons.SwapVert, null, modifier = Modifier.size(18.dp)) },
+                                        onClick = {
+                                            showShelfMenu = false
+                                            showReorderDrawer = true
+                                        }
+                                    )
+                                }
                             }
                         }
 
                         Spacer(Modifier.height(6.dp))
 
-                        if (showFullShelfGrid) {
-                            val rows = sortedNotebooks.chunked(3)
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 20.dp, vertical = 6.dp),
-                                verticalArrangement = Arrangement.spacedBy(14.dp)
-                            ) {
-                                rows.forEach { rowItems ->
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                    ) {
-                                        rowItems.forEach { nb ->
-                                            val count = notes.count { it.notebookId == nb.id }
-                                            BookCoverCard(
-                                                notebook = nb,
-                                                noteCount = count,
-                                                selected = selectedNotebookId == nb.id,
-                                                onClick = {
-                                                    onSelectNotebook(nb.id)
-                                                    showFullShelfGrid = false
-                                                },
-                                                onLongClick = { editingNotebook = nb },
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                        }
-                                        repeat(3 - rowItems.size) {
-                                            Spacer(Modifier.weight(1f))
+                        AnimatedContent(
+                            targetState = showFullShelfGrid,
+                            transitionSpec = {
+                                (expandVertically(MistMotion.smoothSpring()) + fadeIn(tween(220))) togetherWith
+                                    (shrinkVertically(MistMotion.gentleNoBounceSpring()) + fadeOut(tween(160))) using
+                                    SizeTransform(clip = false) { _, _ -> MistMotion.smoothSpring() }
+                            },
+                            label = "shelfGridCarouselTransition"
+                        ) { isGrid ->
+                            if (isGrid) {
+                                val rows = sortedNotebooks.chunked(3)
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 20.dp, vertical = 6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                                ) {
+                                    rows.forEach { rowItems ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            rowItems.forEach { nb ->
+                                                val count = notes.count { it.notebookId == nb.id }
+                                                BookCoverCard(
+                                                    notebook = nb,
+                                                    noteCount = count,
+                                                    selected = selectedNotebookId == nb.id,
+                                                    onClick = {
+                                                        onSelectNotebook(nb.id)
+                                                        showFullShelfGrid = false
+                                                    },
+                                                    onLongClick = { editingNotebook = nb },
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                            }
+                                            repeat(3 - rowItems.size) {
+                                                Spacer(Modifier.weight(1f))
+                                            }
                                         }
                                     }
                                 }
-                            }
-                        } else {
+                            } else {
                             val baseViewConfig = LocalViewConfiguration.current
                             val shelfViewConfig = remember(baseViewConfig) {
                                 object : ViewConfiguration by baseViewConfig {
@@ -524,6 +593,7 @@ fun NotebookShelfScreen(
                                     }
                                 }
                             }
+                        }
                         }
                     }
                 }
@@ -684,6 +754,15 @@ fun NotebookShelfScreen(
                 editingNotebook = null
                 if (target != null) onDeleteNotebook(target)
             }
+        )
+
+        // Reorder Notebooks Physics Drawer
+        NotebookReorderDrawer(
+            visible = showReorderDrawer,
+            notebooks = sortedNotebooks,
+            notes = notes,
+            onReorder = onReorderNotebooks,
+            onDismiss = { showReorderDrawer = false }
         )
 
         // Note Tag Add/Remove/Reorder Drawer (Long-press note card in shelf)
@@ -981,6 +1060,180 @@ private fun Modifier.shelfFlingTapInterceptor(
                 }
                 break
             }
+        }
+    }
+}
+
+@Composable
+private fun NotebookReorderDrawer(
+    visible: Boolean,
+    notebooks: List<Notebook>,
+    notes: List<NoteMeta>,
+    onReorder: (List<String>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val haptic = LocalHapticFeedback.current
+    var draggingId by remember { mutableStateOf<String?>(null) }
+    var dragOffsetY by remember { mutableFloatStateOf(0f) }
+    var itemHeightPx by remember { mutableIntStateOf(140) }
+
+    PhysicsBottomDrawer(
+        visible = visible,
+        onDismissRequest = onDismiss,
+        dragDistanceThreshold = 156.dp,
+        velocityThresholdDpPerSec = 1650.dp
+    ) { requestAnimatedClose ->
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("调整分册摆放顺序", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = "长按卡片上下拖拽，或点击右侧箭头调整书架顺序",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                TextButton(onClick = requestAnimatedClose) { Text("完成") }
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                notebooks.forEachIndexed { idx, nb ->
+                    val isDragging = draggingId == nb.id
+                    val noteCount = notes.count { it.notebookId == nb.id }
+                    val accent = Color(nb.themeColor)
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (isDragging) {
+                            MaterialTheme.colorScheme.surfaceContainerHighest
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainer
+                        },
+                        border = BorderStroke(
+                            width = if (isDragging) 1.5.dp else 1.dp,
+                            color = if (isDragging) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.42f)
+                        ),
+                        shadowElevation = if (isDragging) 8.dp else 0.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .zIndex(if (isDragging) 10f else 0f)
+                            .offset { IntOffset(0, if (isDragging) dragOffsetY.roundToInt() else 0) }
+                            .pointerInput(notebooks, nb.id) {
+                                detectDragGesturesAfterLongPress(
+                                    onDragStart = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        draggingId = nb.id
+                                        dragOffsetY = 0f
+                                        if (size.height > 40) itemHeightPx = size.height
+                                    },
+                                    onDragEnd = {
+                                        draggingId = null
+                                        dragOffsetY = 0f
+                                    },
+                                    onDragCancel = {
+                                        draggingId = null
+                                        dragOffsetY = 0f
+                                    },
+                                    onDrag = { change, dragAmount ->
+                                        change.consume()
+                                        dragOffsetY += dragAmount.y
+                                        val stepPx = (itemHeightPx * 0.72f).coerceAtLeast(64f)
+                                        val ids = notebooks.map { it.id }
+                                        val curIdx = ids.indexOf(nb.id)
+                                        if (curIdx >= 0) {
+                                            if (dragOffsetY > stepPx && curIdx < ids.lastIndex) {
+                                                val mutable = ids.toMutableList()
+                                                val moved = mutable.removeAt(curIdx)
+                                                mutable.add(curIdx + 1, moved)
+                                                onReorder(mutable)
+                                                dragOffsetY -= stepPx
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            } else if (dragOffsetY < -stepPx && curIdx > 0) {
+                                                val mutable = ids.toMutableList()
+                                                val moved = mutable.removeAt(curIdx)
+                                                mutable.add(curIdx - 1, moved)
+                                                onReorder(mutable)
+                                                dragOffsetY += stepPx
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            }
+                                        }
+                                    }
+                                )
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(6.dp)
+                                    .height(34.dp)
+                                    .clip(CircleShape)
+                                    .background(accent)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = nb.name,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (nb.isPinned) {
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("★", color = Color(0xFFFFB300), fontSize = 12.sp)
+                                    }
+                                }
+                                Text(
+                                    text = "第 ${idx + 1} 位 · $noteCount 篇笔记",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            IconButton(
+                                enabled = idx > 0,
+                                onClick = {
+                                    val mutable = notebooks.map { it.id }.toMutableList()
+                                    val moved = mutable.removeAt(idx)
+                                    mutable.add(idx - 1, moved)
+                                    onReorder(mutable)
+                                }
+                            ) {
+                                Icon(MistIcons.ArrowUp, contentDescription = "上移", modifier = Modifier.size(18.dp))
+                            }
+                            IconButton(
+                                enabled = idx < notebooks.lastIndex,
+                                onClick = {
+                                    val mutable = notebooks.map { it.id }.toMutableList()
+                                    val moved = mutable.removeAt(idx)
+                                    mutable.add(idx + 1, moved)
+                                    onReorder(mutable)
+                                }
+                            ) {
+                                Icon(MistIcons.ArrowDown, contentDescription = "下移", modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
         }
     }
 }

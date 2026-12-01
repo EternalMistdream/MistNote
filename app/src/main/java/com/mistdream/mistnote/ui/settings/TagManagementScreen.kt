@@ -199,6 +199,7 @@ fun TagManagementScreen(
     Scaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         containerColor = Color.Transparent,
+        contentColor = MaterialTheme.colorScheme.onBackground,
         topBar = {
             LargeTopAppBar(
                 title = { Text("全局标签管理", fontWeight = FontWeight.Bold) },

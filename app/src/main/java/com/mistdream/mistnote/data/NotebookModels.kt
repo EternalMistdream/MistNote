@@ -50,6 +50,7 @@ data class Notebook(
     val coverPattern: CoverPattern = CoverPattern.CLASSIC_SPINE,
     val coverImageUri: String? = null,
     val isPinned: Boolean = false,
+    val sortOrder: Int = 0,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
 )
@@ -124,6 +125,7 @@ data class WorkspaceUiState(
     val recentTagIds: List<String> = emptyList(),
     val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
     val dynamicColor: Boolean = true,
+    val customThemeColorArgb: Long? = null,
     val globalBackgroundUri: String? = null,
     val backgroundMaskAlpha: Float = 0.80f,
     val autoContinueListOnEnter: Boolean = true

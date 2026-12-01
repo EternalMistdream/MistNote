@@ -456,4 +456,46 @@ class MistNoteCoreTest {
             tempRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun zipImportRewritesRelativeAssetsAndRejectsPathTraversal() {
+        assertEquals(null, com.mistdream.mistnote.data.MistNoteRepository.normalizeZipEntryPath("../evil.png"))
+        assertEquals(null, com.mistdream.mistnote.data.MistNoteRepository.normalizeZipEntryPath("a/../../b.md"))
+        assertEquals("media/pic.jpg", com.mistdream.mistnote.data.MistNoteRepository.normalizeZipEntryPath("./media\\pic.jpg"))
+
+        val md = """
+            # 测试笔记
+
+            ![图A](media/a.jpg)
+            ![图B](./media/b%201.png)
+            [远程](https://example.com/a.jpg)
+        """.trimIndent()
+
+        val rewritten = com.mistdream.mistnote.data.MistNoteRepository.rewriteImportedMarkdownAssetPaths(
+            markdown = md,
+            mdBaseDir = "",
+            savedAssetMap = mapOf(
+                "media/a.jpg" to "/local/media/imp_a.jpg",
+                "media/b 1.png" to "/local/media/imp_b.png"
+            )
+        )
+        assertTrue(rewritten.contains("![图A](/local/media/imp_a.jpg)"))
+        assertTrue(rewritten.contains("![图B](/local/media/imp_b.png)"))
+        assertTrue(rewritten.contains("[远程](https://example.com/a.jpg)"))
+
+        val (title, body) = com.mistdream.mistnote.data.MistNoteRepository.splitImportedTitleAndBody(rewritten, "fallback")
+        assertEquals("测试笔记", title)
+        assertTrue(body.startsWith("![图A](/local/media/imp_a.jpg)"))
+    }
+
+    @Test
+    fun customSeedColorSchemeMaintainsHighContrastInLightAndDark() {
+        val lightScheme = com.mistdream.mistnote.ui.theme.buildCustomSeedColorScheme(0xFF00BCD4L, darkTheme = false)
+        val darkScheme = com.mistdream.mistnote.ui.theme.buildCustomSeedColorScheme(0xFF00BCD4L, darkTheme = true)
+
+        assertTrue("Light mode text must be dark", lightScheme.onBackground.red < 0.25f)
+        assertTrue("Light mode background must be bright", lightScheme.background.red > 0.85f)
+        assertTrue("Dark mode text must be bright", darkScheme.onBackground.red > 0.80f)
+        assertTrue("Dark mode background must be dark", darkScheme.background.red < 0.20f)
+    }
 }

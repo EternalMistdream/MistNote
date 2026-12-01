@@ -3,6 +3,7 @@ package com.mistdream.mistnote.ui.theme
 import android.app.Activity
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
@@ -12,6 +13,8 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
@@ -20,6 +23,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import com.mistdream.mistnote.data.AppThemeMode
+import kotlin.math.abs
 
 private val MistLightColorScheme = lightColorScheme(
     primary = Color(0xFF335CA8),
@@ -150,10 +154,130 @@ val MistTypography = Typography(
     )
 )
 
+/**
+ * Generates an accessible Material 3 Light or Dark ColorScheme seeded from any user-selected
+ * ARGB color (Hex / RGB). Uses HSL hue preservation + tonal contrast clamping so text remains
+ * crisp and readable regardless of how bright or dark the input seed is.
+ */
+fun buildCustomSeedColorScheme(seedArgb: Long, darkTheme: Boolean): ColorScheme {
+    val r = ((seedArgb ushr 16) and 0xFF) / 255f
+    val g = ((seedArgb ushr 8) and 0xFF) / 255f
+    val b = (seedArgb and 0xFF) / 255f
+    val maxC = maxOf(r, g, b)
+    val minC = minOf(r, g, b)
+    val delta = maxC - minC
+    val lInit = (maxC + minC) * 0.5f
+    val sInit = if (delta == 0f) 0f else delta / (1f - abs(2f * lInit - 1f))
+    val hInit = when {
+        delta == 0f -> 0f
+        maxC == r -> 60f * (((g - b) / delta) % 6f)
+        maxC == g -> 60f * (((b - r) / delta) + 2f)
+        else -> 60f * (((r - g) / delta) + 4f)
+    }
+    val hue = ((hInit % 360f) + 360f) % 360f
+    val sat = sInit.coerceIn(0.18f, 0.85f)
+
+    fun hslColor(h: Float, s: Float, l: Float): Color {
+        val wrappedHue = ((h % 360f) + 360f) % 360f
+        return Color.hsl(wrappedHue, s.coerceIn(0f, 1f), l.coerceIn(0f, 1f))
+    }
+
+    return if (darkTheme) {
+        val primary = hslColor(hue, (sat * 0.88f).coerceIn(0.35f, 0.85f), 0.78f)
+        val onPrimary = hslColor(hue, sat, 0.16f)
+        val primaryContainer = hslColor(hue, (sat * 0.82f).coerceIn(0.28f, 0.75f), 0.30f)
+        val onPrimaryContainer = hslColor(hue, 0.85f, 0.91f)
+        val secondary = hslColor(hue, (sat * 0.42f).coerceIn(0.14f, 0.42f), 0.76f)
+        val onSecondary = hslColor(hue, 0.28f, 0.18f)
+        val secondaryContainer = hslColor(hue, 0.28f, 0.28f)
+        val onSecondaryContainer = hslColor(hue, 0.55f, 0.90f)
+        val tertiary = hslColor(hue + 48f, (sat * 0.52f).coerceIn(0.20f, 0.55f), 0.78f)
+        val onTertiary = hslColor(hue + 48f, 0.35f, 0.18f)
+        val tertiaryContainer = hslColor(hue + 48f, 0.34f, 0.29f)
+        val onTertiaryContainer = hslColor(hue + 48f, 0.65f, 0.91f)
+        val neutralTint = hslColor(hue, (sat * 0.22f).coerceAtMost(0.20f), 0.12f)
+        val bg = lerp(Color(0xFF111318), neutralTint, 0.36f)
+        val onBg = Color(0xFFE5E8F0)
+
+        darkColorScheme(
+            primary = primary,
+            onPrimary = onPrimary,
+            primaryContainer = primaryContainer,
+            onPrimaryContainer = onPrimaryContainer,
+            secondary = secondary,
+            onSecondary = onSecondary,
+            secondaryContainer = secondaryContainer,
+            onSecondaryContainer = onSecondaryContainer,
+            tertiary = tertiary,
+            onTertiary = onTertiary,
+            tertiaryContainer = tertiaryContainer,
+            onTertiaryContainer = onTertiaryContainer,
+            background = bg,
+            onBackground = onBg,
+            surface = bg,
+            onSurface = onBg,
+            surfaceVariant = lerp(Color(0xFF44474F), primaryContainer, 0.22f),
+            onSurfaceVariant = Color(0xFFC5C8D3),
+            surfaceContainerLowest = lerp(Color(0xFF0C0E13), neutralTint, 0.25f),
+            surfaceContainerLow = lerp(Color(0xFF191C22), neutralTint, 0.38f),
+            surfaceContainer = lerp(Color(0xFF1E2229), primaryContainer, 0.14f),
+            surfaceContainerHigh = lerp(Color(0xFF272C35), primaryContainer, 0.18f),
+            surfaceContainerHighest = lerp(Color(0xFF323843), primaryContainer, 0.22f),
+            outline = Color(0xFF8E929E),
+            outlineVariant = Color(0xFF444854)
+        )
+    } else {
+        val primary = hslColor(hue, sat, 0.42f)
+        val onPrimary = if (primary.luminance() > 0.45f) Color(0xFF14161B) else Color.White
+        val primaryContainer = hslColor(hue, (sat * 0.90f).coerceIn(0.32f, 0.90f), 0.90f)
+        val onPrimaryContainer = hslColor(hue, sat, 0.16f)
+        val secondary = hslColor(hue, (sat * 0.36f).coerceIn(0.14f, 0.42f), 0.40f)
+        val onSecondary = Color.White
+        val secondaryContainer = hslColor(hue, 0.36f, 0.90f)
+        val onSecondaryContainer = hslColor(hue, 0.36f, 0.16f)
+        val tertiary = hslColor(hue + 48f, (sat * 0.45f).coerceIn(0.18f, 0.55f), 0.42f)
+        val onTertiary = Color.White
+        val tertiaryContainer = hslColor(hue + 48f, 0.42f, 0.90f)
+        val onTertiaryContainer = hslColor(hue + 48f, 0.40f, 0.16f)
+        val neutralLight = hslColor(hue, (sat * 0.20f).coerceAtMost(0.18f), 0.97f)
+        val bg = lerp(Color(0xFFFAFBFD), neutralLight, 0.38f)
+        val onBg = Color(0xFF1A1C20)
+
+        lightColorScheme(
+            primary = primary,
+            onPrimary = onPrimary,
+            primaryContainer = primaryContainer,
+            onPrimaryContainer = onPrimaryContainer,
+            secondary = secondary,
+            onSecondary = onSecondary,
+            secondaryContainer = secondaryContainer,
+            onSecondaryContainer = onSecondaryContainer,
+            tertiary = tertiary,
+            onTertiary = onTertiary,
+            tertiaryContainer = tertiaryContainer,
+            onTertiaryContainer = onTertiaryContainer,
+            background = bg,
+            onBackground = onBg,
+            surface = bg,
+            onSurface = onBg,
+            surfaceVariant = lerp(Color(0xFFE1E6F0), primaryContainer, 0.28f),
+            onSurfaceVariant = Color(0xFF44474F),
+            surfaceContainerLowest = Color.White,
+            surfaceContainerLow = lerp(Color(0xFFF3F5FA), primaryContainer, 0.16f),
+            surfaceContainer = lerp(Color(0xFFEDF0F7), primaryContainer, 0.22f),
+            surfaceContainerHigh = lerp(Color(0xFFE6EAF2), primaryContainer, 0.26f),
+            surfaceContainerHighest = lerp(Color(0xFFDFE4ED), primaryContainer, 0.30f),
+            outline = Color(0xFF757983),
+            outlineVariant = Color(0xFFC5C9D4)
+        )
+    }
+}
+
 @Composable
 fun MistNoteTheme(
     themeMode: AppThemeMode = AppThemeMode.SYSTEM,
     dynamicColor: Boolean = true,
+    customThemeColorArgb: Long? = null,
     content: @Composable () -> Unit
 ) {
     val systemDark = isSystemInDarkTheme()
@@ -170,6 +294,9 @@ fun MistNoteTheme(
         themeMode == AppThemeMode.WARM_PAPER -> MistWarmPaperColorScheme
         dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
             if (useDark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+        }
+        customThemeColorArgb != null -> {
+            buildCustomSeedColorScheme(customThemeColorArgb, useDark)
         }
         else -> {
             if (useDark) MistDarkColorScheme else MistLightColorScheme

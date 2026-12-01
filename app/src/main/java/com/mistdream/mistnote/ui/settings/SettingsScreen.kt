@@ -7,6 +7,9 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,16 +24,20 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -38,10 +45,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -50,8 +60,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.mistdream.mistnote.data.AppThemeMode
 import com.mistdream.mistnote.data.NoteTag
 import com.mistdream.mistnote.ui.components.rememberLiveImagePickerLauncher
@@ -67,6 +79,7 @@ import kotlin.math.roundToInt
 fun SettingsScreen(
     themeMode: AppThemeMode,
     dynamicColor: Boolean,
+    customThemeColorArgb: Long?,
     globalBackgroundUri: String?,
     hasGlobalBackground: Boolean,
     backgroundMaskAlpha: Float,
@@ -74,6 +87,7 @@ fun SettingsScreen(
     globalTags: List<NoteTag>,
     lockedRefreshHz: Int,
     onUpdateTheme: (AppThemeMode, Boolean) -> Unit,
+    onUpdateCustomThemeColor: (Long?) -> Unit,
     onRequestCropGlobalBackground: (Uri) -> Unit,
     onClearGlobalBackground: () -> Unit,
     onUpdateMaskAlpha: (Float) -> Unit,
@@ -124,6 +138,7 @@ fun SettingsScreen(
 
     Scaffold(
         containerColor = Color.Transparent,
+        contentColor = MaterialTheme.colorScheme.onBackground,
         topBar = {
             TopAppBar(
                 title = { Text("设置中心", fontWeight = FontWeight.Bold) },
@@ -160,7 +175,9 @@ fun SettingsScreen(
                     )
                     Spacer(Modifier.height(8.dp))
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         AppThemeMode.entries.forEach { mode ->
@@ -191,6 +208,23 @@ fun SettingsScreen(
                             onCheckedChange = { onUpdateTheme(themeMode, it) }
                         )
                     }
+
+                    Spacer(Modifier.height(12.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                    Spacer(Modifier.height(12.dp))
+
+                    CustomThemeColorSection(
+                        dynamicColorEnabled = dynamicColor,
+                        isWarmPaper = themeMode == AppThemeMode.WARM_PAPER,
+                        customThemeColorArgb = customThemeColorArgb,
+                        onSelectColor = { argb ->
+                            if (dynamicColor) {
+                                onUpdateTheme(themeMode, false)
+                            }
+                            onUpdateCustomThemeColor(argb)
+                        },
+                        onResetDefault = { onUpdateCustomThemeColor(null) }
+                    )
                 }
             }
 
@@ -403,5 +437,193 @@ private fun SettingsGroupCard(
             Spacer(Modifier.height(14.dp))
             content()
         }
+    }
+}
+
+private val THEME_SEED_SWATCHES = listOf(
+    0xFF335CA8L, // 默认雾霭靛蓝
+    0xFFB83B5EL, // 樱绯红
+    0xFF2B6B51L, // 松林青
+    0xFFD96B27L, // 琥珀橙
+    0xFF18647AL, // 深海青
+    0xFF6A4C93L, // 鸢尾紫
+    0xFF00838FL, // 孔雀蓝
+    0xFF455A64L  // 蓝岩灰
+)
+
+@Composable
+private fun CustomThemeColorSection(
+    dynamicColorEnabled: Boolean,
+    isWarmPaper: Boolean,
+    customThemeColorArgb: Long?,
+    onSelectColor: (Long) -> Unit,
+    onResetDefault: () -> Unit
+) {
+    val activeArgb = customThemeColorArgb ?: 0xFF335CA8L
+    var hexInput by remember { mutableStateOf(formatHexColor(activeArgb)) }
+
+    LaunchedEffect(activeArgb) {
+        if (parseHexColorArgb(hexInput) != activeArgb) {
+            hexInput = formatHexColor(activeArgb)
+        }
+    }
+
+    val r = ((activeArgb ushr 16) and 0xFF).toInt()
+    val g = ((activeArgb ushr 8) and 0xFF).toInt()
+    val b = (activeArgb and 0xFF).toInt()
+    val parsedHex = parseHexColorArgb(hexInput)
+    val isHexInvalid = hexInput.isNotBlank() && parsedHex == null
+
+    fun applyRgb(newR: Int, newG: Int, newB: Int) {
+        val rr = newR.coerceIn(0, 255).toLong()
+        val gg = newG.coerceIn(0, 255).toLong()
+        val bb = newB.coerceIn(0, 255).toLong()
+        val combined = 0xFF000000L or (rr shl 16) or (gg shl 8) or bb
+        onSelectColor(combined)
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("自定义主题色（Hex / RGB）", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                Text(
+                    text = when {
+                        isWarmPaper -> "暖色护眼模式保持纸张色调；切换为跟随系统/明亮/暗夜即生效"
+                        dynamicColorEnabled -> "调整下方任意色值将自动关闭动态取色并立即应用"
+                        customThemeColorArgb == null -> "当前使用默认雾霭靛蓝"
+                        else -> "已应用自定义主题色 ${formatHexColor(activeArgb)}"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (customThemeColorArgb != null) {
+                TextButton(onClick = onResetDefault) {
+                    Text("恢复默认")
+                }
+            }
+        }
+
+        // Preset Swatches
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            THEME_SEED_SWATCHES.forEach { argb ->
+                val selected = activeArgb == argb && !dynamicColorEnabled
+                Box(
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(Color(argb))
+                        .border(
+                            width = if (selected) 2.8.dp else 1.dp,
+                            color = if (selected) MaterialTheme.colorScheme.onSurface else Color.White.copy(alpha = 0.4f),
+                            shape = CircleShape
+                        )
+                        .clickable { onSelectColor(argb) }
+                )
+            }
+        }
+
+        // Hex Input + Live Preview Badge
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(Color(parsedHex ?: activeArgb))
+                    .border(
+                        width = 1.6.dp,
+                        color = if (isHexInvalid) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outline,
+                        shape = CircleShape
+                    )
+            )
+            OutlinedTextField(
+                value = hexInput,
+                onValueChange = { raw ->
+                    val filtered = raw.filter { it == '#' || it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }.take(9)
+                    hexInput = filtered
+                    parseHexColorArgb(filtered)?.let { parsed ->
+                        onSelectColor(0xFF000000L or (parsed and 0xFFFFFFL))
+                    }
+                },
+                label = { Text("十六进制 (#RRGGBB)", fontSize = 12.sp) },
+                placeholder = { Text("#335CA8", fontFamily = FontFamily.Monospace) },
+                isError = isHexInvalid,
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        // RGB Sliders
+        RgbChannelSlider(
+            label = "R",
+            value = r,
+            tintColor = Color(0xFFE53935),
+            onValueChange = { applyRgb(it, g, b) }
+        )
+        RgbChannelSlider(
+            label = "G",
+            value = g,
+            tintColor = Color(0xFF43A047),
+            onValueChange = { applyRgb(r, it, b) }
+        )
+        RgbChannelSlider(
+            label = "B",
+            value = b,
+            tintColor = Color(0xFF1E88E5),
+            onValueChange = { applyRgb(r, g, it) }
+        )
+    }
+}
+
+@Composable
+private fun RgbChannelSlider(
+    label: String,
+    value: Int,
+    tintColor: Color,
+    onValueChange: (Int) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = label,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            color = tintColor,
+            modifier = Modifier.width(16.dp)
+        )
+        Slider(
+            value = value.toFloat(),
+            onValueChange = { onValueChange(it.roundToInt()) },
+            valueRange = 0f..255f,
+            colors = SliderDefaults.colors(
+                thumbColor = tintColor,
+                activeTrackColor = tintColor
+            ),
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = value.toString().padStart(3, ' '),
+            fontFamily = FontFamily.Monospace,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.width(30.dp)
+        )
     }
 }

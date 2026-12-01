@@ -18,8 +18,10 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -123,7 +125,12 @@ private fun MistNoteRoot(
         }
     }
 
-    MistNoteTheme(themeMode = uiState.themeMode, dynamicColor = uiState.dynamicColor) {
+    MistNoteTheme(
+        themeMode = uiState.themeMode,
+        dynamicColor = uiState.dynamicColor,
+        customThemeColorArgb = uiState.customThemeColorArgb
+    ) {
+        CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onBackground) {
         LtpoFrameRateGuard(
             externalBusySignal = isSaving || screenActivityBusy || pendingCropRequest != null
         ) {
@@ -208,6 +215,9 @@ private fun MistNoteRoot(
                                 onSaveNotebook = { savedNb ->
                                     stateHolder.upsertNotebook(savedNb)
                                 },
+                                onReorderNotebooks = { orderedIds ->
+                                    stateHolder.reorderNotebooks(orderedIds)
+                                },
                                 onDeleteNotebook = { targetNb ->
                                     stateHolder.deleteNotebook(targetNb.id)
                                     if (selectedNotebookId == targetNb.id) selectedNotebookId = null
@@ -283,6 +293,7 @@ private fun MistNoteRoot(
                             SettingsScreen(
                                 themeMode = uiState.themeMode,
                                 dynamicColor = uiState.dynamicColor,
+                                customThemeColorArgb = uiState.customThemeColorArgb,
                                 globalBackgroundUri = uiState.globalBackgroundUri,
                                 hasGlobalBackground = bgBitmap != null,
                                 backgroundMaskAlpha = uiState.backgroundMaskAlpha,
@@ -290,6 +301,7 @@ private fun MistNoteRoot(
                                 globalTags = uiState.globalTags,
                                 lockedRefreshHz = lockedRefreshHz,
                                 onUpdateTheme = { mode, dyn -> stateHolder.updateTheme(mode, dyn) },
+                                onUpdateCustomThemeColor = { color -> stateHolder.updateCustomThemeColor(color) },
                                 onRequestCropGlobalBackground = { srcUri ->
                                     pendingCropRequest = PendingCropRequest(
                                         sourceUri = srcUri,
@@ -325,6 +337,7 @@ private fun MistNoteRoot(
                     onDismiss = { pendingCropRequest = null }
                 )
             }
+        }
         }
     }
 }
