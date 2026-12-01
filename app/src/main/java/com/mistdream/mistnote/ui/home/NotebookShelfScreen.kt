@@ -139,6 +139,7 @@ fun NotebookShelfScreen(
     var showFullShelfGrid by remember { mutableStateOf(false) }
     var editingNotebook by remember { mutableStateOf<Notebook?>(null) }
     var creatingNotebook by remember { mutableStateOf(false) }
+    var pendingScrollNotebookId by remember { mutableStateOf<String?>(null) }
     var movingNoteTarget by remember { mutableStateOf<NoteMeta?>(null) }
     var tagEditingNoteId by remember { mutableStateOf<String?>(null) }
 
@@ -167,6 +168,17 @@ fun NotebookShelfScreen(
 
     val sortedNotebooks = remember(notebooks) {
         notebooks.sortedWith(compareByDescending<Notebook> { it.isPinned }.thenByDescending { it.updatedAt })
+    }
+
+    LaunchedEffect(sortedNotebooks, pendingScrollNotebookId, showFullShelfGrid) {
+        val targetId = pendingScrollNotebookId ?: return@LaunchedEffect
+        val idx = sortedNotebooks.indexOfFirst { it.id == targetId }
+        if (idx >= 0) {
+            pendingScrollNotebookId = null
+            if (!showFullShelfGrid) {
+                shelfRowState.animateScrollToItem(idx)
+            }
+        }
     }
 
     val tagMap = remember(globalTags) { globalTags.associateBy { it.id } }
@@ -232,7 +244,7 @@ fun NotebookShelfScreen(
                             Icon(MistIcons.Search, contentDescription = "搜索笔记")
                         }
                         IconButton(onClick = {
-                            importMdLauncher.launch(arrayOf("text/*", "application/octet-stream"))
+                            importMdLauncher.launch(arrayOf("text/markdown", "text/plain", "text/*", "application/octet-stream"))
                         }) {
                             Icon(MistIcons.ImportFile, contentDescription = "导入 .md 文件")
                         }
@@ -602,7 +614,8 @@ fun NotebookShelfScreen(
                         onTogglePin = { onTogglePinNote(note) },
                         onMove = { movingNoteTarget = note },
                         onShare = {
-                            ExportHelper.shareMarkdownFile(context, repository.getRawDiskFile(note), note.title)
+                            val md = repository.readNoteMarkdown(note)
+                            ExportHelper.shareNote(context, note.title, md)
                         },
                         onDelete = { onDeleteNote(note) },
                         modifier = Modifier
@@ -649,6 +662,7 @@ fun NotebookShelfScreen(
             onDismiss = { creatingNotebook = false },
             onSave = { created ->
                 creatingNotebook = false
+                pendingScrollNotebookId = created.id
                 onSaveNotebook(created)
                 onSelectNotebook(created.id)
             }
@@ -841,7 +855,7 @@ private fun NoteListCard(
                             onClick = { menuExpanded = false; onMove() }
                         )
                         DropdownMenuItem(
-                            text = { Text("分享 .md 原文件") },
+                            text = { Text("分享笔记") },
                             onClick = { menuExpanded = false; onShare() }
                         )
                         DropdownMenuItem(

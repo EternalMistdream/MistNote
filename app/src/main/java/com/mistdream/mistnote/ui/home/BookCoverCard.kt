@@ -2,9 +2,6 @@ package com.mistdream.mistnote.ui.home
 
 import android.graphics.BitmapFactory
 import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
@@ -46,6 +43,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -73,6 +71,7 @@ import com.mistdream.mistnote.data.CoverPattern
 import com.mistdream.mistnote.data.CoverPreset
 import com.mistdream.mistnote.data.Notebook
 import com.mistdream.mistnote.ui.components.PhysicsBottomDrawer
+import com.mistdream.mistnote.ui.components.rememberLiveImagePickerLauncher
 import com.mistdream.mistnote.ui.icons.MistIcons
 import com.mistdream.mistnote.ui.theme.MistMotion
 import kotlinx.coroutines.Dispatchers
@@ -374,22 +373,31 @@ fun NotebookCustomizerSheet(
     onSave: (Notebook) -> Unit,
     onDelete: (() -> Unit)? = null
 ) {
-    var name by remember(initialNotebook) { mutableStateOf(initialNotebook?.name ?: "") }
-    var subtitle by remember(initialNotebook) { mutableStateOf(initialNotebook?.subtitle ?: "") }
-    var themeColor by remember(initialNotebook) { mutableLongStateOf(initialNotebook?.themeColor ?: CoverPreset.MIST_INDIGO.primaryHex) }
-    var pattern by remember(initialNotebook) { mutableStateOf(initialNotebook?.coverPattern ?: CoverPattern.CLASSIC_SPINE) }
-    var coverImageUri by remember(initialNotebook) { mutableStateOf(initialNotebook?.coverImageUri) }
-    var previewTimestamp by remember(initialNotebook) { mutableLongStateOf(System.currentTimeMillis()) }
-    var pinned by remember(initialNotebook) { mutableStateOf(initialNotebook?.isPinned ?: false) }
+    var name by remember { mutableStateOf(initialNotebook?.name ?: "") }
+    var subtitle by remember { mutableStateOf(initialNotebook?.subtitle ?: "") }
+    var themeColor by remember { mutableLongStateOf(initialNotebook?.themeColor ?: CoverPreset.MIST_INDIGO.primaryHex) }
+    var pattern by remember { mutableStateOf(initialNotebook?.coverPattern ?: CoverPattern.CLASSIC_SPINE) }
+    var coverImageUri by remember { mutableStateOf(initialNotebook?.coverImageUri) }
+    var previewTimestamp by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var pinned by remember { mutableStateOf(initialNotebook?.isPinned ?: false) }
 
-    val coverPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
-            onRequestCropCoverImage(uri) { croppedLocalPath ->
-                coverImageUri = croppedLocalPath
-                previewTimestamp = System.currentTimeMillis()
-            }
+    // Reset draft fields every time the sheet opens so creating another notebook never inherits stale state
+    LaunchedEffect(visible, initialNotebook) {
+        if (visible) {
+            name = initialNotebook?.name ?: ""
+            subtitle = initialNotebook?.subtitle ?: ""
+            themeColor = initialNotebook?.themeColor ?: CoverPreset.MIST_INDIGO.primaryHex
+            pattern = initialNotebook?.coverPattern ?: CoverPattern.CLASSIC_SPINE
+            coverImageUri = initialNotebook?.coverImageUri
+            previewTimestamp = System.currentTimeMillis()
+            pinned = initialNotebook?.isPinned ?: false
+        }
+    }
+
+    val launchCoverPicker = rememberLiveImagePickerLauncher { uri ->
+        onRequestCropCoverImage(uri) { croppedLocalPath ->
+            coverImageUri = croppedLocalPath
+            previewTimestamp = System.currentTimeMillis()
         }
     }
 
@@ -491,9 +499,7 @@ fun NotebookCustomizerSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 OutlinedButton(
-                    onClick = {
-                        coverPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                    },
+                    onClick = launchCoverPicker,
                     shape = CircleShape
                 ) {
                     Icon(MistIcons.ImageGallery, null, modifier = Modifier.size(18.dp))

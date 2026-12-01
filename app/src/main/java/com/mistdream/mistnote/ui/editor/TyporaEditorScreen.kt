@@ -9,7 +9,6 @@ import android.net.Uri
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -32,6 +31,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -42,6 +42,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -98,10 +99,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.Key
@@ -111,12 +114,16 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -158,11 +165,14 @@ import com.mistdream.mistnote.math.MathFormulaCanvas
 import com.mistdream.mistnote.ui.components.FloatingToastEvent
 import com.mistdream.mistnote.ui.components.PhysicsBottomDrawer
 import com.mistdream.mistnote.ui.components.TopFloatingPillToast
+import com.mistdream.mistnote.ui.components.rememberLiveImagePickerLauncher
 import com.mistdream.mistnote.ui.icons.MistIcons
 import com.mistdream.mistnote.ui.theme.MistMotion
 import com.mistdream.mistnote.ui.theme.horizontalEdgeFade
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -184,6 +194,21 @@ private class ActiveFieldValueHolder {
     var value: TextFieldValue = TextFieldValue("")
 }
 
+private class CursorWindowTracker {
+    var blockId: String? = null
+    var topInWindow: Float = Float.NaN
+    var bottomInWindow: Float = Float.NaN
+
+    fun update(id: String, top: Float, bottom: Float) {
+        blockId = id
+        topInWindow = top
+        bottomInWindow = bottom
+    }
+
+    fun isValidFor(id: String?): Boolean =
+        id != null && blockId == id && !topInWindow.isNaN() && !bottomInWindow.isNaN()
+}
+
 @Stable
 private class EditorBlockCallbacks(
     val onEnterEditFromReadOnly: (blockId: String) -> Unit,
@@ -200,7 +225,8 @@ private class EditorBlockCallbacks(
     val onSelectTable: (blockId: String) -> Unit,
     val onJumpToHeading: (targetBlockId: String) -> Unit,
     val onPreviewImage: (path: String) -> Unit,
-    val onCopyCode: (code: String) -> Unit
+    val onCopyCode: (code: String) -> Unit,
+    val onReportCursorBounds: (blockId: String, topY: Float, bottomY: Float, shouldNudge: Boolean) -> Unit
 )
 
 private sealed interface MathEditRequest {
@@ -297,10 +323,18 @@ fun TyporaEditorScreen(
     // NEVER trigger full-screen TyporaEditorScreen recompositions!)
     var focusedBlockId by remember { mutableStateOf<String?>(null) }
     val activeFieldHolder = remember { ActiveFieldValueHolder() }
+    val cursorTracker = remember(noteMeta.id) { CursorWindowTracker() }
+    val cursorNudgeSignal = remember(noteMeta.id) {
+        MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    }
     var pendingFocusBlockId by remember { mutableStateOf<String?>(null) }
     var pendingCursorPosition by remember { mutableStateOf<Int?>(null) }
     var focusRequestNonce by remember { mutableLongStateOf(0L) }
     var activeTableBlockId by remember { mutableStateOf<String?>(null) }
+    var pendingCenterCursorOnEnterEdit by remember(noteMeta.id) { mutableStateOf(false) }
+    var topIslandBottomY by remember { mutableFloatStateOf(0f) }
+    var bottomIslandTopY by remember { mutableFloatStateOf(0f) }
+    var lazyColumnTopY by remember { mutableFloatStateOf(0f) }
 
     fun requestBlockFocus(blockId: String, cursorPos: Int) {
         val txt = blocks.find { it.id == blockId }?.editableTextOrNull().orEmpty()
@@ -348,11 +382,12 @@ fun TyporaEditorScreen(
 
     val imeInsets = WindowInsets.ime
 
-    // Enforce pure Read-Only cleanup & smoothly center the cursor's line in viewport when entering READ_ONLY mode
+    // Enforce pure Read-Only cleanup & smooth cursor centering both on entering EDIT mode and returning to READ_ONLY mode
     LaunchedEffect(viewMode) {
         val wasEdit = previousViewMode == NoteViewMode.EDIT
         previousViewMode = viewMode
         if (viewMode == NoteViewMode.READ_ONLY) {
+            pendingCenterCursorOnEnterEdit = false
             val anchorBlockId = lastEditedBlockId
             val anchorFallbackIdx = lastEditedBlockIndex
             val anchorCursorFrac = lastEditedCursorFraction
@@ -396,6 +431,110 @@ fun TyporaEditorScreen(
                     }
                 }
             }
+        } else if (pendingCenterCursorOnEnterEdit) {
+            try {
+                // Wait for IME to open and stabilize so bottom control island reaches its resting Y position
+                withTimeoutOrNull(360L) {
+                    snapshotFlow { imeInsets.getBottom(density) }.first { it > 0 }
+                }
+                var prevIme = -1
+                var stableCount = 0
+                val settleStart = android.os.SystemClock.uptimeMillis()
+                while (android.os.SystemClock.uptimeMillis() - settleStart < 280L && stableCount < 2) {
+                    withFrameNanos { }
+                    val curIme = imeInsets.getBottom(density)
+                    if (curIme == prevIme && bottomIslandTopY > 0f) {
+                        stableCount++
+                    } else {
+                        stableCount = 0
+                        prevIme = curIme
+                    }
+                    delay(24L)
+                }
+                withFrameNanos { }
+
+                val targetId = focusedBlockId
+                val blkIdx = targetId?.let { id -> blocks.indexOfFirst { it.id == id } } ?: -1
+                if (blkIdx >= 0) {
+                    val targetItemIndex = blkIdx + 1
+                    if (listState.layoutInfo.visibleItemsInfo.none { it.index == targetItemIndex }) {
+                        listState.scrollToItem(targetItemIndex)
+                        withFrameNanos { }
+                        withFrameNanos { }
+                    }
+                    val safeTop = if (topIslandBottomY > 0f) {
+                        topIslandBottomY
+                    } else {
+                        with(density) { 100.dp.toPx() }
+                    }
+                    val safeBottom = if (bottomIslandTopY > 0f) {
+                        bottomIslandTopY
+                    } else {
+                        (hostView.height - imeInsets.getBottom(density) - with(density) { 80.dp.toPx() }).toFloat()
+                    }
+                    val targetCenterY = (safeTop + safeBottom) * 0.5f
+
+                    val cursorCenterY: Float? = if (cursorTracker.isValidFor(targetId)) {
+                        (cursorTracker.topInWindow + cursorTracker.bottomInWindow) * 0.5f
+                    } else {
+                        val itemInfo = listState.layoutInfo.visibleItemsInfo.find { it.index == targetItemIndex }
+                        if (itemInfo != null && lazyColumnTopY > 0f) {
+                            lazyColumnTopY + itemInfo.offset + itemInfo.size * 0.5f
+                        } else {
+                            null
+                        }
+                    }
+
+                    if (cursorCenterY != null) {
+                        val delta = cursorCenterY - targetCenterY
+                        if (abs(delta) > 4f) {
+                            listState.animateScrollBy(delta, animationSpec = MistMotion.smoothSpring())
+                        }
+                    }
+                }
+            } finally {
+                pendingCenterCursorOnEnterEdit = false
+            }
+        }
+    }
+
+    // Automatically keep the active cursor between the top & bottom floating control islands in Edit Mode
+    LaunchedEffect(isEditMode) {
+        if (!isEditMode) return@LaunchedEffect
+        cursorNudgeSignal.collectLatest {
+            delay(48L)
+            if (!isEditMode || isSourceMode || pendingCenterCursorOnEnterEdit || listState.isScrollInProgress) {
+                return@collectLatest
+            }
+            if (mathEditRequest != null || showInsertSheet || showTagPickerDrawer || showOutlineSheet) {
+                return@collectLatest
+            }
+            val curId = focusedBlockId ?: return@collectLatest
+            if (!cursorTracker.isValidFor(curId)) return@collectLatest
+            if (topIslandBottomY <= 0f || bottomIslandTopY <= 0f) return@collectLatest
+
+            val marginPx = with(density) { 14.dp.toPx() }
+            val safeTop = topIslandBottomY + marginPx
+            val safeBottom = bottomIslandTopY - marginPx
+            if (safeBottom <= safeTop) return@collectLatest
+
+            val curTop = cursorTracker.topInWindow
+            val curBot = cursorTracker.bottomInWindow
+            val delta = when {
+                curTop < safeTop -> curTop - safeTop
+                curBot > safeBottom -> curBot - safeBottom
+                else -> 0f
+            }
+            if (abs(delta) > 4f) {
+                listState.animateScrollBy(delta, animationSpec = MistMotion.smoothSpring())
+            }
+        }
+    }
+
+    // Re-check cursor visibility when control island bounds or IME height shift
+    LaunchedEffect(isEditMode, topIslandBottomY, bottomIslandTopY) {
+        if (isEditMode && !pendingCenterCursorOnEnterEdit) {
+            cursorNudgeSignal.tryEmit(Unit)
         }
     }
 
@@ -489,9 +628,18 @@ fun TyporaEditorScreen(
     fun enterEditModeAtBlock(targetBlockId: String?) {
         if (viewMode == NoteViewMode.EDIT) return
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        pendingCenterCursorOnEnterEdit = true
         viewMode = NoteViewMode.EDIT
-        val resolvedTarget = targetBlockId?.let { id -> blocks.find { it.id == id && it.editableTextOrNull() != null } }
-            ?: blocks.firstOrNull { it.editableTextOrNull() != null }
+        val exact = targetBlockId?.let { id -> blocks.find { it.id == id && it.editableTextOrNull() != null } }
+        val resolvedTarget = exact ?: run {
+            val anchorIdx = targetBlockId?.let { id -> blocks.indexOfFirst { it.id == id } } ?: -1
+            if (anchorIdx in blocks.indices) {
+                (anchorIdx until blocks.size).firstNotNullOfOrNull { idx -> blocks[idx].takeIf { it.editableTextOrNull() != null } }
+                    ?: (anchorIdx downTo 0).firstNotNullOfOrNull { idx -> blocks[idx].takeIf { it.editableTextOrNull() != null } }
+            } else {
+                blocks.firstOrNull { it.editableTextOrNull() != null }
+            }
+        }
         if (resolvedTarget != null) {
             val txt = resolvedTarget.editableTextOrNull().orEmpty()
             requestBlockFocus(resolvedTarget.id, txt.length)
@@ -536,14 +684,10 @@ fun TyporaEditorScreen(
         }
     }
 
-    val photoPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
-            onRequestCropInlineImage(uri) { croppedPath ->
-                insertBlockAfterFocused(EditorBlock.Image(alt = "图片", uriOrPath = croppedPath), focusNextParagraph = true)
-                showInsertToast("已插入图片")
-            }
+    val launchPhotoPicker = rememberLiveImagePickerLauncher { uri ->
+        onRequestCropInlineImage(uri) { savedPath ->
+            insertBlockAfterFocused(EditorBlock.Image(alt = "图片", uriOrPath = savedPath), focusNextParagraph = true)
+            showInsertToast("已插入图片")
         }
     }
 
@@ -584,6 +728,17 @@ fun TyporaEditorScreen(
             scope.launch {
                 val ok = ExportHelper.writeMarkdownToUri(context, uri, title, currentSerializedMarkdown())
                 showInsertToast(if (ok) "已导出 .md 文件" else "导出失败")
+            }
+        }
+    }
+
+    val exportZipLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val ok = ExportHelper.writeMarkdownZipToUri(context, uri, title, currentSerializedMarkdown())
+                showInsertToast(if (ok) "已导出笔记压缩包" else "导出失败")
             }
         }
     }
@@ -793,6 +948,12 @@ fun TyporaEditorScreen(
                 context.getSystemService(ClipboardManager::class.java)
                     ?.setPrimaryClip(ClipData.newPlainText("Code", code))
                 showInsertToast("代码已复制")
+            },
+            onReportCursorBounds = { blockId, topY, bottomY, shouldNudge ->
+                cursorTracker.update(blockId, topY, bottomY)
+                if (shouldNudge) {
+                    cursorNudgeSignal.tryEmit(Unit)
+                }
             }
         )
     }
@@ -908,6 +1069,11 @@ fun TyporaEditorScreen(
                         modifier = Modifier
                             .fillMaxSize()
                             .imePadding()
+                            .onGloballyPositioned { coords ->
+                                if (coords.isAttached) {
+                                    lazyColumnTopY = coords.boundsInWindow().top
+                                }
+                            }
                     ) {
                         // Header Metadata + Multi-Tags + Note Title
                         item(key = "header_meta_and_title") {
@@ -1228,7 +1394,12 @@ fun TyporaEditorScreen(
                     color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.95f),
                     shadowElevation = 8.dp,
                     tonalElevation = 3.dp,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.38f))
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.38f)),
+                    modifier = Modifier.onGloballyPositioned { coords ->
+                        if (coords.isAttached) {
+                            topIslandBottomY = coords.boundsInWindow().bottom
+                        }
+                    }
                 ) {
                     Row(
                         modifier = Modifier
@@ -1364,17 +1535,24 @@ fun TyporaEditorScreen(
                                 )
                                 HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                                 DropdownMenuItem(
-                                    text = { Text("导出为 .md 文件") },
+                                    text = { Text("导出笔记 (.md / 压缩包)") },
                                     onClick = {
                                         showTopMoreMenu = false
-                                        exportMdLauncher.launch("${title.ifBlank { "MistNote" }}.md")
+                                        val md = currentSerializedMarkdown()
+                                        val bundle = ExportHelper.prepareBundleExport(title, md)
+                                        if (bundle.resources.isNotEmpty()) {
+                                            exportZipLauncher.launch("${bundle.safeTitle}.zip")
+                                        } else {
+                                            exportMdLauncher.launch("${bundle.safeTitle}.md")
+                                        }
                                     }
                                 )
                                 DropdownMenuItem(
                                     text = { Text("导出为 .html 网页") },
                                     onClick = {
                                         showTopMoreMenu = false
-                                        exportHtmlLauncher.launch("${title.ifBlank { "MistNote" }}.html")
+                                        val safeName = ExportHelper.sanitizeFileName(title)
+                                        exportHtmlLauncher.launch("$safeName.html")
                                     }
                                 )
                                 DropdownMenuItem(
@@ -1385,16 +1563,12 @@ fun TyporaEditorScreen(
                                     }
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("系统分享 .md 笔记") },
+                                    text = { Text("系统分享笔记") },
                                     leadingIcon = { Icon(MistIcons.Share, null, modifier = Modifier.size(20.dp)) },
                                     onClick = {
                                         showTopMoreMenu = false
                                         onCommitSaveSnapshot(buildCurrentDraftSnapshot())
-                                        ExportHelper.shareMarkdownFile(
-                                            context,
-                                            repository.getRawDiskFile(noteMeta.copy(notebookId = currentNotebookId)),
-                                            title
-                                        )
+                                        ExportHelper.shareNote(context, title, currentSerializedMarkdown())
                                     }
                                 )
                                 HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
@@ -1440,8 +1614,12 @@ fun TyporaEditorScreen(
             )
 
             // Floating Control Island ("控件岛") ONLY visible in EDIT mode when drawers are closed!
+            val showBottomIsland = isEditMode && mathEditRequest == null && !showInsertSheet && !showTagPickerDrawer && !showOutlineSheet
+            LaunchedEffect(showBottomIsland) {
+                if (!showBottomIsland) bottomIslandTopY = 0f
+            }
             AnimatedVisibility(
-                visible = isEditMode && mathEditRequest == null && !showInsertSheet && !showTagPickerDrawer && !showOutlineSheet,
+                visible = showBottomIsland,
                 enter = slideInVertically(initialOffsetY = { it }, animationSpec = MistMotion.smoothSpring()) + fadeIn(animationSpec = tween(220)),
                 exit = slideOutVertically(targetOffsetY = { it }, animationSpec = MistMotion.smoothSpring()) + fadeOut(animationSpec = tween(220)),
                 modifier = Modifier
@@ -1476,6 +1654,8 @@ fun TyporaEditorScreen(
                         }
                     },
                     onToggleBulletList = {
+                        showHeadingBar = false
+                        showFormatBar = false
                         if (isBulletFocused) {
                             convertFocusedBlockStructural { txt -> EditorBlock.Paragraph(text = txt) }
                             showInsertToast("已退出无序列表")
@@ -1485,6 +1665,8 @@ fun TyporaEditorScreen(
                         }
                     },
                     onToggleTask = {
+                        showHeadingBar = false
+                        showFormatBar = false
                         if (isTaskFocused) {
                             convertFocusedBlockStructural { txt -> EditorBlock.Paragraph(text = txt) }
                             showInsertToast("已退出待办事项")
@@ -1494,6 +1676,8 @@ fun TyporaEditorScreen(
                         }
                     },
                     onToggleQuote = {
+                        showHeadingBar = false
+                        showFormatBar = false
                         if (isQuoteFocused) {
                             convertFocusedBlockStructural { txt -> EditorBlock.Paragraph(text = txt) }
                             showInsertToast("已退出引用块")
@@ -1503,6 +1687,8 @@ fun TyporaEditorScreen(
                         }
                     },
                     onOpenMath = {
+                        showHeadingBar = false
+                        showFormatBar = false
                         dismissSoftKeyboardForOverlay()
                         mathEditRequest = MathEditRequest.NewFormula(preferBlock = focusedBlockId == null)
                     },
@@ -1574,8 +1760,15 @@ fun TyporaEditorScreen(
                         }
                     },
                     onOpenAddSheet = {
+                        showHeadingBar = false
+                        showFormatBar = false
                         dismissSoftKeyboardForOverlay()
                         showInsertSheet = true
+                    },
+                    modifier = Modifier.onGloballyPositioned { coords ->
+                        if (coords.isAttached) {
+                            bottomIslandTopY = coords.boundsInWindow().top
+                        }
                     }
                 )
             }
@@ -1588,7 +1781,7 @@ fun TyporaEditorScreen(
                     showInsertSheet = false
                     when (action) {
                         InsertTileAction.GALLERY_IMAGE -> {
-                            photoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                            launchPhotoPicker()
                         }
                         InsertTileAction.CAMERA_PHOTO -> {
                             val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
@@ -1942,22 +2135,11 @@ fun TyporaEditorScreen(
         )
     }
 
-    // Full-screen Image Preview Dialog
+    // Full-screen Uncropped Zoomable Image Preview Lightbox
     previewImagePath?.let { path ->
-        AlertDialog(
-            onDismissRequest = { previewImagePath = null },
-            confirmButton = {
-                TextButton(onClick = { previewImagePath = null }) { Text("关闭预览") }
-            },
-            text = {
-                LocalMarkdownImage(
-                    path = path,
-                    alt = "",
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 420.dp)
-                )
-            }
+        FullScreenImagePreviewOverlay(
+            path = path,
+            onDismiss = { previewImagePath = null }
         )
     }
 
@@ -2691,14 +2873,17 @@ private fun RenderTyporaBlockItem(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.padding(10.dp)
                 ) {
-                    Box(modifier = Modifier.fillMaxWidth()) {
+                    Box(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentAlignment = Alignment.Center
+                    ) {
                         LocalMarkdownImage(
                             path = block.uriOrPath,
                             alt = block.alt,
+                            maxHeight = 440.dp,
+                            cornerRadius = 12.dp,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 120.dp, max = 280.dp)
-                                .clip(RoundedCornerShape(12.dp))
                                 .pointerInput(isEditMode, block.id, block.uriOrPath) {
                                     detectTapGestures(
                                         onDoubleTap = if (!isEditMode) {
@@ -2874,12 +3059,32 @@ private fun EditableTyporaRichLine(
         val pos = (pendingCursorPos ?: rawText.length).coerceIn(0, rawText.length)
         mutableStateOf(TextFieldValue(rawText, TextRange(pos)))
     }
+    var latestTextLayout by remember(blockId) { mutableStateOf<TextLayoutResult?>(null) }
+    var fieldCoords by remember(blockId) { mutableStateOf<LayoutCoordinates?>(null) }
     // Single-fire Enter guard preventing duplicate IME batchEdit / finishComposingText callbacks
     var enterConsumedInCycle by remember(blockId, focusRequestNonce) { mutableStateOf(false) }
+
+    fun pushCursorBounds(shouldNudge: Boolean) {
+        if (!isFocused) return
+        val layout = latestTextLayout ?: return
+        val coords = fieldCoords?.takeIf { it.isAttached } ?: return
+        val maxIdx = layout.layoutInput.text.length
+        val safeOffset = tfv.selection.end.coerceIn(0, maxIdx)
+        val cursorRect = layout.getCursorRect(safeOffset)
+        val topY = coords.localToWindow(Offset(0f, cursorRect.top)).y
+        val botY = coords.localToWindow(Offset(0f, cursorRect.bottom)).y
+        callbacks.onReportCursorBounds(blockId, topY, botY, shouldNudge)
+    }
 
     if (tfv.text != rawText && tfv.composition == null) {
         val safeCursor = (pendingCursorPos ?: tfv.selection.end).coerceIn(0, rawText.length)
         tfv = TextFieldValue(rawText, TextRange(safeCursor))
+    }
+
+    LaunchedEffect(isFocused, tfv.text, tfv.selection.end, latestTextLayout) {
+        if (isFocused) {
+            pushCursorBounds(shouldNudge = true)
+        }
     }
 
     LaunchedEffect(pendingFocus, isFocused, focusRequestNonce) {
@@ -2967,6 +3172,10 @@ private fun EditableTyporaRichLine(
             textStyle = textStyle,
             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
             visualTransformation = visualTrans,
+            onTextLayout = { result ->
+                latestTextLayout = result
+                pushCursorBounds(shouldNudge = false)
+            },
             decorationBox = { inner ->
                 Box {
                     if (tfv.text.isEmpty() && placeholder.isNotEmpty()) {
@@ -2981,6 +3190,10 @@ private fun EditableTyporaRichLine(
             modifier = Modifier
                 .fillMaxWidth()
                 .focusRequester(focusRequester)
+                .onGloballyPositioned { coords ->
+                    fieldCoords = coords
+                    pushCursorBounds(shouldNudge = false)
+                }
                 .onFocusChanged { st -> if (st.isFocused && !isFocused) callbacks.onFocusBlockAt(blockId, tfv.selection.end) }
                 .onPreviewKeyEvent { ev ->
                     if (ev.type == KeyEventType.KeyDown && ev.key == Key.Backspace &&
@@ -3016,7 +3229,10 @@ private fun TableActionChip(label: String, isDanger: Boolean = false, onClick: (
 private fun LocalMarkdownImage(
     path: String,
     alt: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    maxHeight: androidx.compose.ui.unit.Dp? = 440.dp,
+    cornerRadius: androidx.compose.ui.unit.Dp = 0.dp,
+    contentScale: ContentScale = ContentScale.Fit
 ) {
     val bitmap by produceState<android.graphics.Bitmap?>(initialValue = null, key1 = path) {
         value = withContext(Dispatchers.IO) {
@@ -3026,7 +3242,7 @@ private fun LocalMarkdownImage(
                 val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(f.absolutePath, boundsOpts)
                 var sample = 1
-                while (boundsOpts.outWidth / sample > 1440 || boundsOpts.outHeight / sample > 1440) {
+                while (boundsOpts.outWidth / sample > 2048 || boundsOpts.outHeight / sample > 2048) {
                     sample *= 2
                 }
                 BitmapFactory.decodeFile(f.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
@@ -3036,20 +3252,119 @@ private fun LocalMarkdownImage(
         }
     }
 
-    if (bitmap != null) {
-        Image(
-            bitmap = bitmap!!.asImageBitmap(),
-            contentDescription = alt,
-            contentScale = ContentScale.Crop,
-            modifier = modifier
-        )
+    val bmp = bitmap
+    if (bmp != null) {
+        val aspect = bmp.width.toFloat() / bmp.height.toFloat().coerceAtLeast(1f)
+        val imageShape = if (cornerRadius > 0.dp) RoundedCornerShape(cornerRadius) else androidx.compose.ui.graphics.RectangleShape
+        if (maxHeight != null) {
+            BoxWithConstraints(
+                modifier = modifier,
+                contentAlignment = Alignment.Center
+            ) {
+                val availW = maxWidth
+                val naturalH = availW / aspect
+                val targetH = naturalH.coerceAtMost(maxHeight)
+                val targetW = if (naturalH > maxHeight) targetH * aspect else availW
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = alt,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .size(width = targetW, height = targetH)
+                        .clip(imageShape)
+                )
+            }
+        } else {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = alt,
+                contentScale = contentScale,
+                modifier = modifier.clip(imageShape)
+            )
+        }
     } else {
         Box(
             modifier = modifier
+                .heightIn(min = 120.dp)
+                .clip(if (cornerRadius > 0.dp) RoundedCornerShape(cornerRadius) else androidx.compose.ui.graphics.RectangleShape)
                 .background(MaterialTheme.colorScheme.surfaceContainerHighest),
             contentAlignment = Alignment.Center
         ) {
             Text(alt.ifBlank { "图片加载中…" }, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+private fun FullScreenImagePreviewOverlay(
+    path: String,
+    onDismiss: () -> Unit
+) {
+    BackHandler { onDismiss() }
+    var scale by remember(path) { mutableFloatStateOf(1f) }
+    var offset by remember(path) { mutableStateOf(Offset.Zero) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .zIndex(85f)
+            .background(Color.Black.copy(alpha = 0.94f))
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .pointerInput(path) {
+                detectTransformGestures { _, pan, zoom, _ ->
+                    val nextScale = (scale * zoom).coerceIn(1f, 4f)
+                    scale = nextScale
+                    offset = if (nextScale <= 1.02f) Offset.Zero else offset + pan
+                }
+            }
+            .pointerInput(path) {
+                detectTapGestures(
+                    onDoubleTap = {
+                        if (scale > 1.2f) {
+                            scale = 1f
+                            offset = Offset.Zero
+                        } else {
+                            scale = 2.2f
+                        }
+                    },
+                    onTap = {
+                        if (scale <= 1.05f) onDismiss()
+                    }
+                )
+            }
+    ) {
+        LocalMarkdownImage(
+            path = path,
+            alt = "图片全屏预览",
+            maxHeight = null,
+            contentScale = ContentScale.Fit,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 12.dp, vertical = 56.dp)
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                    translationX = offset.x
+                    translationY = offset.y
+                }
+        )
+
+        Surface(
+            onClick = onDismiss,
+            shape = CircleShape,
+            color = Color.White.copy(alpha = 0.16f),
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f)),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(16.dp)
+        ) {
+            Text(
+                text = "关闭预览",
+                style = MaterialTheme.typography.labelLarge,
+                color = Color.White,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+            )
         }
     }
 }
@@ -3153,30 +3468,11 @@ private fun handleBackspaceAtStart(
     pushUndo: () -> Unit,
     onFocusTarget: (String, Int) -> Unit
 ) {
-    if (index !in blocks.indices) return
-    val currentText = block.editableTextOrNull().orEmpty()
-
-    if (block !is EditorBlock.Paragraph) {
-        pushUndo()
-        val unwrapped = EditorBlock.Paragraph(text = currentText)
-        blocks[index] = unwrapped
-        onFocusTarget(unwrapped.id, 0)
-        return
-    }
-
-    if (index > 0) {
-        val prev = blocks[index - 1]
-        val prevText = prev.editableTextOrNull()
-        if (prevText != null) {
-            pushUndo()
-            val joinCursor = prevText.length
-            val merged = prev.withUpdatedText(prevText + currentText)
-            blocks[index - 1] = merged
-            blocks.removeAt(index)
-            onFocusTarget(merged.id, joinCursor)
-        } else if (currentText.isEmpty()) {
-            pushUndo()
-            blocks.removeAt(index)
-        }
+    val res = BlockEnterController.applyBackspaceAtStart(blocks, index) ?: return
+    pushUndo()
+    blocks.clear()
+    blocks.addAll(res.blocks)
+    if (res.focusBlockId.isNotEmpty()) {
+        onFocusTarget(res.focusBlockId, res.cursorIndex)
     }
 }

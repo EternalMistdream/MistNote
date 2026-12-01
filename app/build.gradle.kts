@@ -36,8 +36,8 @@ android {
         applicationId = "com.mistdream.mistnote"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.0.2"
+        versionCode = 4
+        versionName = "1.0.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -76,6 +76,17 @@ android {
 
     buildFeatures {
         compose = true
+    }
+}
+
+androidComponents {
+    onVariants(selector().withBuildType("release")) { variant ->
+        variant.outputs.forEach { output ->
+            val vName = output.versionName.orNull ?: android.defaultConfig.versionName
+            if (output is com.android.build.api.variant.impl.VariantOutputImpl && !vName.isNullOrBlank()) {
+                output.outputFileName.set("MistNote-v$vName.apk")
+            }
+        }
     }
 }
 

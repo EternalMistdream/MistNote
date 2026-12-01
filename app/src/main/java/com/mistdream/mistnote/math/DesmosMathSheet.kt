@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -158,6 +159,9 @@ fun DesmosMathBottomSheet(
     val enclosingStruct = remember(snapshot) {
         MathTreeOps.findEnclosingMatrixOrCases(snapshot.root, snapshot.cursor.slotId)
     }
+    val enclosingMatrix = (enclosingStruct?.parentNode as? MathNode.Matrix)?.takeIf { it.bracket != MatrixBracket.BINOM }
+    val enclosingCases = enclosingStruct?.parentNode as? MathNode.PiecewiseCases
+    val hasEditableStructure = enclosingMatrix != null || enclosingCases != null
 
     PhysicsBottomDrawer(
         visible = visible,
@@ -262,7 +266,7 @@ fun DesmosMathBottomSheet(
                 }
             }
 
-            // 2. Formula Preview Box with Dynamic Horizontal Edge Fade & Zero Micro-Copy Clutter
+            // 2. Formula Preview Box with Dynamic Horizontal Edge Fade & Dedicated Non-Overlapping Structure Bar
             val gridLineColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.22f)
             Surface(
                 modifier = Modifier
@@ -272,11 +276,11 @@ fun DesmosMathBottomSheet(
                 color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.78f),
                 border = BorderStroke(1.2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.42f))
             ) {
-                Box(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.fillMaxWidth()) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 78.dp, max = 122.dp)
+                            .heightIn(min = 78.dp, max = if (hasEditableStructure) 144.dp else 122.dp)
                             .drawBehind {
                                 val step = 22.dp.toPx()
                                 var x = step
@@ -308,27 +312,69 @@ fun DesmosMathBottomSheet(
                         )
                     }
 
-                    // Contextual Matrix / Cases quick chips overlaid cleanly at top-end
-                    if (enclosingStruct != null) {
-                        val isMatrix = enclosingStruct.parentNode is MathNode.Matrix
-                        Row(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            MiniStructChip(if (isMatrix) "+行" else "+分支") {
-                                applyEdit(MathTreeOps.modifyEnclosingStructure(snapshot, StructureEditAction.ADD_ROW))
-                            }
-                            MiniStructChip(if (isMatrix) "-行" else "-分支") {
-                                applyEdit(MathTreeOps.modifyEnclosingStructure(snapshot, StructureEditAction.REMOVE_ROW))
-                            }
-                            if (isMatrix) {
-                                MiniStructChip("+列") {
-                                    applyEdit(MathTreeOps.modifyEnclosingStructure(snapshot, StructureEditAction.ADD_COL))
+                    // Dedicated Matrix / Piecewise Cases Editing Strip (never covers formula content!)
+                    AnimatedVisibility(
+                        visible = hasEditableStructure,
+                        enter = expandVertically() + fadeIn(),
+                        exit = shrinkVertically() + fadeOut()
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            HorizontalDivider(
+                                thickness = 0.8.dp,
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f))
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                val statusLabel = when {
+                                    enclosingMatrix != null -> {
+                                        val r = enclosingMatrix.rows.size
+                                        val c = enclosingMatrix.rows.firstOrNull()?.size ?: 1
+                                        "矩阵 ${r}×${c}"
+                                    }
+                                    enclosingCases != null -> "分段 ${enclosingCases.branches.size} 行"
+                                    else -> ""
                                 }
-                                MiniStructChip("-列") {
-                                    applyEdit(MathTreeOps.modifyEnclosingStructure(snapshot, StructureEditAction.REMOVE_COL))
+                                Text(
+                                    text = statusLabel,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                                Spacer(Modifier.weight(1f))
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    val rowCount = enclosingMatrix?.rows?.size ?: enclosingCases?.branches?.size ?: 1
+                                    val colCount = enclosingMatrix?.rows?.firstOrNull()?.size ?: 1
+                                    MiniStructChip(
+                                        label = if (enclosingMatrix != null) "+行" else "+分支",
+                                        enabled = true
+                                    ) {
+                                        applyEdit(MathTreeOps.modifyEnclosingStructure(snapshot, StructureEditAction.ADD_ROW))
+                                    }
+                                    MiniStructChip(
+                                        label = if (enclosingMatrix != null) "-行" else "-分支",
+                                        enabled = rowCount > 1
+                                    ) {
+                                        applyEdit(MathTreeOps.modifyEnclosingStructure(snapshot, StructureEditAction.REMOVE_ROW))
+                                    }
+                                    if (enclosingMatrix != null) {
+                                        MiniStructChip(label = "+列", enabled = true) {
+                                            applyEdit(MathTreeOps.modifyEnclosingStructure(snapshot, StructureEditAction.ADD_COL))
+                                        }
+                                        MiniStructChip(label = "-列", enabled = colCount > 1) {
+                                            applyEdit(MathTreeOps.modifyEnclosingStructure(snapshot, StructureEditAction.REMOVE_COL))
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -571,18 +617,27 @@ private fun IconNavButton(
 }
 
 @Composable
-private fun MiniStructChip(label: String, onClick: () -> Unit) {
+private fun MiniStructChip(label: String, enabled: Boolean = true, onClick: () -> Unit) {
     Surface(
         onClick = onClick,
+        enabled = enabled,
         shape = RoundedCornerShape(8.dp),
-        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.92f)
+        color = if (enabled) {
+            MaterialTheme.colorScheme.secondaryContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.5f)
+        }
     ) {
         Text(
             text = label,
-            fontSize = 11.sp,
+            fontSize = 11.5.sp,
             fontWeight = FontWeight.Medium,
-            color = MaterialTheme.colorScheme.onSecondaryContainer,
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+            color = if (enabled) {
+                MaterialTheme.colorScheme.onSecondaryContainer
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
+            },
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
         )
     }
 }

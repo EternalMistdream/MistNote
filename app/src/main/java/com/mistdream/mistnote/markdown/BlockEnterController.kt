@@ -124,6 +124,56 @@ object BlockEnterController {
         )
     }
 
+    /**
+     * Deterministic Backspace-at-start handler:
+     * - Unwraps non-Paragraph blocks into plain Paragraphs.
+     * - When immediately below a Divider, deletes the Divider above while keeping focus on the current block!
+     * - Merges into the previous editable block when available.
+     * - Refocuses the nearest editable block when removing an empty trailing paragraph after non-text blocks.
+     */
+    fun applyBackspaceAtStart(
+        currentBlocks: List<EditorBlock>,
+        index: Int
+    ): BlockEnterResult? {
+        if (index !in currentBlocks.indices) return null
+        val mutable = currentBlocks.toMutableList()
+        val block = mutable[index]
+        val currentText = block.editableTextOrNull().orEmpty()
+
+        if (block !is EditorBlock.Paragraph) {
+            val unwrapped = EditorBlock.Paragraph(text = currentText)
+            mutable[index] = unwrapped
+            return BlockEnterResult(mutable, unwrapped.id, 0)
+        }
+
+        if (index > 0) {
+            val prev = mutable[index - 1]
+            if (prev is EditorBlock.Divider) {
+                mutable.removeAt(index - 1)
+                return BlockEnterResult(mutable, block.id, 0)
+            }
+            val prevText = prev.editableTextOrNull()
+            if (prevText != null) {
+                val joinCursor = prevText.length
+                val merged = prev.withUpdatedText(prevText + currentText)
+                mutable[index - 1] = merged
+                mutable.removeAt(index)
+                return BlockEnterResult(mutable, merged.id, joinCursor)
+            } else if (currentText.isEmpty() && mutable.size > 1) {
+                mutable.removeAt(index)
+                val fallback = (index - 2 downTo 0).firstNotNullOfOrNull { idx ->
+                    mutable[idx].takeIf { it.editableTextOrNull() != null }
+                } ?: mutable.firstOrNull { it.editableTextOrNull() != null }
+                return BlockEnterResult(
+                    blocks = mutable,
+                    focusBlockId = fallback?.id ?: "",
+                    cursorIndex = fallback?.editableTextOrNull()?.length ?: 0
+                )
+            }
+        }
+        return null
+    }
+
     private fun renumberOrderedRunFrom(
         blocks: MutableList<EditorBlock>,
         startIndex: Int,

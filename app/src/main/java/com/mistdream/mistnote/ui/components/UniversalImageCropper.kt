@@ -7,6 +7,7 @@ import android.graphics.Matrix
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
@@ -33,6 +34,7 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -56,6 +58,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -77,6 +80,7 @@ import kotlin.math.roundToInt
 data class PendingCropRequest(
     val sourceUri: Uri,
     val category: CropTargetCategory,
+    val startInCropMode: Boolean = true,
     val onCroppedSaved: (String) -> Unit
 )
 
@@ -112,6 +116,7 @@ fun UniversalImageCropperOverlay(
 
     var baseBitmap by remember(request.sourceUri) { mutableStateOf<Bitmap?>(null) }
     var extraRotationDeg by remember(request.sourceUri) { mutableIntStateOf(0) }
+    var isCropping by remember(request.sourceUri, request.startInCropMode) { mutableStateOf(request.startInCropMode) }
     var isExporting by remember { mutableStateOf(false) }
 
     val presets = remember(request.category) {
@@ -225,10 +230,11 @@ fun UniversalImageCropperOverlay(
                 Spacer(Modifier.width(12.dp))
 
                 Text(
-                    text = when (request.category) {
-                        CropTargetCategory.NOTEBOOK_COVER -> "裁切分册封面"
-                        CropTargetCategory.GLOBAL_BACKGROUND -> "裁切全局背景"
-                        CropTargetCategory.NOTE_INLINE_IMAGE -> "裁切插入图片"
+                    text = when {
+                        !isCropping && request.category == CropTargetCategory.NOTE_INLINE_IMAGE -> "确认插入图片"
+                        request.category == CropTargetCategory.NOTEBOOK_COVER -> "裁切分册封面"
+                        request.category == CropTargetCategory.GLOBAL_BACKGROUND -> "裁切全局背景"
+                        else -> "裁切插入图片"
                     },
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
@@ -236,28 +242,44 @@ fun UniversalImageCropperOverlay(
                     modifier = Modifier.weight(1f)
                 )
 
-                IconButton(
-                    onClick = { extraRotationDeg = (extraRotationDeg + 90) % 360 },
-                    enabled = !isExporting && displayBitmap != null
-                ) {
-                    Icon(MistIcons.RotateRight, contentDescription = "旋转 90°", tint = Color.White)
+                if (!isCropping) {
+                    OutlinedButton(
+                        onClick = { isCropping = true },
+                        enabled = !isExporting && displayBitmap != null,
+                        shape = CircleShape,
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.45f)),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 9.dp)
+                    ) {
+                        Text("裁切", color = Color.White, maxLines = 1, softWrap = false)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                } else {
+                    IconButton(
+                        onClick = { extraRotationDeg = (extraRotationDeg + 90) % 360 },
+                        enabled = !isExporting && displayBitmap != null
+                    ) {
+                        Icon(MistIcons.RotateRight, contentDescription = "旋转 90°", tint = Color.White)
+                    }
+                    Spacer(Modifier.width(6.dp))
                 }
-
-                Spacer(Modifier.width(6.dp))
 
                 Button(
                     onClick = {
                         val bmp = displayBitmap ?: return@Button
                         isExporting = true
                         scope.launch {
-                            val x = (normLeft * bmp.width).roundToInt().coerceIn(0, bmp.width - 1)
-                            val y = (normTop * bmp.height).roundToInt().coerceIn(0, bmp.height - 1)
-                            val w = ((normRight - normLeft) * bmp.width).roundToInt().coerceIn(1, bmp.width - x)
-                            val h = ((normBottom - normTop) * bmp.height).roundToInt().coerceIn(1, bmp.height - y)
-                            val cropped = withContext(Dispatchers.Default) {
-                                Bitmap.createBitmap(bmp, x, y, w, h)
+                            val resultBitmap = if (!isCropping) {
+                                bmp
+                            } else {
+                                val x = (normLeft * bmp.width).roundToInt().coerceIn(0, bmp.width - 1)
+                                val y = (normTop * bmp.height).roundToInt().coerceIn(0, bmp.height - 1)
+                                val w = ((normRight - normLeft) * bmp.width).roundToInt().coerceIn(1, bmp.width - x)
+                                val h = ((normBottom - normTop) * bmp.height).roundToInt().coerceIn(1, bmp.height - y)
+                                withContext(Dispatchers.Default) {
+                                    Bitmap.createBitmap(bmp, x, y, w, h)
+                                }
                             }
-                            val savedPath = repository.saveCroppedBitmap(cropped, request.category)
+                            val savedPath = repository.saveCroppedBitmap(resultBitmap, request.category)
                             isExporting = false
                             if (savedPath != null) {
                                 request.onCroppedSaved(savedPath)
@@ -271,11 +293,11 @@ fun UniversalImageCropperOverlay(
                 ) {
                     Icon(MistIcons.Check, contentDescription = null, modifier = Modifier.size(17.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("确认裁切", maxLines = 1, softWrap = false)
+                    Text(if (isCropping) "确认裁切" else "确认插入", maxLines = 1, softWrap = false)
                 }
             }
 
-            // Interactive Crop Viewport
+            // Interactive Viewport: direct uncropped preview by default when !isCropping; full cropper when isCropping
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -287,6 +309,14 @@ fun UniversalImageCropperOverlay(
                 val bmp = displayBitmap
                 if (bmp == null) {
                     CircularProgressIndicator(color = Color.White)
+                } else if (!isCropping) {
+                    val imageBitmap = remember(bmp) { bmp.asImageBitmap() }
+                    Image(
+                        bitmap = imageBitmap,
+                        contentDescription = "待插入图片预览",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                    )
                 } else if (stageSize.width > 0 && stageSize.height > 0) {
                     val imgAspect = bmp.width.toFloat() / bmp.height.toFloat().coerceAtLeast(1f)
                     val stageAspect = stageSize.width.toFloat() / stageSize.height.toFloat().coerceAtLeast(1f)
@@ -453,31 +483,47 @@ fun UniversalImageCropperOverlay(
                 }
             }
 
-            // Bottom Aspect Ratio Preset Strip
+            // Bottom Strip: subtle hint in confirm mode, aspect ratio presets in crop mode
             Surface(
                 color = cropperBarColor,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    presets.forEachIndexed { idx, preset ->
-                        FilterChip(
-                            selected = selectedPresetIdx == idx,
-                            onClick = { selectedPresetIdx = idx },
-                            label = { Text(preset.label) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                containerColor = Color.White.copy(alpha = 0.08f),
-                                labelColor = Color.White.copy(alpha = 0.85f),
-                                selectedContainerColor = MaterialTheme.colorScheme.primary,
-                                selectedLabelColor = MaterialTheme.colorScheme.onPrimary
-                            )
+                if (!isCropping) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 18.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "默认直接插入完整原图 · 如需裁剪可点击右上角「裁切」",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White.copy(alpha = 0.78f)
                         )
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        presets.forEachIndexed { idx, preset ->
+                            FilterChip(
+                                selected = selectedPresetIdx == idx,
+                                onClick = { selectedPresetIdx = idx },
+                                label = { Text(preset.label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = Color.White.copy(alpha = 0.08f),
+                                    labelColor = Color.White.copy(alpha = 0.85f),
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary
+                                )
+                            )
+                        }
                     }
                 }
             }

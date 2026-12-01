@@ -11,9 +11,137 @@ import android.webkit.WebViewClient
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.OutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+data class LocalResourceRef(
+    val sourceFile: File,
+    val relativeZipPath: String
+)
+
+data class PreparedBundleExport(
+    val safeTitle: String,
+    val markdownContent: String,
+    val resources: List<LocalResourceRef>
+)
 
 object ExportHelper {
+
+    fun sanitizeFileName(rawTitle: String): String {
+        val cleaned = rawTitle.trim().replace(Regex("""[\\/:*?"<>|\r\n]+"""), "_")
+        return cleaned.ifBlank { "未命名笔记" }
+    }
+
+    fun prepareBundleExport(title: String, markdownBody: String): PreparedBundleExport {
+        val cleanTitle = title.ifBlank { "未命名笔记" }
+        val safeTitle = sanitizeFileName(cleanTitle)
+        val linkRegex = Regex("""(!?)\[([^]]*)]\(([^)\r\n]+)\)""")
+        val pathMap = linkedMapOf<String, String>()
+        val usedRelPaths = hashSetOf<String>()
+        val resources = mutableListOf<LocalResourceRef>()
+
+        val rewrittenBody = linkRegex.replace(markdownBody) { match ->
+            val bang = match.groupValues[1]
+            val altOrLabel = match.groupValues[2]
+            val rawInside = match.groupValues[3].trim()
+
+            val titleMatch = Regex("""^(.+?)\s+(["'].*["'])$""").matchEntire(rawInside)
+            val rawPathPart = (titleMatch?.groupValues?.get(1) ?: rawInside).trim()
+            val titleSuffix = titleMatch?.groupValues?.get(2)?.let { " $it" } ?: ""
+            val unwrappedPath = if (rawPathPart.startsWith("<") && rawPathPart.endsWith(">") && rawPathPart.length >= 2) {
+                rawPathPart.substring(1, rawPathPart.length - 1).trim()
+            } else {
+                rawPathPart
+            }
+
+            val lower = unwrappedPath.lowercase()
+            val isRemoteOrSpecial = lower.startsWith("http://") ||
+                lower.startsWith("https://") ||
+                lower.startsWith("mailto:") ||
+                lower.startsWith("tel:") ||
+                lower.startsWith("data:") ||
+                lower.startsWith("content://") ||
+                lower.startsWith("#")
+
+            if (isRemoteOrSpecial || unwrappedPath.isEmpty()) {
+                return@replace match.value
+            }
+
+            val normalizedPath = if (lower.startsWith("file://")) {
+                unwrappedPath.removePrefix("file://")
+            } else {
+                unwrappedPath
+            }
+            val candidateFile = File(normalizedPath)
+            if (!candidateFile.exists() || !candidateFile.isFile) {
+                return@replace match.value
+            }
+
+            val absKey = candidateFile.absolutePath
+            val relZipPath = pathMap.getOrPut(absKey) {
+                val baseName = candidateFile.name.ifBlank { "resource_${resources.size + 1}" }
+                val dotIdx = baseName.lastIndexOf('.')
+                val stem = if (dotIdx > 0) baseName.substring(0, dotIdx) else baseName
+                val ext = if (dotIdx > 0) baseName.substring(dotIdx) else ""
+                var uniqueName = baseName
+                var seq = 1
+                while ("media/$uniqueName" in usedRelPaths) {
+                    uniqueName = "${stem}_${seq}$ext"
+                    seq++
+                }
+                val rel = "media/$uniqueName"
+                usedRelPaths.add(rel)
+                resources.add(LocalResourceRef(candidateFile, rel))
+                rel
+            }
+
+            "$bang[$altOrLabel]($relZipPath$titleSuffix)"
+        }
+
+        val fullContent = "# $cleanTitle\n\n$rewrittenBody"
+        return PreparedBundleExport(
+            safeTitle = safeTitle,
+            markdownContent = fullContent,
+            resources = resources
+        )
+    }
+
+    fun writeZipBundleToStream(outputStream: OutputStream, bundle: PreparedBundleExport) {
+        ZipOutputStream(BufferedOutputStream(outputStream)).use { zos ->
+            zos.putNextEntry(ZipEntry("${bundle.safeTitle}.md"))
+            zos.write(bundle.markdownContent.toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+
+            bundle.resources.forEach { res ->
+                zos.putNextEntry(ZipEntry(res.relativeZipPath))
+                res.sourceFile.inputStream().use { input ->
+                    input.copyTo(zos)
+                }
+                zos.closeEntry()
+            }
+        }
+    }
+
+    suspend fun writeMarkdownZipToUri(
+        context: Context,
+        uri: Uri,
+        title: String,
+        markdownBody: String
+    ): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val bundle = prepareBundleExport(title, markdownBody)
+            val stream = context.contentResolver.openOutputStream(uri) ?: return@withContext false
+            stream.use { out ->
+                writeZipBundleToStream(out, bundle)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     suspend fun writeMarkdownToUri(
         context: Context,
@@ -47,6 +175,32 @@ object ExportHelper {
         } catch (_: Exception) {
             false
         }
+    }
+
+    fun shareNote(context: Context, title: String, markdownBody: String) {
+        val bundle = prepareBundleExport(title, markdownBody)
+        val shareDir = File(context.cacheDir, "share_exports").apply { mkdirs() }
+        val (exportFile, mimeType, chooserTitle) = if (bundle.resources.isNotEmpty()) {
+            val zipFile = File(shareDir, "${bundle.safeTitle}.zip")
+            zipFile.outputStream().use { out -> writeZipBundleToStream(out, bundle) }
+            Triple(zipFile, "application/zip", "分享笔记压缩包")
+        } else {
+            val mdFile = File(shareDir, "${bundle.safeTitle}.md")
+            mdFile.writeText(bundle.markdownContent, Charsets.UTF_8)
+            Triple(mdFile, "text/markdown", "分享 Markdown 笔记")
+        }
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            exportFile
+        )
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = mimeType
+            putExtra(Intent.EXTRA_SUBJECT, bundle.safeTitle)
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(shareIntent, chooserTitle))
     }
 
     fun shareMarkdownFile(context: Context, diskFile: File, title: String) {

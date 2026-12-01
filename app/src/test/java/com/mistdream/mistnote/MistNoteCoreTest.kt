@@ -357,4 +357,103 @@ class MistNoteCoreTest {
         }
         assertEquals("E=mc^{2}", (blocks[3].withId("stable_math") as EditorBlock.MathDisplay).latex)
     }
+
+    @Test
+    fun backspaceAfterDividerDeletesDividerAndKeepsFocus() {
+        val above = EditorBlock.Paragraph(text = "上一段")
+        val divider = EditorBlock.Divider()
+        val taskBelow = EditorBlock.ListItem(kind = ListKind.TASK, checked = false, text = "")
+
+        // Step 1: Backspace at start of Task below Divider unwraps Task -> Paragraph
+        val unwrappedRes = BlockEnterController.applyBackspaceAtStart(
+            currentBlocks = listOf(above, divider, taskBelow),
+            index = 2
+        )
+        assertNotNull(unwrappedRes)
+        assertEquals(3, unwrappedRes!!.blocks.size)
+        assertTrue(unwrappedRes.blocks[1] is EditorBlock.Divider)
+        assertTrue(unwrappedRes.blocks[2] is EditorBlock.Paragraph)
+        val unwrappedParagraphId = unwrappedRes.focusBlockId
+        assertEquals(0, unwrappedRes.cursorIndex)
+
+        // Step 2: Second Backspace at start of that Paragraph deletes the Divider above and keeps focus!
+        val delDividerRes = BlockEnterController.applyBackspaceAtStart(
+            currentBlocks = unwrappedRes.blocks,
+            index = 2
+        )
+        assertNotNull(delDividerRes)
+        assertEquals(2, delDividerRes!!.blocks.size)
+        assertFalse(delDividerRes.blocks.any { it is EditorBlock.Divider })
+        assertEquals(unwrappedParagraphId, delDividerRes.focusBlockId)
+        assertEquals(0, delDividerRes.cursorIndex)
+
+        // Non-empty paragraph immediately below Divider also deletes the Divider above cleanly
+        val nonEmptyBelow = EditorBlock.Paragraph(text = "正文")
+        val delAboveNonEmpty = BlockEnterController.applyBackspaceAtStart(
+            currentBlocks = listOf(above, divider, nonEmptyBelow),
+            index = 2
+        )
+        assertNotNull(delAboveNonEmpty)
+        assertEquals(2, delAboveNonEmpty!!.blocks.size)
+        assertEquals(nonEmptyBelow.id, delAboveNonEmpty.focusBlockId)
+        assertEquals(0, delAboveNonEmpty.cursorIndex)
+    }
+
+    @Test
+    fun exportBundleUsesZipWithRelativePathsAndNoteTitle() {
+        val tempRoot = java.nio.file.Files.createTempDirectory("mistnote_export_test").toFile()
+        try {
+            val dirA = java.io.File(tempRoot, "a").apply { mkdirs() }
+            val dirB = java.io.File(tempRoot, "b").apply { mkdirs() }
+            val img1 = java.io.File(dirA, "photo.jpg").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+            val img2 = java.io.File(dirB, "photo.jpg").apply { writeBytes(byteArrayOf(5, 6, 7, 8)) }
+
+            val md = """
+                第一张：
+                ![图1](${img1.absolutePath})
+
+                重复引用第一张：
+                ![图1副本](${img1.absolutePath})
+
+                同名不同目录第二张：
+                ![图2](${img2.absolutePath})
+
+                网络链接不变：
+                [官网](https://example.com/a.png)
+            """.trimIndent()
+
+            val bundle = com.mistdream.mistnote.data.ExportHelper.prepareBundleExport("植物学: 第一章?", md)
+            assertEquals("植物学_ 第一章_", bundle.safeTitle)
+            assertEquals(2, bundle.resources.size)
+            assertTrue(bundle.markdownContent.contains("![图1](media/photo.jpg)"))
+            assertTrue(bundle.markdownContent.contains("![图1副本](media/photo.jpg)"))
+            assertTrue(bundle.markdownContent.contains("![图2](media/photo_1.jpg)"))
+            assertTrue(bundle.markdownContent.contains("[官网](https://example.com/a.png)"))
+
+            val baos = java.io.ByteArrayOutputStream()
+            com.mistdream.mistnote.data.ExportHelper.writeZipBundleToStream(baos, bundle)
+
+            val entries = linkedMapOf<String, ByteArray>()
+            java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(baos.toByteArray())).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    entries[entry.name] = zis.readBytes()
+                    zis.closeEntry()
+                    entry = zis.nextEntry
+                }
+            }
+
+            assertTrue("${bundle.safeTitle}.md" in entries)
+            assertTrue("media/photo.jpg" in entries)
+            assertTrue("media/photo_1.jpg" in entries)
+            assertEquals(listOf<Byte>(1, 2, 3, 4), entries["media/photo.jpg"]!!.toList())
+            assertEquals(listOf<Byte>(5, 6, 7, 8), entries["media/photo_1.jpg"]!!.toList())
+            assertEquals(bundle.markdownContent, String(entries["${bundle.safeTitle}.md"]!!, Charsets.UTF_8))
+
+            val plainBundle = com.mistdream.mistnote.data.ExportHelper.prepareBundleExport("纯文本笔记", "只有文字和[链接](https://example.com)")
+            assertTrue(plainBundle.resources.isEmpty())
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
 }

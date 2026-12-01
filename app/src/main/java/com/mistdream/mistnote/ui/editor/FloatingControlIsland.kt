@@ -194,6 +194,8 @@ fun FloatingControlIsland(
         }
 
         // Main Floating Control Island Capsule
+        val hasOpenSubBar = showHeadingBar || showFormatBar
+        val headingBtnActive = showHeadingBar || (!hasOpenSubBar && activeHeadingLevel != null)
         Surface(
             shape = CircleShape,
             color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.96f),
@@ -226,7 +228,7 @@ fun FloatingControlIsland(
                         onToggleHeadingBar()
                     },
                     shape = CircleShape,
-                    color = if (showHeadingBar || activeHeadingLevel != null) {
+                    color = if (headingBtnActive) {
                         MaterialTheme.colorScheme.primaryContainer
                     } else {
                         MaterialTheme.colorScheme.surfaceContainerHigh
@@ -240,7 +242,7 @@ fun FloatingControlIsland(
                             fontWeight = FontWeight.Bold,
                             fontSize = 15.sp,
                             maxLines = 1,
-                            color = if (showHeadingBar || activeHeadingLevel != null) {
+                            color = if (headingBtnActive) {
                                 MaterialTheme.colorScheme.onPrimaryContainer
                             } else {
                                 MaterialTheme.colorScheme.onSurface
@@ -253,7 +255,7 @@ fun FloatingControlIsland(
                 IslandIconPill(
                     icon = MistIcons.FormatListBulleted,
                     contentDesc = "无序列表",
-                    selected = isBulletActive,
+                    selected = !hasOpenSubBar && isBulletActive,
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onToggleBulletList()
@@ -264,7 +266,7 @@ fun FloatingControlIsland(
                 IslandIconPill(
                     icon = MistIcons.CheckCircle,
                     contentDesc = "待办清单",
-                    selected = isTaskActive,
+                    selected = !hasOpenSubBar && isTaskActive,
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onToggleTask()
@@ -275,7 +277,7 @@ fun FloatingControlIsland(
                 IslandIconPill(
                     icon = MistIcons.FormatQuote,
                     contentDesc = "引用块",
-                    selected = isQuoteActive,
+                    selected = !hasOpenSubBar && isQuoteActive,
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onToggleQuote()

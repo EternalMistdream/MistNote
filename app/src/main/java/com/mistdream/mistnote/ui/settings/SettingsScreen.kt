@@ -3,9 +3,7 @@ package com.mistdream.mistnote.ui.settings
 import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -22,13 +20,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LargeTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -37,22 +35,28 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.mistdream.mistnote.data.AppThemeMode
 import com.mistdream.mistnote.data.NoteTag
+import com.mistdream.mistnote.ui.components.rememberLiveImagePickerLauncher
 import com.mistdream.mistnote.ui.icons.MistIcons
+import com.mistdream.mistnote.ui.theme.MistMotion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -64,6 +68,7 @@ fun SettingsScreen(
     themeMode: AppThemeMode,
     dynamicColor: Boolean,
     globalBackgroundUri: String?,
+    hasGlobalBackground: Boolean,
     backgroundMaskAlpha: Float,
     autoContinueListOnEnter: Boolean,
     globalTags: List<NoteTag>,
@@ -77,13 +82,27 @@ fun SettingsScreen(
     onNavigateBack: () -> Unit
 ) {
     BackHandler { onNavigateBack() }
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val listState = rememberLazyListState()
 
-    val bgPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) onRequestCropGlobalBackground(uri)
+    val launchBgPicker = rememberLiveImagePickerLauncher { uri ->
+        onRequestCropGlobalBackground(uri)
     }
+
+    val scrollScrimProgress by remember {
+        derivedStateOf {
+            if (listState.firstVisibleItemIndex > 0) {
+                1f
+            } else {
+                (listState.firstVisibleItemScrollOffset / 96f).coerceIn(0f, 1f)
+            }
+        }
+    }
+    val restingMaskAlpha = if (hasGlobalBackground) 0.24f else 0f
+    val animatedTopMaskAlpha by animateFloatAsState(
+        targetValue = restingMaskAlpha + (0.95f - restingMaskAlpha) * scrollScrimProgress,
+        animationSpec = MistMotion.snappySpring(),
+        label = "settingsTopMaskAlpha"
+    )
 
     val bgPreviewBitmap by produceState<android.graphics.Bitmap?>(initialValue = null, key1 = globalBackgroundUri) {
         val p = globalBackgroundUri
@@ -104,34 +123,33 @@ fun SettingsScreen(
     }
 
     Scaffold(
-        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         containerColor = Color.Transparent,
         topBar = {
-            LargeTopAppBar(
+            TopAppBar(
                 title = { Text("设置中心", fontWeight = FontWeight.Bold) },
                 navigationIcon = {
                     IconButton(onClick = onNavigateBack) {
                         Icon(MistIcons.ArrowBack, contentDescription = "返回")
                     }
                 },
-                scrollBehavior = scrollBehavior,
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = Color.Transparent,
-                    scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.92f)
+                    containerColor = Color.Transparent
                 )
             )
         }
     ) { innerPadding ->
-        LazyColumn(
-            contentPadding = PaddingValues(
-                start = 20.dp,
-                end = 20.dp,
-                top = innerPadding.calculateTopPadding() + 8.dp,
-                bottom = innerPadding.calculateBottomPadding() + 36.dp
-            ),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-            modifier = Modifier.fillMaxSize()
-        ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            LazyColumn(
+                state = listState,
+                contentPadding = PaddingValues(
+                    start = 20.dp,
+                    end = 20.dp,
+                    top = innerPadding.calculateTopPadding() + 8.dp,
+                    bottom = innerPadding.calculateBottomPadding() + 36.dp
+                ),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
             // 1. Appearance & MD3 Theme Card
             item {
                 SettingsGroupCard(title = "主题与外观规范", icon = MistIcons.Palette) {
@@ -231,9 +249,7 @@ fun SettingsScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         OutlinedButton(
-                            onClick = {
-                                bgPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                            },
+                            onClick = launchBgPicker,
                             shape = CircleShape
                         ) {
                             Icon(MistIcons.ImageGallery, null, modifier = Modifier.size(18.dp))
@@ -337,6 +353,30 @@ fun SettingsScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+            }
+        }
+
+            // Feathered MD-tinted top mask matching NotebookShelfScreen
+            if (animatedTopMaskAlpha > 0.01f) {
+                val maskColor = lerp(
+                    MaterialTheme.colorScheme.background,
+                    MaterialTheme.colorScheme.surfaceContainer,
+                    0.75f
+                )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .height(innerPadding.calculateTopPadding() + 26.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                0.00f to maskColor.copy(alpha = animatedTopMaskAlpha),
+                                0.70f to maskColor.copy(alpha = animatedTopMaskAlpha * 0.94f),
+                                0.88f to maskColor.copy(alpha = animatedTopMaskAlpha * 0.45f),
+                                1.00f to Color.Transparent
+                            )
+                        )
+                )
             }
         }
     }

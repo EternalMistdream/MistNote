@@ -257,6 +257,7 @@ private fun MistNoteRoot(
                                     pendingCropRequest = PendingCropRequest(
                                         sourceUri = srcUri,
                                         category = CropTargetCategory.NOTE_INLINE_IMAGE,
+                                        startInCropMode = false,
                                         onCroppedSaved = onReady
                                     )
                                 },
@@ -283,6 +284,7 @@ private fun MistNoteRoot(
                                 themeMode = uiState.themeMode,
                                 dynamicColor = uiState.dynamicColor,
                                 globalBackgroundUri = uiState.globalBackgroundUri,
+                                hasGlobalBackground = bgBitmap != null,
                                 backgroundMaskAlpha = uiState.backgroundMaskAlpha,
                                 autoContinueListOnEnter = uiState.autoContinueListOnEnter,
                                 globalTags = uiState.globalTags,
