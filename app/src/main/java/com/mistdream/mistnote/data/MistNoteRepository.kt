@@ -44,6 +44,40 @@ class MistNoteRepository(private val context: Context) {
             val globalBg = root.optString("globalBackgroundUri", "").takeIf { it.isNotBlank() && File(it).exists() }
             val maskAlpha = root.optDouble("backgroundMaskAlpha", 0.80).toFloat().coerceIn(0.30f, 0.96f)
             val autoContinueList = root.optBoolean("autoContinueListOnEnter", true)
+            val noteSortOrder = NoteSortOrder.fromName(root.optString("noteSortOrder", NoteSortOrder.UPDATED_DESC.name))
+
+            val webDavSettingsObj = root.optJSONObject("webDavSettings")
+            val webDavSettings = if (webDavSettingsObj != null) {
+                WebDavGlobalSettings(
+                    wifiOnly = webDavSettingsObj.optBoolean("wifiOnly", false),
+                    maxAttachmentSizeMb = webDavSettingsObj.optInt("maxAttachmentSizeMb", 20).coerceIn(0, 500)
+                )
+            } else {
+                WebDavGlobalSettings()
+            }
+
+            val webDavArr = root.optJSONArray("webDavConfigs")
+            val webDavConfigs = buildList {
+                if (webDavArr != null) {
+                    for (i in 0 until webDavArr.length()) {
+                        val cObj = webDavArr.getJSONObject(i)
+                        val rawPwd = cObj.optString("passwordEnc", "")
+                            .ifBlank { cObj.optString("password", "") }
+                        add(
+                            WebDavConfig(
+                                id = cObj.getString("id"),
+                                name = cObj.optString("name", "WebDAV"),
+                                serverUrl = cObj.optString("serverUrl", ""),
+                                username = cObj.optString("username", ""),
+                                password = SecretCipher.decrypt(rawPwd),
+                                enabled = cObj.optBoolean("enabled", true),
+                                createdAt = cObj.optLong("createdAt", System.currentTimeMillis())
+                            )
+                        )
+                    }
+                }
+            }
+            val validWebDavIds = webDavConfigs.map { it.id }.toSet()
 
             val tagsArr = root.optJSONArray("globalTags")
             val globalTags = if (tagsArr != null) {
@@ -87,6 +121,9 @@ class MistNoteRepository(private val context: Context) {
                         i
                     }
 
+                    val nbWebDavId = obj.optString("webDavConfigId", "")
+                        .takeIf { it.isNotBlank() && it in validWebDavIds }
+
                     add(
                         Notebook(
                             id = obj.getString("id"),
@@ -97,6 +134,7 @@ class MistNoteRepository(private val context: Context) {
                             coverImageUri = resolvedCoverUri,
                             isPinned = obj.optBoolean("isPinned", false),
                             sortOrder = explicitOrder,
+                            webDavConfigId = nbWebDavId,
                             createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
                             updatedAt = obj.optLong("updatedAt", System.currentTimeMillis())
                         )
@@ -125,6 +163,16 @@ class MistNoteRepository(private val context: Context) {
                             }
                         }
                     }
+                    val updatedTs = obj.optLong("updatedAt", System.currentTimeMillis())
+                    val lastOpenedTs = obj.optLong("lastOpenedAt", updatedTs)
+                    val noteWebDavId = obj.optString("webDavConfigId", "")
+                        .takeIf { it.isNotBlank() && it in validWebDavIds }
+                    val syncedCfgId = obj.optString("lastSyncedConfigId", "").takeIf { it.isNotBlank() }
+                    val syncedHash = obj.optString("lastSyncedHash", "").takeIf { it.isNotBlank() }
+                    val syncedEtag = obj.optString("lastSyncedEtag", "").takeIf { it.isNotBlank() }
+                    val syncedRemote = obj.optString("lastSyncedRemotePath", "").takeIf { it.isNotBlank() }
+                    val syncedAt = if (obj.has("lastSyncedAt") && !obj.isNull("lastSyncedAt")) obj.optLong("lastSyncedAt") else null
+                    val cloudMissing = obj.optBoolean("cloudMissingOnLastSync", false)
                     add(
                         NoteMeta(
                             id = obj.getString("id"),
@@ -137,7 +185,15 @@ class MistNoteRepository(private val context: Context) {
                             isPinned = obj.optBoolean("isPinned", false),
                             relativeMdPath = obj.optString("relativeMdPath", ""),
                             createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
-                            updatedAt = obj.optLong("updatedAt", System.currentTimeMillis())
+                            updatedAt = updatedTs,
+                            lastOpenedAt = lastOpenedTs,
+                            webDavConfigId = noteWebDavId,
+                            lastSyncedConfigId = syncedCfgId,
+                            lastSyncedHash = syncedHash,
+                            lastSyncedEtag = syncedEtag,
+                            lastSyncedRemotePath = syncedRemote,
+                            lastSyncedAt = syncedAt,
+                            cloudMissingOnLastSync = cloudMissing
                         )
                     )
                 }
@@ -175,7 +231,10 @@ class MistNoteRepository(private val context: Context) {
                     customThemeColorArgb = customThemeColorArgb,
                     globalBackgroundUri = globalBg,
                     backgroundMaskAlpha = maskAlpha,
-                    autoContinueListOnEnter = autoContinueList
+                    autoContinueListOnEnter = autoContinueList,
+                    noteSortOrder = noteSortOrder,
+                    webDavConfigs = webDavConfigs,
+                    webDavSettings = webDavSettings
                 )
             }
         } catch (_: Exception) {
@@ -202,6 +261,27 @@ class MistNoteRepository(private val context: Context) {
         }
         root.put("backgroundMaskAlpha", state.backgroundMaskAlpha.toDouble())
         root.put("autoContinueListOnEnter", state.autoContinueListOnEnter)
+        root.put("noteSortOrder", state.noteSortOrder.name)
+
+        val wdSettingsObj = JSONObject().apply {
+            put("wifiOnly", state.webDavSettings.wifiOnly)
+            put("maxAttachmentSizeMb", state.webDavSettings.maxAttachmentSizeMb)
+        }
+        root.put("webDavSettings", wdSettingsObj)
+
+        val wdArr = JSONArray()
+        state.webDavConfigs.forEach { cfg ->
+            val obj = JSONObject()
+            obj.put("id", cfg.id)
+            obj.put("name", cfg.name)
+            obj.put("serverUrl", cfg.serverUrl)
+            obj.put("username", cfg.username)
+            obj.put("passwordEnc", SecretCipher.encrypt(cfg.password))
+            obj.put("enabled", cfg.enabled)
+            obj.put("createdAt", cfg.createdAt)
+            wdArr.put(obj)
+        }
+        root.put("webDavConfigs", wdArr)
 
         val tagsArr = JSONArray()
         state.globalTags.forEach { tag ->
@@ -231,6 +311,9 @@ class MistNoteRepository(private val context: Context) {
             }
             obj.put("isPinned", nb.isPinned)
             obj.put("sortOrder", nb.sortOrder)
+            if (!nb.webDavConfigId.isNullOrBlank()) {
+                obj.put("webDavConfigId", nb.webDavConfigId)
+            }
             obj.put("createdAt", nb.createdAt)
             obj.put("updatedAt", nb.updatedAt)
             nbArr.put(obj)
@@ -253,6 +336,14 @@ class MistNoteRepository(private val context: Context) {
             obj.put("relativeMdPath", n.relativeMdPath)
             obj.put("createdAt", n.createdAt)
             obj.put("updatedAt", n.updatedAt)
+            obj.put("lastOpenedAt", n.lastOpenedAt)
+            if (!n.webDavConfigId.isNullOrBlank()) obj.put("webDavConfigId", n.webDavConfigId)
+            if (!n.lastSyncedConfigId.isNullOrBlank()) obj.put("lastSyncedConfigId", n.lastSyncedConfigId)
+            if (!n.lastSyncedHash.isNullOrBlank()) obj.put("lastSyncedHash", n.lastSyncedHash)
+            if (!n.lastSyncedEtag.isNullOrBlank()) obj.put("lastSyncedEtag", n.lastSyncedEtag)
+            if (!n.lastSyncedRemotePath.isNullOrBlank()) obj.put("lastSyncedRemotePath", n.lastSyncedRemotePath)
+            if (n.lastSyncedAt != null) obj.put("lastSyncedAt", n.lastSyncedAt)
+            if (n.cloudMissingOnLastSync) obj.put("cloudMissingOnLastSync", true)
             notesArr.put(obj)
         }
         root.put("notes", notesArr)
@@ -303,7 +394,15 @@ class MistNoteRepository(private val context: Context) {
             isPinned = existingMeta?.isPinned ?: false,
             relativeMdPath = relPath,
             createdAt = existingMeta?.createdAt ?: now,
-            updatedAt = now
+            updatedAt = now,
+            lastOpenedAt = existingMeta?.lastOpenedAt ?: now,
+            webDavConfigId = existingMeta?.webDavConfigId,
+            lastSyncedConfigId = existingMeta?.lastSyncedConfigId,
+            lastSyncedHash = existingMeta?.lastSyncedHash,
+            lastSyncedEtag = existingMeta?.lastSyncedEtag,
+            lastSyncedRemotePath = existingMeta?.lastSyncedRemotePath,
+            lastSyncedAt = existingMeta?.lastSyncedAt,
+            cloudMissingOnLastSync = existingMeta?.cloudMissingOnLastSync ?: false
         )
     }
 
@@ -357,6 +456,57 @@ class MistNoteRepository(private val context: Context) {
     fun createCameraTempFile(): File {
         val cacheCam = File(context.cacheDir, "camera_raw").apply { mkdirs() }
         return File(cacheCam, "cam_raw_${System.currentTimeMillis()}.jpg")
+    }
+
+    fun cleanupCameraTempFile(file: File?) {
+        if (file == null) return
+        try {
+            if (file.exists()) file.delete()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun cleanupStaleCameraCache(maxAgeMs: Long = 10 * 60 * 1000L) {
+        try {
+            val cacheCam = File(context.cacheDir, "camera_raw")
+            if (!cacheCam.exists() || !cacheCam.isDirectory) return
+            val cutoff = System.currentTimeMillis() - maxAgeMs
+            cacheCam.listFiles()?.forEach { f ->
+                if (f.isFile && (maxAgeMs <= 0L || f.lastModified() < cutoff)) {
+                    f.delete()
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun saveMediaBytes(bytes: ByteArray, preferredName: String): String? {
+        return try {
+            mediaDir.mkdirs()
+            val dotIdx = preferredName.lastIndexOf('.')
+            val ext = if (dotIdx >= 0) preferredName.substring(dotIdx).take(10) else ".bin"
+            val dest = File(mediaDir, "wd_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}$ext")
+            dest.writeBytes(bytes)
+            dest.absolutePath
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun importNoteFromRawMarkdown(
+        rawMarkdown: String,
+        fallbackTitle: String,
+        targetNotebookId: String
+    ): Pair<NoteMeta, String> {
+        val (parsedTitle, parsedBody) = splitImportedTitleAndBody(rawMarkdown, fallbackTitle)
+        val noteId = UUID.randomUUID().toString()
+        val meta = writeNoteMarkdown(
+            notebookId = targetNotebookId,
+            noteId = noteId,
+            title = parsedTitle,
+            bodyMarkdown = parsedBody
+        )
+        return meta to parsedBody
     }
 
     suspend fun importMarkdownUri(uri: Uri, targetNotebookId: String): Pair<NoteMeta, String>? =

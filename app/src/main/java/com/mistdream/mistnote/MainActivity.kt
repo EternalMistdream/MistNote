@@ -37,6 +37,7 @@ import com.mistdream.mistnote.data.CropTargetCategory
 import com.mistdream.mistnote.data.MistNoteRepository
 import com.mistdream.mistnote.data.NoteDocument
 import com.mistdream.mistnote.data.WorkspaceStateHolder
+import com.mistdream.mistnote.data.webdav.WebDavSyncManager
 import com.mistdream.mistnote.ui.components.PendingCropRequest
 import com.mistdream.mistnote.ui.components.UniversalImageCropperOverlay
 import com.mistdream.mistnote.ui.editor.TyporaEditorScreen
@@ -45,6 +46,7 @@ import com.mistdream.mistnote.ui.perf.HighRefreshRateController
 import com.mistdream.mistnote.ui.perf.LtpoFrameRateGuard
 import com.mistdream.mistnote.ui.settings.SettingsScreen
 import com.mistdream.mistnote.ui.settings.TagManagementScreen
+import com.mistdream.mistnote.ui.settings.WebDavSettingsScreen
 import com.mistdream.mistnote.ui.theme.MistMotion
 import com.mistdream.mistnote.ui.theme.MistNoteTheme
 import kotlinx.coroutines.Dispatchers
@@ -57,24 +59,41 @@ private sealed interface AppRoute {
     data class NoteDetail(val doc: NoteDocument) : AppRoute
     data object Settings : AppRoute
     data object TagManagement : AppRoute
+    data object WebDavSettings : AppRoute
 }
 
 class MainActivity : ComponentActivity() {
 
     private var lockedHz by mutableIntStateOf(120)
     private lateinit var stateHolder: WorkspaceStateHolder
+    private lateinit var syncManager: WebDavSyncManager
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         lockedHz = HighRefreshRateController.lockWindowHighRefreshRate(this)
-        stateHolder = WorkspaceStateHolder(MistNoteRepository(applicationContext))
+        val repository = MistNoteRepository(applicationContext)
+        stateHolder = WorkspaceStateHolder(repository)
+        syncManager = WebDavSyncManager(applicationContext, stateHolder)
+
+        // Sweep any orphaned camera temp files from previous interrupted sessions
+        Thread { repository.cleanupStaleCameraCache(0L) }.start()
+        // Verify cloud sync snapshots in background to detect missing cloud files & refresh badges
+        syncManager.checkCloudSnapshotsAsync()
 
         setContent {
             MistNoteRoot(
                 stateHolder = stateHolder,
+                syncManager = syncManager,
                 lockedRefreshHz = lockedHz
             )
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (::syncManager.isInitialized) {
+            syncManager.flushPendingAutoSyncs()
         }
     }
 
@@ -90,6 +109,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun MistNoteRoot(
     stateHolder: WorkspaceStateHolder,
+    syncManager: WebDavSyncManager,
     lockedRefreshHz: Int
 ) {
     val scope = rememberCoroutineScope()
@@ -159,7 +179,7 @@ private fun MistNoteRoot(
                     targetState = currentRoute,
                     transitionSpec = {
                         val isForward = targetState !is AppRoute.Shelf &&
-                            !(initialState is AppRoute.TagManagement && targetState is AppRoute.Settings)
+                            !((initialState is AppRoute.TagManagement || initialState is AppRoute.WebDavSettings) && targetState is AppRoute.Settings)
                         if (isForward) {
                             (slideInHorizontally(
                                 initialOffsetX = { it / 4 },
@@ -186,6 +206,7 @@ private fun MistNoteRoot(
                             is AppRoute.NoteDetail -> "note_${route.doc.meta.id}"
                             AppRoute.Settings -> "settings"
                             AppRoute.TagManagement -> "tag_mgmt"
+                            AppRoute.WebDavSettings -> "webdav_settings"
                         }
                     },
                     label = "appRouteTransition"
@@ -198,17 +219,22 @@ private fun MistNoteRoot(
                                 globalTags = uiState.globalTags,
                                 recentTagIds = uiState.recentTagIds,
                                 selectedNotebookId = selectedNotebookId,
+                                noteSortOrder = uiState.noteSortOrder,
+                                webDavConfigs = uiState.webDavConfigs,
                                 hasGlobalBackground = bgBitmap != null,
                                 repository = stateHolder.repository,
+                                syncManager = syncManager,
                                 onShelfScrollOrSheetActive = { screenActivityBusy = it },
                                 onSelectNotebook = { selectedNotebookId = it },
+                                onUpdateNoteSortOrder = { order -> stateHolder.updateNoteSortOrder(order) },
                                 onCreateNote = { targetNbId ->
                                     val newDoc = stateHolder.createNewNote(targetNbId)
                                     currentRoute = AppRoute.NoteDetail(newDoc)
                                 },
                                 onOpenNote = { meta ->
+                                    stateHolder.recordNoteOpened(meta.id)
                                     // Always use freshest NoteMeta from StateFlow!
-                                    val latestMeta = uiState.notes.find { it.id == meta.id } ?: meta
+                                    val latestMeta = stateHolder.uiState.value.notes.find { it.id == meta.id } ?: meta
                                     val md = stateHolder.repository.readNoteMarkdown(latestMeta)
                                     currentRoute = AppRoute.NoteDetail(NoteDocument(latestMeta, md))
                                 },
@@ -221,6 +247,12 @@ private fun MistNoteRoot(
                                 onDeleteNotebook = { targetNb ->
                                     stateHolder.deleteNotebook(targetNb.id)
                                     if (selectedNotebookId == targetNb.id) selectedNotebookId = null
+                                },
+                                onUpdateNotebookWebDavConfig = { nbId, cfgId ->
+                                    stateHolder.updateNotebookWebDavConfig(nbId, cfgId)
+                                },
+                                onUpdateNoteWebDavConfig = { nId, cfgId ->
+                                    stateHolder.updateNoteWebDavConfig(nId, cfgId)
                                 },
                                 onRequestCropNotebookCover = { srcUri, onReady ->
                                     pendingCropRequest = PendingCropRequest(
@@ -237,7 +269,10 @@ private fun MistNoteRoot(
                                     stateHolder.createOrGetGlobalTag(name, color)
                                 },
                                 onRecordTagUsed = { tagId -> stateHolder.recordTagUsed(tagId) },
-                                onMoveNote = { meta, targetNbId -> stateHolder.moveNote(meta.id, targetNbId) },
+                                onMoveNote = { meta, targetNbId ->
+                                    stateHolder.moveNote(meta.id, targetNbId)
+                                    syncManager.triggerAutoSyncImmediately(meta.id)
+                                },
                                 onDeleteNote = { meta -> stateHolder.deleteNote(meta.id) },
                                 onImportMdUri = { uri, targetNbId ->
                                     scope.launch {
@@ -247,7 +282,11 @@ private fun MistNoteRoot(
                                         }
                                     }
                                 },
-                                onOpenSettings = { currentRoute = AppRoute.Settings }
+                                onWebDavNoteImported = { doc ->
+                                    currentRoute = AppRoute.NoteDetail(doc)
+                                },
+                                onOpenSettings = { currentRoute = AppRoute.Settings },
+                                onOpenWebDavSettings = { currentRoute = AppRoute.WebDavSettings }
                             )
                         }
 
@@ -259,22 +298,32 @@ private fun MistNoteRoot(
                                 notebooks = uiState.notebooks,
                                 globalTags = uiState.globalTags,
                                 recentTagIds = uiState.recentTagIds,
+                                webDavConfigs = uiState.webDavConfigs,
                                 hasGlobalBackground = bgBitmap != null,
                                 autoContinueListOnEnter = uiState.autoContinueListOnEnter,
                                 repository = stateHolder.repository,
+                                syncManager = syncManager,
                                 onEditorActivityStateChange = { screenActivityBusy = it },
-                                onRequestCropInlineImage = { srcUri, onReady ->
+                                onRequestCropInlineImage = { srcUri, onReady, onCleanup ->
                                     pendingCropRequest = PendingCropRequest(
                                         sourceUri = srcUri,
                                         category = CropTargetCategory.NOTE_INLINE_IMAGE,
                                         startInCropMode = false,
-                                        onCroppedSaved = onReady
+                                        onCroppedSaved = onReady,
+                                        onCleanup = onCleanup
                                     )
                                 },
                                 onCreateGlobalTag = { name, color ->
                                     stateHolder.createOrGetGlobalTag(name, color)
                                 },
                                 onRecordTagUsed = { tagId -> stateHolder.recordTagUsed(tagId) },
+                                onUpdateNoteWebDavConfig = { nId, cfgId ->
+                                    stateHolder.updateNoteWebDavConfig(nId, cfgId)
+                                },
+                                onOpenWebDavSettings = {
+                                    screenActivityBusy = false
+                                    currentRoute = AppRoute.WebDavSettings
+                                },
                                 onCommitSaveSnapshot = { snapshot ->
                                     stateHolder.saveNoteSnapshot(route.doc.meta.id, snapshot)
                                 },
@@ -284,6 +333,7 @@ private fun MistNoteRoot(
                                 },
                                 onExitReadModeToShelf = {
                                     screenActivityBusy = false
+                                    syncManager.flushPendingAutoSyncs()
                                     currentRoute = AppRoute.Shelf
                                 }
                             )
@@ -299,6 +349,7 @@ private fun MistNoteRoot(
                                 backgroundMaskAlpha = uiState.backgroundMaskAlpha,
                                 autoContinueListOnEnter = uiState.autoContinueListOnEnter,
                                 globalTags = uiState.globalTags,
+                                webDavConfigs = uiState.webDavConfigs,
                                 lockedRefreshHz = lockedRefreshHz,
                                 onUpdateTheme = { mode, dyn -> stateHolder.updateTheme(mode, dyn) },
                                 onUpdateCustomThemeColor = { color -> stateHolder.updateCustomThemeColor(color) },
@@ -313,6 +364,7 @@ private fun MistNoteRoot(
                                 onUpdateMaskAlpha = { alpha -> stateHolder.updateBackgroundMaskAlpha(alpha) },
                                 onUpdateAutoContinueList = { enabled -> stateHolder.updateAutoContinueListOnEnter(enabled) },
                                 onOpenTagManagement = { currentRoute = AppRoute.TagManagement },
+                                onOpenWebDavSettings = { currentRoute = AppRoute.WebDavSettings },
                                 onNavigateBack = { currentRoute = AppRoute.Shelf }
                             )
                         }
@@ -321,9 +373,23 @@ private fun MistNoteRoot(
                             TagManagementScreen(
                                 globalTags = uiState.globalTags,
                                 notes = uiState.notes,
+                                hasGlobalBackground = bgBitmap != null,
                                 onCreateTag = { name, color -> stateHolder.createOrGetGlobalTag(name, color) },
                                 onUpdateTag = { id, name, color -> stateHolder.updateGlobalTag(id, name, color) },
                                 onDeleteTag = { id -> stateHolder.deleteGlobalTag(id) },
+                                onNavigateBack = { currentRoute = AppRoute.Settings }
+                            )
+                        }
+
+                        AppRoute.WebDavSettings -> {
+                            WebDavSettingsScreen(
+                                configs = uiState.webDavConfigs,
+                                settings = uiState.webDavSettings,
+                                hasGlobalBackground = bgBitmap != null,
+                                syncManager = syncManager,
+                                onUpsertConfig = { cfg -> stateHolder.upsertWebDavConfig(cfg) },
+                                onDeleteConfig = { id -> stateHolder.deleteWebDavConfig(id) },
+                                onUpdateSettings = { s -> stateHolder.updateWebDavSettings(s) },
                                 onNavigateBack = { currentRoute = AppRoute.Settings }
                             )
                         }

@@ -510,4 +510,151 @@ object MistIcons {
             moveTo(6.5f, 13f); lineTo(12f, 18.5f); lineTo(17.5f, 13f)
         }
     }
+
+    val Cloud: ImageVector = vector("Cloud") {
+        path(
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.9f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        ) {
+            moveTo(7.2f, 18.5f)
+            lineTo(17.2f, 18.5f)
+            curveTo(19.6f, 18.5f, 21.2f, 16.8f, 21.2f, 14.6f)
+            curveTo(21.2f, 12.6f, 19.8f, 11.0f, 17.8f, 10.7f)
+            curveTo(17.2f, 7.6f, 14.6f, 5.5f, 11.4f, 5.5f)
+            curveTo(8.3f, 5.5f, 5.7f, 7.7f, 5.2f, 10.7f)
+            curveTo(3.6f, 11.2f, 2.8f, 12.7f, 2.8f, 14.5f)
+            curveTo(2.8f, 16.8f, 4.7f, 18.5f, 7.2f, 18.5f)
+            close()
+        }
+    }
+
+    val CloudUpload: ImageVector = vector("CloudUpload") {
+        path(
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.85f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        ) {
+            moveTo(7.5f, 18.2f)
+            lineTo(6.8f, 18.2f)
+            curveTo(4.5f, 18.2f, 2.8f, 16.6f, 2.8f, 14.4f)
+            curveTo(2.8f, 12.6f, 3.8f, 11.1f, 5.4f, 10.6f)
+            curveTo(5.9f, 7.7f, 8.4f, 5.6f, 11.5f, 5.6f)
+            curveTo(14.6f, 5.6f, 17.1f, 7.6f, 17.7f, 10.6f)
+            curveTo(19.7f, 10.9f, 21.2f, 12.5f, 21.2f, 14.5f)
+            curveTo(21.2f, 16.7f, 19.5f, 18.2f, 17.2f, 18.2f)
+            lineTo(16.5f, 18.2f)
+            moveTo(12f, 19.5f); lineTo(12f, 11.5f)
+            moveTo(8.8f, 14.5f); lineTo(12f, 11.3f); lineTo(15.2f, 14.5f)
+        }
+    }
+
+    val CloudDownload: ImageVector = vector("CloudDownload") {
+        path(
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.85f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        ) {
+            moveTo(7.5f, 18.2f)
+            lineTo(6.8f, 18.2f)
+            curveTo(4.5f, 18.2f, 2.8f, 16.6f, 2.8f, 14.4f)
+            curveTo(2.8f, 12.6f, 3.8f, 11.1f, 5.4f, 10.6f)
+            curveTo(5.9f, 7.7f, 8.4f, 5.6f, 11.5f, 5.6f)
+            curveTo(14.6f, 5.6f, 17.1f, 7.6f, 17.7f, 10.6f)
+            curveTo(19.7f, 10.9f, 21.2f, 12.5f, 21.2f, 14.5f)
+            curveTo(21.2f, 16.7f, 19.5f, 18.2f, 17.2f, 18.2f)
+            lineTo(16.5f, 18.2f)
+            moveTo(12f, 11.5f); lineTo(12f, 19.5f)
+            moveTo(8.8f, 16.3f); lineTo(12f, 19.5f); lineTo(15.2f, 16.3f)
+        }
+    }
+
+    val CloudDone: ImageVector = vector("CloudDone") {
+        path(
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.85f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        ) {
+            moveTo(7.2f, 18.5f)
+            lineTo(17.2f, 18.5f)
+            curveTo(19.6f, 18.5f, 21.2f, 16.8f, 21.2f, 14.6f)
+            curveTo(21.2f, 12.6f, 19.8f, 11.0f, 17.8f, 10.7f)
+            curveTo(17.2f, 7.6f, 14.6f, 5.5f, 11.4f, 5.5f)
+            curveTo(8.3f, 5.5f, 5.7f, 7.7f, 5.2f, 10.7f)
+            curveTo(3.6f, 11.2f, 2.8f, 12.7f, 2.8f, 14.5f)
+            curveTo(2.8f, 16.8f, 4.7f, 18.5f, 7.2f, 18.5f)
+            close()
+            moveTo(9.0f, 13.6f); lineTo(11.1f, 15.6f); lineTo(15.2f, 11.4f)
+        }
+    }
+
+    val CloudError: ImageVector = vector("CloudError") {
+        path(
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.85f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        ) {
+            moveTo(7.2f, 18.5f)
+            lineTo(17.2f, 18.5f)
+            curveTo(19.6f, 18.5f, 21.2f, 16.8f, 21.2f, 14.6f)
+            curveTo(21.2f, 12.6f, 19.8f, 11.0f, 17.8f, 10.7f)
+            curveTo(17.2f, 7.6f, 14.6f, 5.5f, 11.4f, 5.5f)
+            curveTo(8.3f, 5.5f, 5.7f, 7.7f, 5.2f, 10.7f)
+            curveTo(3.6f, 11.2f, 2.8f, 12.7f, 2.8f, 14.5f)
+            curveTo(2.8f, 16.8f, 4.7f, 18.5f, 7.2f, 18.5f)
+            close()
+            moveTo(12f, 10.2f); lineTo(12f, 13.6f)
+            moveTo(12f, 15.8f); lineTo(12f, 16.0f)
+        }
+    }
+
+    val Sync: ImageVector = vector("Sync") {
+        path(
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.9f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        ) {
+            moveTo(19.2f, 9.2f)
+            curveTo(18.1f, 6.4f, 15.3f, 4.5f, 12f, 4.5f)
+            curveTo(8.4f, 4.5f, 5.4f, 6.9f, 4.7f, 10.2f)
+            moveTo(16.2f, 9.2f); lineTo(19.5f, 9.2f); lineTo(19.5f, 5.8f)
+            moveTo(4.8f, 14.8f)
+            curveTo(5.9f, 17.6f, 8.7f, 19.5f, 12f, 19.5f)
+            curveTo(15.6f, 19.5f, 18.6f, 17.1f, 19.3f, 13.8f)
+            moveTo(7.8f, 14.8f); lineTo(4.5f, 14.8f); lineTo(4.5f, 18.2f)
+        }
+    }
+
+    val Sort: ImageVector = vector("Sort") {
+        path(
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 2.0f,
+            strokeLineCap = StrokeCap.Round
+        ) {
+            moveTo(4f, 7f); lineTo(20f, 7f)
+            moveTo(4f, 12f); lineTo(15f, 12f)
+            moveTo(4f, 17f); lineTo(10f, 17f)
+        }
+    }
+
+    val Info: ImageVector = vector("Info") {
+        path(
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.9f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        ) {
+            moveTo(21f, 12f)
+            arcTo(9f, 9f, 0f, true, true, 3f, 12f)
+            arcTo(9f, 9f, 0f, true, true, 21f, 12f)
+            moveTo(12f, 11.2f); lineTo(12f, 16f)
+            moveTo(12f, 8.2f); lineTo(12f, 8.4f)
+        }
+    }
 }

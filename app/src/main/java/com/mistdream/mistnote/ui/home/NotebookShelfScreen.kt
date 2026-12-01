@@ -1,6 +1,7 @@
 package com.mistdream.mistnote.ui.home
 
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -12,17 +13,21 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.background
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.stopScroll
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -37,6 +42,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -53,6 +59,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -67,6 +74,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -80,6 +88,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
@@ -87,26 +97,43 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.ViewConfiguration
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.mistdream.mistnote.data.ExportHelper
 import com.mistdream.mistnote.data.MistNoteRepository
+import com.mistdream.mistnote.data.NoteDocument
 import com.mistdream.mistnote.data.NoteMeta
+import com.mistdream.mistnote.data.NoteSortOrder
+import com.mistdream.mistnote.data.NoteSyncUiState
 import com.mistdream.mistnote.data.NoteTag
 import com.mistdream.mistnote.data.Notebook
+import com.mistdream.mistnote.data.SyncStatusKind
+import com.mistdream.mistnote.data.WebDavConfig
+import com.mistdream.mistnote.data.webdav.WebDavSyncManager
+import com.mistdream.mistnote.ui.components.FloatingToastEvent
+import com.mistdream.mistnote.ui.components.ManualSyncTargetDialog
+import com.mistdream.mistnote.ui.components.NoteSyncSettingsDialog
+import com.mistdream.mistnote.ui.components.NotebookSyncSettingsDialog
 import com.mistdream.mistnote.ui.components.PhysicsBottomDrawer
+import com.mistdream.mistnote.ui.components.SyncStatusBadge
+import com.mistdream.mistnote.ui.components.TopFloatingPillToast
+import com.mistdream.mistnote.ui.components.WebDavImportBrowserDialog
 import com.mistdream.mistnote.ui.editor.NoteTagPickerDrawer
 import com.mistdream.mistnote.ui.icons.MistIcons
 import com.mistdream.mistnote.ui.theme.MistMotion
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -121,15 +148,21 @@ fun NotebookShelfScreen(
     globalTags: List<NoteTag>,
     recentTagIds: List<String>,
     selectedNotebookId: String?,
+    noteSortOrder: NoteSortOrder,
+    webDavConfigs: List<WebDavConfig>,
     hasGlobalBackground: Boolean,
     repository: MistNoteRepository,
+    syncManager: WebDavSyncManager,
     onShelfScrollOrSheetActive: (Boolean) -> Unit,
     onSelectNotebook: (String?) -> Unit,
+    onUpdateNoteSortOrder: (NoteSortOrder) -> Unit,
     onCreateNote: (targetNotebookId: String) -> Unit,
     onOpenNote: (NoteMeta) -> Unit,
     onSaveNotebook: (Notebook) -> Unit,
     onReorderNotebooks: (List<String>) -> Unit,
     onDeleteNotebook: (Notebook) -> Unit,
+    onUpdateNotebookWebDavConfig: (notebookId: String, configId: String?) -> Unit,
+    onUpdateNoteWebDavConfig: (noteId: String, configId: String?) -> Unit,
     onRequestCropNotebookCover: (sourceUri: Uri, onCroppedReady: (String) -> Unit) -> Unit,
     onTogglePinNote: (NoteMeta) -> Unit,
     onUpdateNoteTags: (noteId: String, orderedTagIds: List<String>) -> Unit,
@@ -138,27 +171,64 @@ fun NotebookShelfScreen(
     onMoveNote: (NoteMeta, String) -> Unit,
     onDeleteNote: (NoteMeta) -> Unit,
     onImportMdUri: (Uri, String) -> Unit,
-    onOpenSettings: () -> Unit
+    onWebDavNoteImported: (NoteDocument) -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenWebDavSettings: () -> Unit
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val shelfRowState = rememberLazyListState()
+    val syncStatesMap by syncManager.syncStates.collectAsState()
     var lastFlingTapTimeMs by remember { mutableLongStateOf(0L) }
     var isShelfHorizontalGesture by remember { mutableStateOf(false) }
 
     var showSearch by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
+    var searchBodyMatchIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var selectedTagFilterId by remember { mutableStateOf<String?>(null) }
     var showFullShelfGrid by remember { mutableStateOf(false) }
     var showShelfMenu by remember { mutableStateOf(false) }
+    var showImportMenu by remember { mutableStateOf(false) }
+    var showSortMenu by remember { mutableStateOf(false) }
+    var showWebDavImportDialog by remember { mutableStateOf(false) }
     var showReorderDrawer by remember { mutableStateOf(false) }
     var editingNotebook by remember { mutableStateOf<Notebook?>(null) }
+    var deletingNotebookTarget by remember { mutableStateOf<Notebook?>(null) }
+    var deletingNoteTarget by remember { mutableStateOf<NoteMeta?>(null) }
+    var syncSettingNotebook by remember { mutableStateOf<Notebook?>(null) }
+    var syncSettingNote by remember { mutableStateOf<NoteMeta?>(null) }
+    var manualUploadPromptNote by remember { mutableStateOf<NoteMeta?>(null) }
     var creatingNotebook by remember { mutableStateOf(false) }
     var pendingScrollNotebookId by remember { mutableStateOf<String?>(null) }
     var movingNoteTarget by remember { mutableStateOf<NoteMeta?>(null) }
     var tagEditingNoteId by remember { mutableStateOf<String?>(null) }
+    var toastEvent by remember { mutableStateOf<FloatingToastEvent?>(null) }
+    var toastSeq by remember { mutableLongStateOf(0L) }
+
+    fun showShelfToast(msg: String) {
+        toastEvent = FloatingToastEvent(++toastSeq, msg)
+    }
+
+    // Async full-body search when Search Overlay is open
+    LaunchedEffect(showSearch, searchQuery, notes) {
+        val q = searchQuery.trim()
+        if (!showSearch || q.isEmpty()) {
+            searchBodyMatchIds = emptySet()
+            return@LaunchedEffect
+        }
+        searchBodyMatchIds = withContext(Dispatchers.IO) {
+            notes.mapNotNull { n ->
+                if (n.title.contains(q, ignoreCase = true) || n.preview.contains(q, ignoreCase = true)) {
+                    n.id
+                } else {
+                    val body = repository.readNoteMarkdown(n)
+                    if (body.contains(q, ignoreCase = true)) n.id else null
+                }
+            }.toSet()
+        }
+    }
 
     LaunchedEffect(
         listState.isScrollInProgress,
@@ -166,15 +236,17 @@ fun NotebookShelfScreen(
         editingNotebook != null,
         creatingNotebook,
         showReorderDrawer,
-        tagEditingNoteId != null
+        tagEditingNoteId != null,
+        showSearch
     ) {
         onShelfScrollOrSheetActive(
             listState.isScrollInProgress || shelfRowState.isScrollInProgress ||
-                editingNotebook != null || creatingNotebook || showReorderDrawer || tagEditingNoteId != null
+                editingNotebook != null || creatingNotebook || showReorderDrawer || tagEditingNoteId != null || showSearch
         )
     }
 
     val targetNbIdForNew = selectedNotebookId ?: notebooks.firstOrNull()?.id ?: "nb_default"
+    val targetNbNameForImport = notebooks.find { it.id == targetNbIdForNew }?.name ?: "默认分册"
 
     val importMdLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -205,17 +277,86 @@ fun NotebookShelfScreen(
 
     val tagMap = remember(globalTags) { globalTags.associateBy { it.id } }
 
-    val filteredNotes = remember(notes, selectedNotebookId, selectedTagFilterId, searchQuery) {
+    fun List<NoteMeta>.applySort(order: NoteSortOrder): List<NoteMeta> = when (order) {
+        NoteSortOrder.LAST_OPENED_DESC -> sortedWith(
+            compareByDescending<NoteMeta> { it.cloudMissingOnLastSync }
+                .thenByDescending { it.isPinned }
+                .thenByDescending { it.lastOpenedAt }
+        )
+        NoteSortOrder.UPDATED_DESC -> sortedWith(
+            compareByDescending<NoteMeta> { it.cloudMissingOnLastSync }
+                .thenByDescending { it.isPinned }
+                .thenByDescending { it.updatedAt }
+        )
+        NoteSortOrder.CREATED_DESC -> sortedWith(
+            compareByDescending<NoteMeta> { it.cloudMissingOnLastSync }
+                .thenByDescending { it.isPinned }
+                .thenByDescending { it.createdAt }
+        )
+        NoteSortOrder.TITLE_ASC -> sortedWith(
+            compareByDescending<NoteMeta> { it.cloudMissingOnLastSync }
+                .thenByDescending { it.isPinned }
+                .thenBy { it.title.lowercase() }
+        )
+        NoteSortOrder.WORD_COUNT_DESC -> sortedWith(
+            compareByDescending<NoteMeta> { it.cloudMissingOnLastSync }
+                .thenByDescending { it.isPinned }
+                .thenByDescending { it.wordCount }
+        )
+    }
+
+    val filteredNotes = remember(notes, selectedNotebookId, selectedTagFilterId, noteSortOrder) {
         notes
             .filter { n ->
                 val nbMatch = selectedNotebookId == null || n.notebookId == selectedNotebookId
                 val tagMatch = selectedTagFilterId == null || selectedTagFilterId in n.tagIds
-                val qMatch = searchQuery.isBlank() ||
-                    n.title.contains(searchQuery, ignoreCase = true) ||
-                    n.preview.contains(searchQuery, ignoreCase = true)
-                nbMatch && tagMatch && qMatch
+                nbMatch && tagMatch
             }
-            .sortedWith(compareByDescending<NoteMeta> { it.isPinned }.thenByDescending { it.updatedAt })
+            .applySort(noteSortOrder)
+    }
+
+    val searchOverlayResults = remember(notes, searchQuery, searchBodyMatchIds, noteSortOrder) {
+        val q = searchQuery.trim()
+        if (q.isEmpty()) {
+            emptyList()
+        } else {
+            notes.filter { n ->
+                n.title.contains(q, ignoreCase = true) ||
+                    n.preview.contains(q, ignoreCase = true) ||
+                    n.id in searchBodyMatchIds
+            }.applySort(noteSortOrder)
+        }
+    }
+
+    fun triggerManualNoteSync(note: NoteMeta) {
+        val res = WebDavSyncManager.resolveEffectiveSync(note, notebooks, webDavConfigs)
+        if (res.effectiveConfig == null) {
+            manualUploadPromptNote = note
+        } else {
+            scope.launch {
+                val result = syncManager.syncNoteNow(note.id, isManual = true)
+                showShelfToast(result.message)
+            }
+        }
+    }
+
+    fun triggerManualNotebookSync(nb: Notebook) {
+        scope.launch {
+            val nbNotes = notes.filter { it.notebookId == nb.id }
+            val hasAnyTarget = nbNotes.any { n ->
+                WebDavSyncManager.resolveEffectiveSync(n, notebooks, webDavConfigs).effectiveConfig != null
+            }
+            if (!hasAnyTarget) {
+                showShelfToast("请先为该分册或笔记配置 WebDAV 目标")
+                syncSettingNotebook = nb
+                return@launch
+            }
+            showShelfToast("正在同步分册「${nb.name}」…")
+            val (ok, fail) = syncManager.syncNotebook(nb.id)
+            showShelfToast(
+                if (fail == 0) "分册「${nb.name}」已同步 $ok 篇笔记" else "同步完成：成功 $ok 篇，失败 $fail 篇"
+            )
+        }
     }
 
     val activeNotebook = notebooks.find { it.id == selectedNotebookId }
@@ -261,24 +402,46 @@ fun NotebookShelfScreen(
                             Icon(MistIcons.Book, contentDescription = "切换书柜网格视图")
                         }
                         IconButton(onClick = {
-                            showSearch = !showSearch
-                            if (!showSearch) searchQuery = ""
+                            showSearch = true
                         }) {
                             Icon(MistIcons.Search, contentDescription = "搜索笔记")
                         }
-                        IconButton(onClick = {
-                            importMdLauncher.launch(
-                                arrayOf(
-                                    "application/zip",
-                                    "application/x-zip-compressed",
-                                    "text/markdown",
-                                    "text/plain",
-                                    "text/*",
-                                    "application/octet-stream"
+                        Box {
+                            IconButton(onClick = { showImportMenu = true }) {
+                                Icon(MistIcons.ImportFile, contentDescription = "导入笔记")
+                            }
+                            DropdownMenu(
+                                expanded = showImportMenu,
+                                onDismissRequest = { showImportMenu = false },
+                                shape = RoundedCornerShape(18.dp),
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("从本地文件导入 (.md / .zip)") },
+                                    leadingIcon = { Icon(MistIcons.ImportFile, null, modifier = Modifier.size(18.dp)) },
+                                    onClick = {
+                                        showImportMenu = false
+                                        importMdLauncher.launch(
+                                            arrayOf(
+                                                "application/zip",
+                                                "application/x-zip-compressed",
+                                                "text/markdown",
+                                                "text/plain",
+                                                "text/*",
+                                                "application/octet-stream"
+                                            )
+                                        )
+                                    }
                                 )
-                            )
-                        }) {
-                            Icon(MistIcons.ImportFile, contentDescription = "导入 .md 或 .zip 笔记")
+                                DropdownMenuItem(
+                                    text = { Text("从 WebDAV 下载 / 导入") },
+                                    leadingIcon = { Icon(MistIcons.CloudDownload, null, modifier = Modifier.size(18.dp)) },
+                                    onClick = {
+                                        showImportMenu = false
+                                        showWebDavImportDialog = true
+                                    }
+                                )
+                            }
                         }
                         IconButton(onClick = onOpenSettings) {
                             Icon(MistIcons.Settings, contentDescription = "设置中心")
@@ -311,38 +474,6 @@ fun NotebookShelfScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                // Animated Search Bar
-                item(key = "search_bar_section") {
-                    AnimatedVisibility(
-                        visible = showSearch,
-                        enter = expandVertically(MistMotion.smoothSpring()) + fadeIn(),
-                        exit = shrinkVertically(MistMotion.gentleNoBounceSpring()) + fadeOut()
-                    ) {
-                        OutlinedTextField(
-                            value = searchQuery,
-                            onValueChange = { searchQuery = it },
-                            placeholder = { Text("搜索笔记标题或正文内容…") },
-                            leadingIcon = { Icon(MistIcons.Search, null, modifier = Modifier.size(19.dp)) },
-                            trailingIcon = {
-                                if (searchQuery.isNotEmpty()) {
-                                    IconButton(onClick = { searchQuery = "" }) {
-                                        Icon(MistIcons.Close, null, modifier = Modifier.size(17.dp))
-                                    }
-                                }
-                            },
-                            singleLine = true,
-                            shape = CircleShape,
-                            colors = OutlinedTextFieldDefaults.colors(
-                                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.86f),
-                                focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f)
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 18.dp, vertical = 4.dp)
-                        )
-                    }
-                }
-
                 // Bookshelf Section
                 item(key = "bookshelf_carousel") {
                     Column(modifier = Modifier.fillMaxWidth()) {
@@ -422,17 +553,44 @@ fun NotebookShelfScreen(
                                         ) {
                                             rowItems.forEach { nb ->
                                                 val count = notes.count { it.notebookId == nb.id }
-                                                BookCoverCard(
-                                                    notebook = nb,
-                                                    noteCount = count,
-                                                    selected = selectedNotebookId == nb.id,
-                                                    onClick = {
-                                                        onSelectNotebook(nb.id)
-                                                        showFullShelfGrid = false
-                                                    },
-                                                    onLongClick = { editingNotebook = nb },
-                                                    modifier = Modifier.weight(1f)
-                                                )
+                                                var nbMenuExpanded by remember(nb.id) { mutableStateOf(false) }
+                                                Box(modifier = Modifier.weight(1f)) {
+                                                    BookCoverCard(
+                                                        notebook = nb,
+                                                        noteCount = count,
+                                                        selected = selectedNotebookId == nb.id,
+                                                        onClick = {
+                                                            onSelectNotebook(nb.id)
+                                                            showFullShelfGrid = false
+                                                        },
+                                                        onLongClick = {
+                                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                            nbMenuExpanded = true
+                                                        },
+                                                        modifier = Modifier.fillMaxWidth()
+                                                    )
+                                                    NotebookLongPressMenu(
+                                                        expanded = nbMenuExpanded,
+                                                        canDelete = notebooks.size > 1,
+                                                        onDismiss = { nbMenuExpanded = false },
+                                                        onDeleteNotebook = {
+                                                            nbMenuExpanded = false
+                                                            deletingNotebookTarget = nb
+                                                        },
+                                                        onEditCoverAndInfo = {
+                                                            nbMenuExpanded = false
+                                                            editingNotebook = nb
+                                                        },
+                                                        onSyncSettings = {
+                                                            nbMenuExpanded = false
+                                                            syncSettingNotebook = nb
+                                                        },
+                                                        onSyncNow = {
+                                                            nbMenuExpanded = false
+                                                            triggerManualNotebookSync(nb)
+                                                        }
+                                                    )
+                                                }
                                             }
                                             repeat(3 - rowItems.size) {
                                                 Spacer(Modifier.weight(1f))
@@ -509,38 +667,66 @@ fun NotebookShelfScreen(
                                         items(sortedNotebooks, key = { it.id }) { nb ->
                                             val count = notes.count { it.notebookId == nb.id }
                                             val isSelected = selectedNotebookId == nb.id
+                                            var nbMenuExpanded by remember(nb.id) { mutableStateOf(false) }
                                             val latestToggleSelect by rememberUpdatedState {
                                                 onSelectNotebook(if (isSelected) null else nb.id)
                                             }
-                                            BookCoverCard(
-                                                notebook = nb,
-                                                noteCount = count,
-                                                selected = isSelected,
-                                                onClick = {
-                                                    val now = android.os.SystemClock.uptimeMillis()
-                                                    if (now - lastFlingTapTimeMs > 260L) {
-                                                        latestToggleSelect()
-                                                    }
-                                                },
-                                                onLongClick = { editingNotebook = nb },
-                                                modifier = Modifier
-                                                    .width(126.dp)
-                                                    .shelfFlingTapInterceptor(
-                                                        shelfRowState = shelfRowState,
-                                                        itemKey = nb.id,
-                                                        onFlingTap = {
-                                                            lastFlingTapTimeMs = android.os.SystemClock.uptimeMillis()
-                                                            scope.launch {
-                                                                shelfRowState.stopScroll(MutatePriority.PreventUserInput)
-                                                            }
+                                            Box(
+                                                modifier = Modifier.animateItem(
+                                                    fadeInSpec = MistMotion.smoothSpring(),
+                                                    placementSpec = MistMotion.smoothSpring()
+                                                )
+                                            ) {
+                                                BookCoverCard(
+                                                    notebook = nb,
+                                                    noteCount = count,
+                                                    selected = isSelected,
+                                                    onClick = {
+                                                        val now = android.os.SystemClock.uptimeMillis()
+                                                        if (now - lastFlingTapTimeMs > 260L) {
                                                             latestToggleSelect()
                                                         }
-                                                    )
-                                                    .animateItem(
-                                                        fadeInSpec = MistMotion.smoothSpring(),
-                                                        placementSpec = MistMotion.smoothSpring()
-                                                    )
-                                            )
+                                                    },
+                                                    onLongClick = {
+                                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                        nbMenuExpanded = true
+                                                    },
+                                                    modifier = Modifier
+                                                        .width(126.dp)
+                                                        .shelfFlingTapInterceptor(
+                                                            shelfRowState = shelfRowState,
+                                                            itemKey = nb.id,
+                                                            onFlingTap = {
+                                                                lastFlingTapTimeMs = android.os.SystemClock.uptimeMillis()
+                                                                scope.launch {
+                                                                    shelfRowState.stopScroll(MutatePriority.PreventUserInput)
+                                                                }
+                                                                latestToggleSelect()
+                                                            }
+                                                        )
+                                                )
+                                                NotebookLongPressMenu(
+                                                    expanded = nbMenuExpanded,
+                                                    canDelete = notebooks.size > 1,
+                                                    onDismiss = { nbMenuExpanded = false },
+                                                    onDeleteNotebook = {
+                                                        nbMenuExpanded = false
+                                                        deletingNotebookTarget = nb
+                                                    },
+                                                    onEditCoverAndInfo = {
+                                                        nbMenuExpanded = false
+                                                        editingNotebook = nb
+                                                    },
+                                                    onSyncSettings = {
+                                                        nbMenuExpanded = false
+                                                        syncSettingNotebook = nb
+                                                    },
+                                                    onSyncNow = {
+                                                        nbMenuExpanded = false
+                                                        triggerManualNotebookSync(nb)
+                                                    }
+                                                )
+                                            }
                                         }
 
                                         item(key = "add_notebook_card") {
@@ -598,39 +784,116 @@ fun NotebookShelfScreen(
                     }
                 }
 
-                // Notebook & Global Tag Filter Strip
+                // Notebook & Global Tag Filter Strip + Custom Note Sort Control
                 item(key = "notebook_and_tag_filter_banner") {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 20.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        FilterChip(
-                            selected = selectedNotebookId == null && selectedTagFilterId == null,
-                            onClick = {
-                                onSelectNotebook(null)
-                                selectedTagFilterId = null
-                            },
-                            label = { Text("全部 (${notes.size})") }
-                        )
-                        globalTags.forEach { tag ->
-                            val isSel = selectedTagFilterId == tag.id
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 20.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
                             FilterChip(
-                                selected = isSel,
-                                onClick = { selectedTagFilterId = if (isSel) null else tag.id },
-                                leadingIcon = {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(8.dp)
-                                            .clip(CircleShape)
-                                            .background(Color(tag.colorArgb))
-                                    )
+                                selected = selectedNotebookId == null && selectedTagFilterId == null,
+                                onClick = {
+                                    onSelectNotebook(null)
+                                    selectedTagFilterId = null
                                 },
-                                label = { Text(tag.name) }
+                                label = { Text("全部 (${notes.size})") }
                             )
+                            globalTags.forEach { tag ->
+                                val isSel = selectedTagFilterId == tag.id
+                                FilterChip(
+                                    selected = isSel,
+                                    onClick = { selectedTagFilterId = if (isSel) null else tag.id },
+                                    leadingIcon = {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(8.dp)
+                                                .clip(CircleShape)
+                                                .background(Color(tag.colorArgb))
+                                        )
+                                    },
+                                    label = { Text(tag.name) }
+                                )
+                            }
+                        }
+
+                        // Note list sub-header with Sort Rule Selector
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "笔记列表 (${filteredNotes.size})",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Box {
+                                Surface(
+                                    onClick = { showSortMenu = true },
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.88f),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Icon(
+                                            MistIcons.Sort,
+                                            contentDescription = "排序规则",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Text(
+                                            text = "${noteSortOrder.label} ▾",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Medium,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+                                }
+                                DropdownMenu(
+                                    expanded = showSortMenu,
+                                    onDismissRequest = { showSortMenu = false },
+                                    shape = RoundedCornerShape(18.dp),
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                                ) {
+                                    NoteSortOrder.entries.forEach { order ->
+                                        val selected = order == noteSortOrder
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = order.label,
+                                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                                )
+                                            },
+                                            trailingIcon = if (selected) {
+                                                {
+                                                    Icon(
+                                                        MistIcons.Check,
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
+                                            } else null,
+                                            onClick = {
+                                                showSortMenu = false
+                                                onUpdateNoteSortOrder(order)
+                                            }
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -672,22 +935,30 @@ fun NotebookShelfScreen(
                 ) { note ->
                     val nbName = notebooks.find { it.id == note.notebookId }?.name ?: "默认分册"
                     val orderedNoteTags = note.tagIds.mapNotNull { tagMap[it] }
+                    val noteSyncUi = remember(note, notebooks, webDavConfigs, syncStatesMap) {
+                        syncManager.getDisplayStatusForNote(note, notebooks, webDavConfigs)
+                    }
                     NoteListCard(
                         note = note,
                         notebookName = nbName,
                         orderedTags = orderedNoteTags,
+                        noteSortOrder = noteSortOrder,
+                        syncUiState = noteSyncUi,
                         onClick = { onOpenNote(note) },
-                        onLongClickManageTags = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            tagEditingNoteId = note.id
-                        },
+                        onManageTags = { tagEditingNoteId = note.id },
                         onTogglePin = { onTogglePinNote(note) },
                         onMove = { movingNoteTarget = note },
+                        onSyncSettings = { syncSettingNote = note },
+                        onSyncNow = { triggerManualNoteSync(note) },
+                        onClickSyncStatus = {
+                            val msg = noteSyncUi.message
+                            if (!msg.isNullOrBlank()) showShelfToast(msg)
+                        },
                         onShare = {
                             val md = repository.readNoteMarkdown(note)
                             ExportHelper.shareNote(context, note.title, md)
                         },
-                        onDelete = { onDeleteNote(note) },
+                        onDelete = { deletingNoteTarget = note },
                         modifier = Modifier
                             .padding(horizontal = 20.dp)
                             .animateItem(
@@ -752,7 +1023,7 @@ fun NotebookShelfScreen(
             onDelete = {
                 val target = editingNotebook
                 editingNotebook = null
-                if (target != null) onDeleteNotebook(target)
+                if (target != null) deletingNotebookTarget = target
             }
         )
 
@@ -817,6 +1088,154 @@ fun NotebookShelfScreen(
             },
             onDismiss = { tagEditingNoteId = null }
         )
+        // Floating Search Overlay with Dark Scrim
+        ShelfSearchOverlay(
+            visible = showSearch,
+            query = searchQuery,
+            results = searchOverlayResults,
+            notebooks = notebooks,
+            onQueryChange = { searchQuery = it },
+            onSelectNote = { note ->
+                showSearch = false
+                searchQuery = ""
+                onOpenNote(note)
+            },
+            onDismiss = {
+                showSearch = false
+                searchQuery = ""
+            }
+        )
+
+        // Shelf MD3 Floating Pill Toast
+        TopFloatingPillToast(
+            event = toastEvent,
+            onExpired = { toastEvent = null },
+            modifier = Modifier.align(Alignment.TopCenter)
+        )
+    }
+
+    // Notebook WebDAV Sync Settings Dialog
+    syncSettingNotebook?.let { targetNb ->
+        val liveNb = notebooks.find { it.id == targetNb.id } ?: targetNb
+        NotebookSyncSettingsDialog(
+            notebook = liveNb,
+            configs = webDavConfigs,
+            onSelectConfig = { cfgId ->
+                onUpdateNotebookWebDavConfig(liveNb.id, cfgId)
+                showShelfToast(if (cfgId == null) "已关闭分册同步" else "已更新分册同步设置")
+            },
+            onOpenWebDavSettings = onOpenWebDavSettings,
+            onDismiss = { syncSettingNotebook = null }
+        )
+    }
+
+    // Note WebDAV Sync Settings Dialog (greyed out when parent Notebook overrides!)
+    syncSettingNote?.let { targetNote ->
+        val liveNote = notes.find { it.id == targetNote.id } ?: targetNote
+        val nbName = notebooks.find { it.id == liveNote.notebookId }?.name ?: "默认分册"
+        val resolution = WebDavSyncManager.resolveEffectiveSync(liveNote, notebooks, webDavConfigs)
+        NoteSyncSettingsDialog(
+            noteTitle = liveNote.title,
+            notebookName = nbName,
+            resolution = resolution,
+            configs = webDavConfigs,
+            onSelectConfig = { cfgId ->
+                onUpdateNoteWebDavConfig(liveNote.id, cfgId)
+                showShelfToast(if (cfgId == null) "已关闭笔记同步" else "已更新笔记同步设置")
+            },
+            onOpenWebDavSettings = onOpenWebDavSettings,
+            onDismiss = { syncSettingNote = null }
+        )
+    }
+
+    // Manual Sync Target Picker Dialog (for notes without a default sync target)
+    manualUploadPromptNote?.let { targetNote ->
+        ManualSyncTargetDialog(
+            noteTitle = targetNote.title,
+            configs = webDavConfigs,
+            onConfirmUpload = { cfgId, setAsDefault ->
+                scope.launch {
+                    showShelfToast("正在上传「${targetNote.title.ifBlank { "未命名笔记" }}」…")
+                    val res = syncManager.syncNoteNow(
+                        noteId = targetNote.id,
+                        overrideConfigId = cfgId,
+                        setAsNoteDefault = setAsDefault,
+                        isManual = true
+                    )
+                    showShelfToast(res.message)
+                }
+            },
+            onOpenWebDavSettings = onOpenWebDavSettings,
+            onDismiss = { manualUploadPromptNote = null }
+        )
+    }
+
+    // WebDAV Remote Browser & Download/Import Dialog
+    if (showWebDavImportDialog) {
+        WebDavImportBrowserDialog(
+            configs = webDavConfigs,
+            targetNotebookId = targetNbIdForNew,
+            targetNotebookName = targetNbNameForImport,
+            syncManager = syncManager,
+            onImported = { doc ->
+                onWebDavNoteImported(doc)
+            },
+            onOpenWebDavSettings = onOpenWebDavSettings,
+            onDismiss = { showWebDavImportDialog = false }
+        )
+    }
+
+    // Confirm Delete Notebook Dialog
+    deletingNotebookTarget?.let { targetNb ->
+        val childCount = notes.count { it.notebookId == targetNb.id }
+        AlertDialog(
+            onDismissRequest = { deletingNotebookTarget = null },
+            title = { Text("删除分册「${targetNb.name}」？") },
+            text = {
+                Text(
+                    if (childCount > 0) {
+                        "该分册下包含 $childCount 篇笔记，删除分册后这些笔记会自动迁移至其他分册（笔记内容不会丢失）。确定要删除此分册吗？"
+                    } else {
+                        "确定要删除此分册吗？此操作无法撤销。"
+                    }
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val nb = targetNb
+                    deletingNotebookTarget = null
+                    onDeleteNotebook(nb)
+                    showShelfToast("已删除分册「${nb.name}」")
+                }) {
+                    Text("确认删除", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingNotebookTarget = null }) { Text("取消") }
+            }
+        )
+    }
+
+    // Confirm Delete Note Dialog
+    deletingNoteTarget?.let { targetNote ->
+        AlertDialog(
+            onDismissRequest = { deletingNoteTarget = null },
+            title = { Text("删除笔记「${targetNote.title.ifBlank { "未命名笔记" }}」？") },
+            text = { Text("删除后对应的本地 .md 文件也会一并移除，此操作无法恢复。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    val note = targetNote
+                    deletingNoteTarget = null
+                    onDeleteNote(note)
+                    showShelfToast("已删除笔记")
+                }) {
+                    Text("确认删除", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingNoteTarget = null }) { Text("取消") }
+            }
+        )
     }
 
     // Move Note Dialog
@@ -856,178 +1275,501 @@ fun NotebookShelfScreen(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun NotebookLongPressMenu(
+    expanded: Boolean,
+    canDelete: Boolean,
+    onDismiss: () -> Unit,
+    onDeleteNotebook: () -> Unit,
+    onEditCoverAndInfo: () -> Unit,
+    onSyncSettings: () -> Unit,
+    onSyncNow: () -> Unit
+) {
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(22.dp),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shadowElevation = 8.dp
+    ) {
+        DropdownMenuItem(
+            enabled = canDelete,
+            text = {
+                Text(
+                    text = if (canDelete) "删除分册" else "删除分册（至少保留一册）",
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (canDelete) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.error.copy(alpha = 0.4f),
+                    modifier = Modifier.padding(vertical = 4.dp, horizontal = 4.dp)
+                )
+            },
+            leadingIcon = {
+                Icon(
+                    MistIcons.Delete,
+                    contentDescription = null,
+                    tint = if (canDelete) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.error.copy(alpha = 0.4f),
+                    modifier = Modifier.size(19.dp)
+                )
+            },
+            onClick = onDeleteNotebook
+        )
+        HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+        DropdownMenuItem(
+            text = {
+                Text(
+                    text = "修改名称与封面",
+                    style = MaterialTheme.typography.bodyLarge,
+                    modifier = Modifier.padding(vertical = 4.dp, horizontal = 4.dp)
+                )
+            },
+            leadingIcon = { Icon(MistIcons.Edit, null, modifier = Modifier.size(19.dp)) },
+            onClick = onEditCoverAndInfo
+        )
+        DropdownMenuItem(
+            text = {
+                Text(
+                    text = "同步设置",
+                    style = MaterialTheme.typography.bodyLarge,
+                    modifier = Modifier.padding(vertical = 4.dp, horizontal = 4.dp)
+                )
+            },
+            leadingIcon = { Icon(MistIcons.Cloud, null, modifier = Modifier.size(19.dp)) },
+            onClick = onSyncSettings
+        )
+        DropdownMenuItem(
+            text = {
+                Text(
+                    text = "立即同步此分册",
+                    style = MaterialTheme.typography.bodyLarge,
+                    modifier = Modifier.padding(vertical = 4.dp, horizontal = 4.dp)
+                )
+            },
+            leadingIcon = { Icon(MistIcons.CloudUpload, null, modifier = Modifier.size(19.dp)) },
+            onClick = onSyncNow
+        )
+    }
+}
+
+@Composable
+private fun ShelfSearchOverlay(
+    visible: Boolean,
+    query: String,
+    results: List<NoteMeta>,
+    notebooks: List<Notebook>,
+    onQueryChange: (String) -> Unit,
+    onSelectNote: (NoteMeta) -> Unit,
+    onDismiss: () -> Unit
+) {
+    if (visible) {
+        BackHandler { onDismiss() }
+    }
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(visible) {
+        if (visible) {
+            try {
+                focusRequester.requestFocus()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(tween(180)),
+        exit = fadeOut(tween(150)),
+        modifier = Modifier
+            .fillMaxSize()
+            .zIndex(55f)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.48f))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss
+                )
+        ) {
+            AnimatedVisibility(
+                visible = visible,
+                enter = slideInVertically(initialOffsetY = { -it / 2 }, animationSpec = MistMotion.smoothSpring()) + fadeIn(),
+                exit = slideOutVertically(targetOffsetY = { -it / 2 }, animationSpec = MistMotion.gentleNoBounceSpring()) + fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(26.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shadowElevation = 12.dp,
+                    tonalElevation = 4.dp,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.42f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {}
+                        )
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        OutlinedTextField(
+                            value = query,
+                            onValueChange = onQueryChange,
+                            placeholder = { Text("搜索笔记标题或正文内容…") },
+                            leadingIcon = { Icon(MistIcons.Search, null, modifier = Modifier.size(19.dp)) },
+                            trailingIcon = {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (query.isNotEmpty()) {
+                                        IconButton(onClick = { onQueryChange("") }) {
+                                            Icon(MistIcons.Close, contentDescription = "清空", modifier = Modifier.size(17.dp))
+                                        }
+                                    } else {
+                                        TextButton(onClick = onDismiss) { Text("取消") }
+                                    }
+                                }
+                            },
+                            singleLine = true,
+                            shape = CircleShape,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                                focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLowest
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(focusRequester)
+                        )
+
+                        if (query.isNotBlank()) {
+                            Spacer(Modifier.height(10.dp))
+                            if (results.isEmpty()) {
+                                Text(
+                                    text = "未找到包含「$query」的笔记",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 14.dp)
+                                )
+                            } else {
+                                Text(
+                                    text = "找到 ${results.size} 篇匹配笔记",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                                )
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 360.dp)
+                                        .verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    results.forEach { n ->
+                                        val nbName = notebooks.find { it.id == n.notebookId }?.name ?: "默认分册"
+                                        Surface(
+                                            onClick = { onSelectNote(n) },
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = MaterialTheme.colorScheme.surfaceContainer,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    Text(
+                                                        text = n.title.ifBlank { "未命名笔记" },
+                                                        style = MaterialTheme.typography.titleSmall,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                    Spacer(Modifier.width(8.dp))
+                                                    Text(
+                                                        text = nbName,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.primary
+                                                    )
+                                                }
+                                                if (n.preview.isNotBlank()) {
+                                                    Spacer(Modifier.height(3.dp))
+                                                    Text(
+                                                        text = n.preview,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun NoteListCard(
     note: NoteMeta,
     notebookName: String,
     orderedTags: List<NoteTag>,
+    noteSortOrder: NoteSortOrder,
+    syncUiState: NoteSyncUiState,
     onClick: () -> Unit,
-    onLongClickManageTags: () -> Unit,
+    onManageTags: () -> Unit,
     onTogglePin: () -> Unit,
     onMove: () -> Unit,
+    onSyncSettings: () -> Unit,
+    onSyncNow: () -> Unit,
+    onClickSyncStatus: () -> Unit,
     onShare: () -> Unit,
     onDelete: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var menuExpanded by remember { mutableStateOf(false) }
-    val dateStr = remember(note.updatedAt) {
-        SimpleDateFormat("MM/dd HH:mm", Locale.getDefault()).format(Date(note.updatedAt))
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    var topRightMenuExpanded by remember { mutableStateOf(false) }
+    var longPressMenuExpanded by remember { mutableStateOf(false) }
+    var longPressMenuOffset by remember { mutableStateOf(DpOffset.Zero) }
+    var cardHeightPx by remember { mutableIntStateOf(0) }
+
+    val displayTimestamp = remember(note.updatedAt, note.lastOpenedAt, note.createdAt, noteSortOrder) {
+        when (noteSortOrder) {
+            NoteSortOrder.LAST_OPENED_DESC -> note.lastOpenedAt
+            NoteSortOrder.CREATED_DESC -> note.createdAt
+            else -> note.updatedAt
+        }
+    }
+    val dateStr = remember(displayTimestamp) {
+        SimpleDateFormat("MM/dd HH:mm", Locale.getDefault()).format(Date(displayTimestamp))
     }
 
-    Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.90f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.38f)),
-        modifier = modifier
-            .fillMaxWidth()
-            .combinedClickable(
-                onClick = onClick,
-                onLongClick = onLongClickManageTags
-            )
-    ) {
-        Column(modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (note.isPinned) {
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        modifier = Modifier.padding(end = 6.dp)
-                    ) {
-                        Text(
-                            text = "置顶",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                        )
-                    }
+    @Composable
+    fun NoteCardDropdownItems(onClose: () -> Unit) {
+        DropdownMenuItem(
+            text = { Text("管理笔记标签") },
+            onClick = { onClose(); onManageTags() }
+        )
+        DropdownMenuItem(
+            text = { Text(if (note.isPinned) "取消置顶" else "置顶笔记") },
+            onClick = { onClose(); onTogglePin() }
+        )
+        DropdownMenuItem(
+            text = { Text("移动到其他分册") },
+            onClick = { onClose(); onMove() }
+        )
+        DropdownMenuItem(
+            text = { Text("同步设置") },
+            onClick = { onClose(); onSyncSettings() }
+        )
+        DropdownMenuItem(
+            text = { Text("立即同步") },
+            onClick = { onClose(); onSyncNow() }
+        )
+        DropdownMenuItem(
+            text = { Text("分享笔记") },
+            onClick = { onClose(); onShare() }
+        )
+        HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+        DropdownMenuItem(
+            text = { Text("删除笔记", color = MaterialTheme.colorScheme.error) },
+            onClick = { onClose(); onDelete() }
+        )
+    }
+
+    Box(modifier = modifier.fillMaxWidth()) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.90f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.38f)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .pointerInput(note.id) {
+                    detectTapGestures(
+                        onTap = { onClick() },
+                        onLongPress = { offset ->
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            cardHeightPx = size.height
+                            with(density) {
+                                // DropdownMenu defaults to anchor bottom-left; subtract card height so y aligns with finger!
+                                val xDp = offset.x.toDp().coerceAtLeast(8.dp)
+                                val yDp = (offset.y - size.height).toDp()
+                                longPressMenuOffset = DpOffset(x = xDp, y = yDp)
+                            }
+                            longPressMenuExpanded = true
+                        }
+                    )
                 }
-                Text(
-                    text = note.title.ifBlank { "未命名笔记" },
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-
-                Box {
-                    IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(28.dp)) {
-                        Icon(MistIcons.MoreVert, contentDescription = "笔记操作", modifier = Modifier.size(18.dp))
-                    }
-                    DropdownMenu(
-                        expanded = menuExpanded,
-                        onDismissRequest = { menuExpanded = false },
-                        shape = RoundedCornerShape(16.dp),
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("管理笔记标签") },
-                            onClick = { menuExpanded = false; onLongClickManageTags() }
-                        )
-                        DropdownMenuItem(
-                            text = { Text(if (note.isPinned) "取消置顶" else "置顶笔记") },
-                            onClick = { menuExpanded = false; onTogglePin() }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("移动到其他分册") },
-                            onClick = { menuExpanded = false; onMove() }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("分享笔记") },
-                            onClick = { menuExpanded = false; onShare() }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("删除笔记", color = MaterialTheme.colorScheme.error) },
-                            onClick = { menuExpanded = false; onDelete() }
-                        )
-                    }
-                }
-            }
-
-            if (note.preview.isNotBlank()) {
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = note.preview,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            if (orderedTags.isNotEmpty()) {
-                Spacer(Modifier.height(8.dp))
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.horizontalScroll(rememberScrollState())
-                ) {
-                    orderedTags.forEach { tag ->
-                        val c = Color(tag.colorArgb)
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (note.cloudMissingOnLastSync) {
                         Surface(
                             shape = CircleShape,
-                            color = c.copy(alpha = 0.14f),
-                            border = BorderStroke(0.8.dp, c.copy(alpha = 0.4f))
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier
+                                .padding(end = 6.dp)
+                                .clickable(onClick = onClickSyncStatus)
                         ) {
                             Text(
-                                text = "#${tag.name}",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = MaterialTheme.colorScheme.onSurface,
+                                text = "云端上不存在",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onError,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                             )
                         }
                     }
-                }
-            }
-
-            Spacer(Modifier.height(10.dp))
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.7f)
-                ) {
+                    if (note.isPinned) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier.padding(end = 6.dp)
+                        ) {
+                            Text(
+                                text = "置顶",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
                     Text(
-                        text = notebookName,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                        text = note.title.ifBlank { "未命名笔记" },
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
-                }
 
-                if (note.hasMath) {
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f)
-                    ) {
-                        Text(
-                            text = "∑ 公式",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Serif,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                        )
+                    Box {
+                        IconButton(onClick = { topRightMenuExpanded = true }, modifier = Modifier.size(28.dp)) {
+                            Icon(MistIcons.MoreVert, contentDescription = "笔记操作", modifier = Modifier.size(18.dp))
+                        }
+                        DropdownMenu(
+                            expanded = topRightMenuExpanded,
+                            onDismissRequest = { topRightMenuExpanded = false },
+                            shape = RoundedCornerShape(18.dp),
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                        ) {
+                            NoteCardDropdownItems(onClose = { topRightMenuExpanded = false })
+                        }
                     }
                 }
 
-                Text(
-                    text = "${note.wordCount} 字",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                if (note.preview.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = note.preview,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
 
-                Spacer(Modifier.weight(1f))
+                if (orderedTags.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState())
+                    ) {
+                        orderedTags.forEach { tag ->
+                            val c = Color(tag.colorArgb)
+                            Surface(
+                                shape = CircleShape,
+                                color = c.copy(alpha = 0.14f),
+                                border = BorderStroke(0.8.dp, c.copy(alpha = 0.4f))
+                            ) {
+                                Text(
+                                    text = "#${tag.name}",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
+                }
 
-                Text(
-                    text = dateStr,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
-                )
+                Spacer(Modifier.height(10.dp))
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.7f)
+                    ) {
+                        Text(
+                            text = notebookName,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                        )
+                    }
+
+                    if (note.hasMath) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f)
+                        ) {
+                            Text(
+                                text = "∑ 公式",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Serif,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "${note.wordCount} 字",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Spacer(Modifier.weight(1f))
+
+                    if (syncUiState.status != SyncStatusKind.NONE) {
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable(onClick = onClickSyncStatus)
+                                .padding(2.dp)
+                        ) {
+                            SyncStatusBadge(syncState = syncUiState)
+                        }
+                    }
+
+                    Text(
+                        text = dateStr,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
+                    )
+                }
             }
+        }
+
+        // Long-press context menu positioned at the user's touch coordinates
+        DropdownMenu(
+            expanded = longPressMenuExpanded,
+            onDismissRequest = { longPressMenuExpanded = false },
+            offset = longPressMenuOffset,
+            shape = RoundedCornerShape(18.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+        ) {
+            NoteCardDropdownItems(onClose = { longPressMenuExpanded = false })
         }
     }
 }

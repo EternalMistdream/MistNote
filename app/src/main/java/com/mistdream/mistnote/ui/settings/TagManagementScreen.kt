@@ -1,6 +1,7 @@
 package com.mistdream.mistnote.ui.settings
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -38,6 +40,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -46,7 +49,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -183,6 +188,7 @@ fun TagColorPickerSection(
 fun TagManagementScreen(
     globalTags: List<NoteTag>,
     notes: List<NoteMeta>,
+    hasGlobalBackground: Boolean,
     onCreateTag: (name: String, colorArgb: Long) -> Unit,
     onUpdateTag: (tagId: String, newName: String, newColorArgb: Long) -> Unit,
     onDeleteTag: (tagId: String) -> Unit,
@@ -190,11 +196,30 @@ fun TagManagementScreen(
 ) {
     BackHandler { onNavigateBack() }
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val listState = rememberLazyListState()
 
     var newTagName by remember { mutableStateOf("") }
     var newTagColor by remember { mutableLongStateOf(TAG_COLOR_SWATCHES.first()) }
     var editingTag by remember { mutableStateOf<NoteTag?>(null) }
     var deletingTag by remember { mutableStateOf<NoteTag?>(null) }
+
+    val scrollScrimProgress by remember {
+        derivedStateOf {
+            val collapseFrac = scrollBehavior.state.collapsedFraction.coerceIn(0f, 1f)
+            val listFrac = if (listState.firstVisibleItemIndex > 0) {
+                1f
+            } else {
+                (listState.firstVisibleItemScrollOffset / 96f).coerceIn(0f, 1f)
+            }
+            maxOf(collapseFrac, listFrac)
+        }
+    }
+    val restingMaskAlpha = if (hasGlobalBackground) 0.24f else 0f
+    val animatedTopMaskAlpha by animateFloatAsState(
+        targetValue = restingMaskAlpha + (0.95f - restingMaskAlpha) * scrollScrimProgress,
+        animationSpec = MistMotion.snappySpring(),
+        label = "tagMgmtTopMaskAlpha"
+    )
 
     Scaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
@@ -211,21 +236,23 @@ fun TagManagementScreen(
                 scrollBehavior = scrollBehavior,
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = Color.Transparent,
-                    scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.92f)
+                    scrolledContainerColor = Color.Transparent
                 )
             )
         }
     ) { innerPadding ->
-        LazyColumn(
-            contentPadding = PaddingValues(
-                start = 20.dp,
-                end = 20.dp,
-                top = innerPadding.calculateTopPadding() + 8.dp,
-                bottom = innerPadding.calculateBottomPadding() + 40.dp
-            ),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            modifier = Modifier.fillMaxSize()
-        ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            LazyColumn(
+                state = listState,
+                contentPadding = PaddingValues(
+                    start = 20.dp,
+                    end = 20.dp,
+                    top = innerPadding.calculateTopPadding() + 8.dp,
+                    bottom = innerPadding.calculateBottomPadding() + 40.dp
+                ),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
             // Create New Global Tag Card
             item(key = "create_tag_card") {
                 Surface(
@@ -326,6 +353,30 @@ fun TagManagementScreen(
                         }
                     }
                 }
+            }
+        }
+
+            // Feathered MD-tinted top mask matching SettingsScreen
+            if (animatedTopMaskAlpha > 0.01f) {
+                val maskColor = lerp(
+                    MaterialTheme.colorScheme.background,
+                    MaterialTheme.colorScheme.surfaceContainer,
+                    0.75f
+                )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .height(innerPadding.calculateTopPadding() + 26.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                0.00f to maskColor.copy(alpha = animatedTopMaskAlpha),
+                                0.70f to maskColor.copy(alpha = animatedTopMaskAlpha * 0.94f),
+                                0.88f to maskColor.copy(alpha = animatedTopMaskAlpha * 0.45f),
+                                1.00f to Color.Transparent
+                            )
+                        )
+                )
             }
         }
     }

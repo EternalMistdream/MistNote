@@ -81,7 +81,8 @@ data class PendingCropRequest(
     val sourceUri: Uri,
     val category: CropTargetCategory,
     val startInCropMode: Boolean = true,
-    val onCroppedSaved: (String) -> Unit
+    val onCroppedSaved: (String) -> Unit,
+    val onCleanup: (() -> Unit)? = null
 )
 
 private enum class DragHandleMode {
@@ -189,8 +190,13 @@ fun UniversalImageCropperOverlay(
         }
     }
 
+    fun dismissAndCleanup() {
+        request.onCleanup?.invoke()
+        onDismiss()
+    }
+
     BackHandler {
-        if (!isExporting) onDismiss()
+        if (!isExporting) dismissAndCleanup()
     }
 
     var stageSize by remember { mutableStateOf(IntSize.Zero) }
@@ -219,7 +225,7 @@ fun UniversalImageCropperOverlay(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(
-                    onClick = { if (!isExporting) onDismiss() },
+                    onClick = { if (!isExporting) dismissAndCleanup() },
                     modifier = Modifier
                         .size(40.dp)
                         .background(Color.White.copy(alpha = 0.12f), CircleShape)
@@ -284,7 +290,7 @@ fun UniversalImageCropperOverlay(
                             if (savedPath != null) {
                                 request.onCroppedSaved(savedPath)
                             }
-                            onDismiss()
+                            dismissAndCleanup()
                         }
                     },
                     enabled = !isExporting && displayBitmap != null,

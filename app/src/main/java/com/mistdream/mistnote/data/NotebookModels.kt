@@ -51,6 +51,7 @@ data class Notebook(
     val coverImageUri: String? = null,
     val isPinned: Boolean = false,
     val sortOrder: Int = 0,
+    val webDavConfigId: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
 )
@@ -76,7 +77,17 @@ data class NoteMeta(
     val isPinned: Boolean = false,
     val relativeMdPath: String = "",
     val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val lastOpenedAt: Long = updatedAt,
+    /** Independent note-level WebDAV config target. Preserved even when overridden by parent Notebook! */
+    val webDavConfigId: String? = null,
+    val lastSyncedConfigId: String? = null,
+    val lastSyncedHash: String? = null,
+    val lastSyncedEtag: String? = null,
+    val lastSyncedRemotePath: String? = null,
+    val lastSyncedAt: Long? = null,
+    /** Set true when the file existed in the last sync snapshot, disappeared on WebDAV, and local content is unchanged. */
+    val cloudMissingOnLastSync: Boolean = false
 )
 
 data class NoteDocument(
@@ -88,6 +99,59 @@ enum class NoteViewMode {
     READ_ONLY,
     EDIT
 }
+
+enum class NoteSortOrder(val label: String) {
+    LAST_OPENED_DESC("最近打开"),
+    UPDATED_DESC("最近修改"),
+    CREATED_DESC("创建时间"),
+    TITLE_ASC("标题顺序"),
+    WORD_COUNT_DESC("字数最多");
+
+    companion object {
+        fun fromName(name: String): NoteSortOrder =
+            entries.find { it.name == name } ?: LAST_OPENED_DESC
+    }
+}
+
+data class WebDavConfig(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val serverUrl: String,
+    val username: String,
+    val password: String,
+    val enabled: Boolean = true,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+data class WebDavGlobalSettings(
+    val wifiOnly: Boolean = false,
+    /** Skip uploading attachments larger than this threshold (in MB). 0 means no limit. */
+    val maxAttachmentSizeMb: Int = 20
+)
+
+enum class SyncStatusKind {
+    NONE,
+    UNSYNCED,
+    SYNCING,
+    SYNCED,
+    FAILED
+}
+
+data class NoteSyncUiState(
+    val status: SyncStatusKind = SyncStatusKind.NONE,
+    val message: String? = null,
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+/**
+ * Resolved effective WebDAV target for a note, accounting for Notebook-level override.
+ */
+data class EffectiveSyncResolution(
+    val effectiveConfig: WebDavConfig?,
+    val inheritedFromNotebook: Boolean,
+    val notebookConfigId: String?,
+    val noteOwnConfigId: String?
+)
 
 /**
  * Immutable snapshot of a note's editable content & metadata for accurate dirty-checking
@@ -128,5 +192,8 @@ data class WorkspaceUiState(
     val customThemeColorArgb: Long? = null,
     val globalBackgroundUri: String? = null,
     val backgroundMaskAlpha: Float = 0.80f,
-    val autoContinueListOnEnter: Boolean = true
+    val autoContinueListOnEnter: Boolean = true,
+    val noteSortOrder: NoteSortOrder = NoteSortOrder.UPDATED_DESC,
+    val webDavConfigs: List<WebDavConfig> = emptyList(),
+    val webDavSettings: WebDavGlobalSettings = WebDavGlobalSettings()
 )

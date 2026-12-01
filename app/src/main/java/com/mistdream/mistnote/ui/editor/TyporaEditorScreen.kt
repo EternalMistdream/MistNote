@@ -33,6 +33,7 @@ import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -68,11 +69,13 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -81,6 +84,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -145,12 +149,18 @@ import com.mistdream.mistnote.data.NoteSnapshot
 import com.mistdream.mistnote.data.NoteTag
 import com.mistdream.mistnote.data.NoteViewMode
 import com.mistdream.mistnote.data.Notebook
+import com.mistdream.mistnote.data.SyncStatusKind
+import com.mistdream.mistnote.data.WebDavConfig
+import com.mistdream.mistnote.data.webdav.WebDavSyncManager
 import com.mistdream.mistnote.markdown.AlertKind
 import com.mistdream.mistnote.markdown.BlockEnterController
 import com.mistdream.mistnote.markdown.CodeSyntaxHighlighter
 import com.mistdream.mistnote.markdown.EditorBlock
 import com.mistdream.mistnote.markdown.ListKind
+import com.mistdream.mistnote.markdown.LivePasteController
 import com.mistdream.mistnote.markdown.MarkdownCodec
+import com.mistdream.mistnote.markdown.NoteSearchEngine
+import com.mistdream.mistnote.markdown.NoteSearchOptions
 import com.mistdream.mistnote.markdown.RenderedInlineMarkdownCellText
 import com.mistdream.mistnote.markdown.RenderedInlineMarkdownText
 import com.mistdream.mistnote.markdown.TableAlign
@@ -164,7 +174,10 @@ import com.mistdream.mistnote.math.DesmosMathBottomSheet
 import com.mistdream.mistnote.math.LatexCodec
 import com.mistdream.mistnote.math.MathFormulaCanvas
 import com.mistdream.mistnote.ui.components.FloatingToastEvent
+import com.mistdream.mistnote.ui.components.ManualSyncTargetDialog
+import com.mistdream.mistnote.ui.components.NoteSyncSettingsDialog
 import com.mistdream.mistnote.ui.components.PhysicsBottomDrawer
+import com.mistdream.mistnote.ui.components.SyncStatusBadge
 import com.mistdream.mistnote.ui.components.TopFloatingPillToast
 import com.mistdream.mistnote.ui.components.rememberLiveImagePickerLauncher
 import com.mistdream.mistnote.ui.icons.MistIcons
@@ -215,6 +228,7 @@ private class EditorBlockCallbacks(
     val onEnterEditFromReadOnly: (blockId: String) -> Unit,
     val onConsumePendingFocus: (blockId: String) -> Unit,
     val onFocusBlockAt: (blockId: String, cursorIndex: Int) -> Unit,
+    val onTryPaste: (blockId: String, previousText: String, newText: String) -> Boolean,
     val onEnterPressed: (blockId: String, nlIdx: Int, before: String, after: String) -> Unit,
     val onTextFieldValueChanged: (blockId: String, tfv: TextFieldValue) -> Unit,
     val onBackspaceAtStart: (blockId: String) -> Unit,
@@ -253,13 +267,17 @@ fun TyporaEditorScreen(
     notebooks: List<Notebook>,
     globalTags: List<NoteTag>,
     recentTagIds: List<String>,
+    webDavConfigs: List<WebDavConfig>,
     hasGlobalBackground: Boolean,
     autoContinueListOnEnter: Boolean,
     repository: MistNoteRepository,
+    syncManager: WebDavSyncManager,
     onEditorActivityStateChange: (Boolean) -> Unit,
-    onRequestCropInlineImage: (sourceUri: Uri, onCroppedPathReady: (String) -> Unit) -> Unit,
+    onRequestCropInlineImage: (sourceUri: Uri, onCroppedPathReady: (String) -> Unit, onCleanup: (() -> Unit)?) -> Unit,
     onCreateGlobalTag: (name: String, colorArgb: Long) -> NoteTag?,
     onRecordTagUsed: (tagId: String) -> Unit,
+    onUpdateNoteWebDavConfig: (noteId: String, configId: String?) -> Unit,
+    onOpenWebDavSettings: () -> Unit,
     onCommitSaveSnapshot: (NoteSnapshot) -> Unit,
     onDeleteNote: () -> Unit,
     onExitReadModeToShelf: () -> Unit
@@ -318,7 +336,13 @@ fun TyporaEditorScreen(
     }
 
     var isSourceMode by remember { mutableStateOf(false) }
-    var sourceCodeText by remember { mutableStateOf(initialMarkdown) }
+    var sourceFieldValue by remember(noteMeta.id) { mutableStateOf(TextFieldValue(initialMarkdown)) }
+    var liveSelectionLength by remember { mutableIntStateOf(0) }
+
+    val syncStatesMap by syncManager.syncStates.collectAsState()
+    val noteSyncUi = remember(noteMeta, notebooks, webDavConfigs, syncStatesMap) {
+        syncManager.getDisplayStatusForNote(noteMeta, notebooks, webDavConfigs)
+    }
 
     // Focus & Cursor Tracking (non-State holder for live TextFieldValue so typing/cursor moves
     // NEVER trigger full-screen TyporaEditorScreen recompositions!)
@@ -336,11 +360,13 @@ fun TyporaEditorScreen(
     var topIslandBottomY by remember { mutableFloatStateOf(0f) }
     var bottomIslandTopY by remember { mutableFloatStateOf(0f) }
     var lazyColumnTopY by remember { mutableFloatStateOf(0f) }
+    var rootBoxTopY by remember { mutableFloatStateOf(0f) }
 
     fun requestBlockFocus(blockId: String, cursorPos: Int) {
         val txt = blocks.find { it.id == blockId }?.editableTextOrNull().orEmpty()
         val safeCursor = cursorPos.coerceIn(0, txt.length)
         activeFieldHolder.value = TextFieldValue(txt, TextRange(safeCursor))
+        liveSelectionLength = 0
         focusedBlockId = blockId
         pendingFocusBlockId = blockId
         pendingCursorPosition = safeCursor
@@ -361,8 +387,13 @@ fun TyporaEditorScreen(
     var showUnsavedExitDialog by remember { mutableStateOf(false) }
     var showFindReplaceBar by remember { mutableStateOf(false) }
     var showWordStatsDialog by remember { mutableStateOf(false) }
+    var showSyncSettingsDialog by remember { mutableStateOf(false) }
+    var showManualSyncTargetDialog by remember { mutableStateOf(false) }
     var findQuery by remember { mutableStateOf("") }
     var replaceQuery by remember { mutableStateOf("") }
+    var searchCaseSensitive by remember { mutableStateOf(false) }
+    var searchUseRegex by remember { mutableStateOf(false) }
+    var activeSearchMatchIdx by remember { mutableIntStateOf(0) }
     var mathEditRequest by remember { mutableStateOf<MathEditRequest?>(null) }
     var previewImagePath by remember { mutableStateOf<String?>(null) }
 
@@ -399,7 +430,7 @@ fun TyporaEditorScreen(
             activeTableBlockId = null
             showHeadingBar = false
             showFormatBar = false
-            showFindReplaceBar = false
+            liveSelectionLength = 0
             isSourceMode = false
             dismissSoftKeyboardForOverlay()
 
@@ -499,40 +530,93 @@ fun TyporaEditorScreen(
         }
     }
 
-    // Automatically keep the active cursor between the top & bottom floating control islands in Edit Mode
-    LaunchedEffect(isEditMode) {
-        if (!isEditMode) return@LaunchedEffect
-        cursorNudgeSignal.collectLatest {
-            delay(48L)
-            if (!isEditMode || isSourceMode || pendingCenterCursorOnEnterEdit || listState.isScrollInProgress) {
-                return@collectLatest
-            }
-            if (mathEditRequest != null || showInsertSheet || showTagPickerDrawer || showOutlineSheet) {
-                return@collectLatest
-            }
-            val curId = focusedBlockId ?: return@collectLatest
-            if (!cursorTracker.isValidFor(curId)) return@collectLatest
-            if (topIslandBottomY <= 0f || bottomIslandTopY <= 0f) return@collectLatest
+    // Automatically keep the active cursor & its teardrop handle strictly between Top and Bottom Floating Control Islands
+    suspend fun ensureFocusedCursorSafeInViewport(forceBringIntoView: Boolean = false) {
+        if (!isEditMode || isSourceMode || pendingCenterCursorOnEnterEdit) return
+        if (mathEditRequest != null || showInsertSheet || showTagPickerDrawer || showOutlineSheet) return
+        val curId = focusedBlockId ?: return
+        val blkIdx = blocks.indexOfFirst { it.id == curId }
+        if (blkIdx < 0) return
+        val targetItemIndex = blkIdx + 1
 
-            val marginPx = with(density) { 14.dp.toPx() }
-            val safeTop = topIslandBottomY + marginPx
-            val safeBottom = bottomIslandTopY - marginPx
-            if (safeBottom <= safeTop) return@collectLatest
+        // 1. If the focused/inserted block was scrolled completely off-screen, bring it back into viewport first!
+        val isVisible = listState.layoutInfo.visibleItemsInfo.any { it.index == targetItemIndex }
+        if (!isVisible && forceBringIntoView) {
+            listState.scrollToItem(targetItemIndex)
+            withFrameNanos { }
+            withFrameNanos { }
+        }
 
+        val safeTopMargin = with(density) { 18.dp.toPx() }
+        // Reserve extra clearance below cursor for the ~30dp Android teardrop handle so it NEVER pokes behind bottom island!
+        val safeBottomMargin = with(density) { 44.dp.toPx() }
+        val safeTop = (if (topIslandBottomY > 0f) topIslandBottomY else with(density) { 104.dp.toPx() }) + safeTopMargin
+        val safeBottom = (if (bottomIslandTopY > 0f) {
+            bottomIslandTopY
+        } else {
+            (hostView.height - imeInsets.getBottom(density) - with(density) { 82.dp.toPx() }).toFloat()
+        }) - safeBottomMargin
+        if (safeBottom <= safeTop) return
+
+        if (cursorTracker.isValidFor(curId)) {
             val curTop = cursorTracker.topInWindow
             val curBot = cursorTracker.bottomInWindow
             val delta = when {
-                curTop < safeTop -> curTop - safeTop
-                curBot > safeBottom -> curBot - safeBottom
+                curTop < safeTop -> curTop - safeTop - with(density) { 8.dp.toPx() }
+                curBot > safeBottom -> curBot - safeBottom + with(density) { 8.dp.toPx() }
                 else -> 0f
             }
             if (abs(delta) > 4f) {
                 listState.animateScrollBy(delta, animationSpec = MistMotion.smoothSpring())
             }
+        } else if (forceBringIntoView) {
+            val itemInfo = listState.layoutInfo.visibleItemsInfo.find { it.index == targetItemIndex }
+            if (itemInfo != null && lazyColumnTopY > 0f) {
+                val itemCenterY = lazyColumnTopY + itemInfo.offset + itemInfo.size * 0.5f
+                val targetCenterY = (safeTop + safeBottom) * 0.5f
+                val delta = itemCenterY - targetCenterY
+                if (abs(delta) > 4f) {
+                    listState.animateScrollBy(delta, animationSpec = MistMotion.smoothSpring())
+                }
+            }
         }
     }
 
-    // Re-check cursor visibility when control island bounds or IME height shift
+    LaunchedEffect(isEditMode) {
+        if (!isEditMode) return@LaunchedEffect
+        cursorNudgeSignal.collectLatest {
+            delay(54L)
+            if (!listState.isScrollInProgress) {
+                ensureFocusedCursorSafeInViewport(forceBringIntoView = false)
+            }
+        }
+    }
+
+    // Bring off-screen focused/newly-inserted blocks into view reliably (e.g., scrolled far away then inserted an item!)
+    LaunchedEffect(isEditMode, focusedBlockId, focusRequestNonce) {
+        if (!isEditMode || isSourceMode || focusedBlockId == null || pendingCenterCursorOnEnterEdit) return@LaunchedEffect
+        withFrameNanos { }
+        delay(60L)
+        ensureFocusedCursorSafeInViewport(forceBringIntoView = true)
+    }
+
+    // Wait for IME reopen animation to settle when user dismissed keyboard and tapped near top/bottom of screen!
+    LaunchedEffect(isEditMode) {
+        if (!isEditMode) return@LaunchedEffect
+        var prevImeBottom = imeInsets.getBottom(density)
+        snapshotFlow { imeInsets.getBottom(density) }.collectLatest { curIme ->
+            val imeChanged = curIme != prevImeBottom
+            prevImeBottom = curIme
+            if (imeChanged && curIme > 0 && !pendingCenterCursorOnEnterEdit) {
+                // Wait briefly for IME + bottom island animation to settle completely
+                delay(180L)
+                withFrameNanos { }
+                ensureFocusedCursorSafeInViewport(forceBringIntoView = true)
+            }
+        }
+    }
+
+    // Re-check cursor visibility when control island bounds shift (e.g. heading/format sub-island toggles)
     LaunchedEffect(isEditMode, topIslandBottomY, bottomIslandTopY) {
         if (isEditMode && !pendingCenterCursorOnEnterEdit) {
             cursorNudgeSignal.tryEmit(Unit)
@@ -551,7 +635,7 @@ fun TyporaEditorScreen(
     val redoStack = remember { mutableStateListOf<DocHistoryEntry>() }
 
     fun currentSerializedMarkdown(): String =
-        if (isSourceMode) sourceCodeText else MarkdownCodec.serialize(blocks)
+        if (isSourceMode) sourceFieldValue.text else MarkdownCodec.serialize(blocks)
 
     fun buildCurrentDraftSnapshot(): NoteSnapshot = NoteSnapshot(
         title = title,
@@ -601,7 +685,7 @@ fun TyporaEditorScreen(
     fun commitDraftAndExitToReadMode() {
         captureCursorAnchorBeforeExit()
         if (isSourceMode) {
-            replaceBlocksFromMarkdown(sourceCodeText)
+            replaceBlocksFromMarkdown(sourceFieldValue.text)
             isSourceMode = false
         }
         val committed = buildCurrentDraftSnapshot()
@@ -609,7 +693,9 @@ fun TyporaEditorScreen(
         baselineSnapshot = committed
         undoStack.clear()
         redoStack.clear()
+        liveSelectionLength = 0
         viewMode = NoteViewMode.READ_ONLY
+        syncManager.triggerAutoSyncImmediately(noteMeta.id)
     }
 
     fun discardDraftAndExitToReadMode() {
@@ -618,11 +704,12 @@ fun TyporaEditorScreen(
         currentNotebookId = baselineSnapshot.notebookId
         currentTagIds.clear()
         currentTagIds.addAll(baselineSnapshot.tagIds)
-        sourceCodeText = baselineSnapshot.markdownBody
+        sourceFieldValue = TextFieldValue(baselineSnapshot.markdownBody)
         replaceBlocksFromMarkdown(baselineSnapshot.markdownBody)
         isSourceMode = false
         undoStack.clear()
         redoStack.clear()
+        liveSelectionLength = 0
         viewMode = NoteViewMode.READ_ONLY
     }
 
@@ -686,28 +773,42 @@ fun TyporaEditorScreen(
     }
 
     val launchPhotoPicker = rememberLiveImagePickerLauncher { uri ->
-        onRequestCropInlineImage(uri) { savedPath ->
+        onRequestCropInlineImage(uri, { savedPath ->
             insertBlockAfterFocused(EditorBlock.Image(alt = "图片", uriOrPath = savedPath), focusNextParagraph = true)
             showInsertToast("已插入图片")
-        }
+        }, null)
     }
 
     var pendingCameraTempUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingCameraTempFile by remember { mutableStateOf<File?>(null) }
     val takePictureLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture()
     ) { success ->
         val camUri = pendingCameraTempUri
+        val camFile = pendingCameraTempFile
+        pendingCameraTempUri = null
+        pendingCameraTempFile = null
         if (success && camUri != null) {
-            onRequestCropInlineImage(camUri) { croppedPath ->
-                insertBlockAfterFocused(EditorBlock.Image(alt = "拍摄图片", uriOrPath = croppedPath), focusNextParagraph = true)
-                showInsertToast("已插入拍摄图片")
-            }
+            onRequestCropInlineImage(
+                camUri,
+                { croppedPath ->
+                    insertBlockAfterFocused(EditorBlock.Image(alt = "拍摄图片", uriOrPath = croppedPath), focusNextParagraph = true)
+                    showInsertToast("已插入拍摄图片")
+                },
+                {
+                    repository.cleanupCameraTempFile(camFile)
+                }
+            )
+        } else {
+            // Immediately remove cancelled/failed camera raw cache file
+            repository.cleanupCameraTempFile(camFile)
         }
     }
 
     fun launchCameraWithTempUri() {
         val tempFile = repository.createCameraTempFile()
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", tempFile)
+        pendingCameraTempFile = tempFile
         pendingCameraTempUri = uri
         takePictureLauncher.launch(uri)
     }
@@ -806,11 +907,122 @@ fun TyporaEditorScreen(
     }
     LaunchedEffect(noteMeta.id) {
         snapshotFlow {
-            Triple(title, isSourceMode, if (isSourceMode) sourceCodeText else blocks.toList())
+            Triple(title, isSourceMode, if (isSourceMode) sourceFieldValue.text else blocks.toList())
         }.collectLatest { (t, srcMode, content) ->
             delay(220L)
             val md = if (srcMode) content as String else MarkdownCodec.serialize(blocks)
             liveWordCount = MistNoteRepository.computeWordCount(t, md)
+            if (isEditMode && (t != baselineSnapshot.title || md != baselineSnapshot.markdownBody)) {
+                syncManager.scheduleDebouncedDraftSync(
+                    noteId = noteMeta.id,
+                    draftTitle = t,
+                    draftBodyMarkdown = md
+                )
+            }
+        }
+    }
+
+    // Live Search Evaluation (supports Read & Edit modes, Live & Source modes, Case-Sensitivity & Regex!)
+    val searchOptions = remember(searchCaseSensitive, searchUseRegex) {
+        NoteSearchOptions(caseSensitive = searchCaseSensitive, useRegex = searchUseRegex)
+    }
+    val searchEvaluation = remember(showFindReplaceBar, findQuery, searchOptions, isSourceMode, sourceFieldValue.text, blocks.toList()) {
+        if (!showFindReplaceBar || findQuery.isEmpty()) {
+            NoteSearchEngine.searchPlainText("", "", searchOptions)
+        } else if (isSourceMode && isEditMode) {
+            NoteSearchEngine.searchPlainText(sourceFieldValue.text, findQuery, searchOptions)
+        } else {
+            NoteSearchEngine.searchBlocks(blocks.toList(), findQuery, searchOptions)
+        }
+    }
+    val activeSearchMatch = remember(searchEvaluation.matches, activeSearchMatchIdx) {
+        if (searchEvaluation.matches.isEmpty()) {
+            null
+        } else {
+            searchEvaluation.matches[activeSearchMatchIdx.coerceIn(0, searchEvaluation.matches.lastIndex)]
+        }
+    }
+
+    fun jumpToSearchMatch(index: Int) {
+        val matches = searchEvaluation.matches
+        if (matches.isEmpty()) return
+        val wrapped = ((index % matches.size) + matches.size) % matches.size
+        activeSearchMatchIdx = wrapped
+        val match = matches[wrapped]
+        if (isSourceMode && isEditMode) {
+            val safeStart = match.start.coerceIn(0, sourceFieldValue.text.length)
+            val safeEnd = match.endExclusive.coerceIn(safeStart, sourceFieldValue.text.length)
+            sourceFieldValue = sourceFieldValue.copy(selection = TextRange(safeStart, safeEnd))
+        } else {
+            scope.launch {
+                listState.animateScrollToItem((match.blockIndex + 1).coerceAtLeast(0))
+            }
+        }
+    }
+
+    LaunchedEffect(showFindReplaceBar, findQuery, searchOptions, searchEvaluation.matches.size) {
+        if (showFindReplaceBar && searchEvaluation.matches.isNotEmpty()) {
+            val clamped = activeSearchMatchIdx.coerceIn(0, searchEvaluation.matches.lastIndex)
+            activeSearchMatchIdx = clamped
+            val match = searchEvaluation.matches[clamped]
+            if (!isSourceMode || !isEditMode) {
+                listState.animateScrollToItem((match.blockIndex + 1).coerceAtLeast(0))
+            }
+        } else {
+            activeSearchMatchIdx = 0
+        }
+    }
+
+    fun triggerManualSync() {
+        val liveEffective = WebDavSyncManager.resolveEffectiveSync(noteMeta, notebooks, webDavConfigs)
+        if (liveEffective.effectiveConfig == null) {
+            showManualSyncTargetDialog = true
+        } else {
+            scope.launch {
+                val draftTitle = title
+                val draftMd = currentSerializedMarkdown()
+                showInsertToast("正在同步至 ${liveEffective.effectiveConfig.name}…")
+                val res = syncManager.syncNoteNow(
+                    noteId = noteMeta.id,
+                    isManual = true,
+                    overrideTitle = draftTitle,
+                    overrideBodyMarkdown = draftMd
+                )
+                showInsertToast(res.message)
+            }
+        }
+    }
+
+    fun deleteActiveSelectedText() {
+        if (!isEditMode) return
+        if (isSourceMode) {
+            val sel = sourceFieldValue.selection
+            if (sel.collapsed) return
+            val txt = sourceFieldValue.text
+            val minSel = minOf(sel.start, sel.end).coerceIn(0, txt.length)
+            val maxSel = maxOf(sel.start, sel.end).coerceIn(minSel, txt.length)
+            if (maxSel <= minSel) return
+            pushUndoSnapshot()
+            val updated = txt.substring(0, minSel) + txt.substring(maxSel)
+            sourceFieldValue = TextFieldValue(updated, TextRange(minSel))
+            showInsertToast("已删除所选 ${maxSel - minSel} 字")
+        } else {
+            val targetId = focusedBlockId ?: return
+            val idx = blocks.indexOfFirst { it.id == targetId }
+            if (idx < 0) return
+            val tfv = activeFieldHolder.value
+            val sel = tfv.selection
+            if (sel.collapsed) return
+            val txt = tfv.text
+            val minSel = minOf(sel.start, sel.end).coerceIn(0, txt.length)
+            val maxSel = maxOf(sel.start, sel.end).coerceIn(minSel, txt.length)
+            if (maxSel <= minSel) return
+            pushUndoSnapshot()
+            val updated = txt.substring(0, minSel) + txt.substring(maxSel)
+            blocks[idx] = blocks[idx].withUpdatedText(updated)
+            requestBlockFocus(targetId, minSel)
+            liveSelectionLength = 0
+            showInsertToast("已删除所选 ${maxSel - minSel} 字")
         }
     }
 
@@ -843,6 +1055,28 @@ fun TyporaEditorScreen(
                     requestBlockFocus(blockId, cursorIndex)
                 }
             },
+            onTryPaste = { blockId, previousText, newText ->
+                val liveIdx = blocks.indexOfFirst { it.id == blockId }
+                if (liveIdx < 0 || focusedBlockId != blockId) {
+                    false
+                } else {
+                    val pasteRes = LivePasteController.tryApplyPaste(
+                        currentBlocks = blocks,
+                        index = liveIdx,
+                        previousText = previousText,
+                        newText = newText
+                    )
+                    if (pasteRes != null) {
+                        pushUndoSnapshot()
+                        blocks.clear()
+                        blocks.addAll(pasteRes.blocks)
+                        requestBlockFocus(pasteRes.focusBlockId, pasteRes.cursorIndex)
+                        true
+                    } else {
+                        false
+                    }
+                }
+            },
             onEnterPressed = { blockId, nlIdx, before, after ->
                 val liveIdx = blocks.indexOfFirst { it.id == blockId }
                 if (liveIdx < 0 || focusedBlockId != blockId) return@EditorBlockCallbacks
@@ -862,6 +1096,7 @@ fun TyporaEditorScreen(
             onTextFieldValueChanged = { blockId, tfv ->
                 lastMathEditedBlockId = null
                 activeFieldHolder.value = tfv
+                liveSelectionLength = abs(tfv.selection.end - tfv.selection.start)
                 val liveIdx = blocks.indexOfFirst { it.id == blockId }
                 if (liveIdx >= 0) {
                     handleLiveBlockTextUpdate(
@@ -909,6 +1144,7 @@ fun TyporaEditorScreen(
                         val committed = buildCurrentDraftSnapshot()
                         onCommitSaveSnapshot(committed)
                         baselineSnapshot = committed
+                        syncManager.scheduleDebouncedAutoSync(noteMeta.id)
                     }
                 }
             },
@@ -966,7 +1202,7 @@ fun TyporaEditorScreen(
         label = "editorContentTopPadding"
     )
     val animatedContentBottomPadding by animateDpAsState(
-        targetValue = if (isEditMode) 180.dp else 72.dp,
+        targetValue = if (isEditMode) 230.dp else 72.dp,
         animationSpec = MistMotion.smoothSpring(),
         label = "editorContentBottomPadding"
     )
@@ -992,7 +1228,13 @@ fun TyporaEditorScreen(
         val statusBarTop = innerPadding.calculateTopPadding()
         val navBarBottom = innerPadding.calculateBottomPadding()
         Box(
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier
+                .fillMaxSize()
+                .onGloballyPositioned { coords ->
+                    if (coords.isAttached) {
+                        rootBoxTopY = coords.boundsInWindow().top
+                    }
+                }
         ) {
             if (animatedEditorTopMaskAlpha > 0.01f) {
                 val maskColor = lerp(
@@ -1042,21 +1284,28 @@ fun TyporaEditorScreen(
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
                             )
                         }
-                        BasicTextField(
-                            value = sourceCodeText,
-                            onValueChange = { sourceCodeText = it },
-                            textStyle = TextStyle(
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 15.sp,
-                                lineHeight = 23.sp,
-                                color = MaterialTheme.colorScheme.onSurface
-                            ),
-                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                            visualTransformation = remember(isDark) { CodeSyntaxHighlighter.visualTransformation(isDark) },
+                        Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(bottom = 84.dp)
-                        )
+                                .verticalScroll(rememberScrollState())
+                                .padding(bottom = 140.dp)
+                        ) {
+                            BasicTextField(
+                                value = sourceFieldValue,
+                                onValueChange = { sourceFieldValue = it },
+                                textStyle = TextStyle(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 15.sp,
+                                    lineHeight = 23.sp,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                ),
+                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                visualTransformation = remember(isDark) { CodeSyntaxHighlighter.visualTransformation(isDark) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 360.dp)
+                            )
+                        }
                     }
                 } else {
                     LazyColumn(
@@ -1113,6 +1362,35 @@ fun TyporaEditorScreen(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = if (isEditMode) Modifier.clickable { showWordStatsDialog = true } else Modifier
                                     )
+                                    if (noteMeta.cloudMissingOnLastSync) {
+                                        Spacer(Modifier.width(8.dp))
+                                        Surface(
+                                            onClick = { triggerManualSync() },
+                                            shape = CircleShape,
+                                            color = MaterialTheme.colorScheme.error
+                                        ) {
+                                            Text(
+                                                text = "云端上不存在",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.onError,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    } else if (noteSyncUi.status != SyncStatusKind.NONE) {
+                                        Spacer(Modifier.width(8.dp))
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .clickable {
+                                                    val msg = noteSyncUi.message
+                                                    if (!msg.isNullOrBlank()) showInsertToast(msg)
+                                                }
+                                                .padding(2.dp)
+                                        ) {
+                                            SyncStatusBadge(syncState = noteSyncUi)
+                                        }
+                                    }
                                 }
 
                                 // Multi-Tag Bar with Drag-and-Drop Reordering
@@ -1127,70 +1405,6 @@ fun TyporaEditorScreen(
                                     onOpenTagPicker = { showTagPickerDrawer = true },
                                     modifier = Modifier.padding(bottom = 10.dp)
                                 )
-
-                                AnimatedVisibility(
-                                    visible = showFindReplaceBar && isEditMode,
-                                    enter = expandVertically() + fadeIn(),
-                                    exit = shrinkVertically() + fadeOut()
-                                ) {
-                                    Surface(
-                                        shape = RoundedCornerShape(16.dp),
-                                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(bottom = 12.dp)
-                                    ) {
-                                        Column(
-                                            modifier = Modifier.padding(12.dp),
-                                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                OutlinedTextField(
-                                                    value = findQuery,
-                                                    onValueChange = { findQuery = it },
-                                                    placeholder = { Text("查找内容…") },
-                                                    singleLine = true,
-                                                    shape = RoundedCornerShape(10.dp),
-                                                    modifier = Modifier.weight(1f)
-                                                )
-                                                IconButton(onClick = { showFindReplaceBar = false }) {
-                                                    Icon(MistIcons.Close, contentDescription = "关闭查找")
-                                                }
-                                            }
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                            ) {
-                                                OutlinedTextField(
-                                                    value = replaceQuery,
-                                                    onValueChange = { replaceQuery = it },
-                                                    placeholder = { Text("替换为…") },
-                                                    singleLine = true,
-                                                    shape = RoundedCornerShape(10.dp),
-                                                    modifier = Modifier.weight(1f)
-                                                )
-                                                TextButton(
-                                                    enabled = findQuery.isNotEmpty(),
-                                                    onClick = {
-                                                        pushUndoSnapshot()
-                                                        var replacedCount = 0
-                                                        for (bIdx in blocks.indices) {
-                                                            val txt = blocks[bIdx].editableTextOrNull()
-                                                            if (txt != null && txt.contains(findQuery)) {
-                                                                replacedCount += Regex.escape(findQuery).toRegex().findAll(txt).count()
-                                                                blocks[bIdx] = blocks[bIdx].withUpdatedText(txt.replace(findQuery, replaceQuery))
-                                                            }
-                                                        }
-                                                        showInsertToast("已完成 $replacedCount 处替换")
-                                                    }
-                                                ) {
-                                                    Text("全部替换")
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
 
                                 // Title: Pure Text in Read-Only (double-tap or long-press enters Edit mode!), BasicTextField in Edit mode
                                 if (!isEditMode) {
@@ -1270,13 +1484,26 @@ fun TyporaEditorScreen(
                             val rowIsActiveTable = isEditMode && activeTableBlockId == block.id
                             val rowTocHeadings = if (block is EditorBlock.Toc) tocHeadings else emptyList()
                             val rowIsSingleBlock = if (block is EditorBlock.Paragraph) isSingleBlock else false
+                            val isActiveSearchHit = showFindReplaceBar && activeSearchMatch?.blockId == block.id
 
                             Box(
-                                modifier = Modifier.animateItem(
-                                    fadeInSpec = null,
-                                    fadeOutSpec = null,
-                                    placementSpec = MistMotion.smoothSpring()
-                                )
+                                modifier = Modifier
+                                    .animateItem(
+                                        fadeInSpec = null,
+                                        fadeOutSpec = null,
+                                        placementSpec = MistMotion.smoothSpring()
+                                    )
+                                    .then(
+                                        if (isActiveSearchHit) {
+                                            Modifier
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f))
+                                                .border(1.2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+                                                .padding(horizontal = 6.dp, vertical = 3.dp)
+                                        } else {
+                                            Modifier
+                                        }
+                                    )
                             ) {
                                 RenderTyporaBlockItem(
                                     block = block,
@@ -1372,7 +1599,8 @@ fun TyporaEditorScreen(
                 }
             }
 
-            // Mirror-Symmetric Circular Floating Outline TOC Button in Top-Right (Read-Only Mode)
+            // Mirror-Symmetric Circular Floating Controls in Top-Right (Read-Only Mode):
+            // [WebDAV Manual Sync]  [In-Note Search]  [Outline TOC] — identical 44.dp circular style with 10.dp spacing
             AnimatedVisibility(
                 visible = !isEditMode,
                 enter = fadeIn(tween(200, easing = MistMotion.EmphasizedDecelerate)) +
@@ -1385,22 +1613,80 @@ fun TyporaEditorScreen(
                     .statusBarsPadding()
                     .padding(top = 10.dp, end = 16.dp)
             ) {
-                Surface(
-                    onClick = { showOutlineSheet = true },
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
-                    shadowElevation = 6.dp,
-                    tonalElevation = 3.dp,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.38f)),
-                    modifier = Modifier.size(44.dp)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = MistIcons.OutlineToc,
-                            contentDescription = "预览大纲目录",
-                            tint = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(21.dp)
-                        )
+                    // 1. WebDAV Manual Sync Button (same circular style as Outline)
+                    Surface(
+                        onClick = { triggerManualSync() },
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
+                        shadowElevation = 6.dp,
+                        tonalElevation = 3.dp,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.38f)),
+                        modifier = Modifier.size(44.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            if (noteSyncUi.status == SyncStatusKind.SYNCING) {
+                                SyncStatusBadge(syncState = noteSyncUi)
+                            } else {
+                                Icon(
+                                    imageVector = when (noteSyncUi.status) {
+                                        SyncStatusKind.SYNCED -> MistIcons.CloudDone
+                                        SyncStatusKind.FAILED -> MistIcons.CloudError
+                                        else -> MistIcons.CloudUpload
+                                    },
+                                    contentDescription = "手动同步 WebDAV",
+                                    tint = when (noteSyncUi.status) {
+                                        SyncStatusKind.SYNCED -> MaterialTheme.colorScheme.primary
+                                        SyncStatusKind.FAILED -> MaterialTheme.colorScheme.error
+                                        else -> MaterialTheme.colorScheme.onSurface
+                                    },
+                                    modifier = Modifier.size(21.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    // 2. Search Button (immediately to the left of Outline with 10.dp gap)
+                    Surface(
+                        onClick = { showFindReplaceBar = true },
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
+                        shadowElevation = 6.dp,
+                        tonalElevation = 3.dp,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.38f)),
+                        modifier = Modifier.size(44.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = MistIcons.Search,
+                                contentDescription = "页内搜索",
+                                tint = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+
+                    // 3. Outline TOC Button
+                    Surface(
+                        onClick = { showOutlineSheet = true },
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
+                        shadowElevation = 6.dp,
+                        tonalElevation = 3.dp,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.38f)),
+                        modifier = Modifier.size(44.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = MistIcons.OutlineToc,
+                                contentDescription = "预览大纲目录",
+                                tint = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -1470,11 +1756,12 @@ fun TyporaEditorScreen(
                                 val prev = undoStack.removeAt(undoStack.lastIndex)
                                 title = prev.title
                                 if (isSourceMode) {
-                                    sourceCodeText = prev.markdown
+                                    sourceFieldValue = TextFieldValue(prev.markdown, TextRange(prev.markdown.length))
                                 } else {
                                     replaceBlocksFromMarkdown(prev.markdown)
                                 }
                                 focusedBlockId = null
+                                liveSelectionLength = 0
                             }
                         }
 
@@ -1491,11 +1778,12 @@ fun TyporaEditorScreen(
                                 val nxt = redoStack.removeAt(redoStack.lastIndex)
                                 title = nxt.title
                                 if (isSourceMode) {
-                                    sourceCodeText = nxt.markdown
+                                    sourceFieldValue = TextFieldValue(nxt.markdown, TextRange(nxt.markdown.length))
                                 } else {
                                     replaceBlocksFromMarkdown(nxt.markdown)
                                 }
                                 focusedBlockId = null
+                                liveSelectionLength = 0
                             }
                         }
 
@@ -1535,7 +1823,24 @@ fun TyporaEditorScreen(
                                     leadingIcon = { Icon(MistIcons.Search, null, modifier = Modifier.size(20.dp)) },
                                     onClick = {
                                         showTopMoreMenu = false
-                                        showFindReplaceBar = !showFindReplaceBar
+                                        showFindReplaceBar = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("立即同步 (WebDAV)") },
+                                    leadingIcon = { Icon(MistIcons.CloudUpload, null, modifier = Modifier.size(20.dp)) },
+                                    onClick = {
+                                        showTopMoreMenu = false
+                                        triggerManualSync()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("同步设置") },
+                                    leadingIcon = { Icon(MistIcons.Cloud, null, modifier = Modifier.size(20.dp)) },
+                                    onClick = {
+                                        showTopMoreMenu = false
+                                        dismissSoftKeyboardForOverlay()
+                                        showSyncSettingsDialog = true
                                     }
                                 )
                                 DropdownMenuItem(
@@ -1551,11 +1856,14 @@ fun TyporaEditorScreen(
                                     onClick = {
                                         showTopMoreMenu = false
                                         if (isSourceMode) {
-                                            replaceBlocksFromMarkdown(sourceCodeText)
+                                            replaceBlocksFromMarkdown(sourceFieldValue.text)
                                             isSourceMode = false
+                                            liveSelectionLength = 0
                                         } else {
-                                            sourceCodeText = MarkdownCodec.serialize(blocks)
+                                            val serialized = MarkdownCodec.serialize(blocks)
+                                            sourceFieldValue = TextFieldValue(serialized, TextRange(serialized.length))
                                             focusedBlockId = null
+                                            liveSelectionLength = 0
                                             isSourceMode = true
                                         }
                                     }
@@ -1641,15 +1949,96 @@ fun TyporaEditorScreen(
                 }
             }
 
-            // Non-Intrusive Top Floating Pill Toast (below safe area & avoiding top-left button & keyboard!)
+            // MD3 Themed Floating Pill Toast — centered right between Top & Bottom Control Islands in Edit Mode!
             TopFloatingPillToast(
                 event = topToastEvent,
                 onExpired = { topToastEvent = null },
+                topBoundaryWindowY = if (isEditMode) topIslandBottomY else 0f,
+                bottomBoundaryWindowY = if (isEditMode) bottomIslandTopY else 0f,
+                containerTopWindowY = rootBoxTopY,
                 modifier = Modifier.align(Alignment.TopCenter)
+            )
+
+            // Unified Floating Search & Replace Popup (Available in BOTH Read Mode and Edit Mode!)
+            EditorSearchPopup(
+                visible = showFindReplaceBar,
+                isEditMode = isEditMode,
+                query = findQuery,
+                replaceText = replaceQuery,
+                caseSensitive = searchCaseSensitive,
+                useRegex = searchUseRegex,
+                matchCount = searchEvaluation.matches.size,
+                activeMatchIndex = activeSearchMatchIdx,
+                regexError = searchEvaluation.regexError,
+                onQueryChange = { findQuery = it },
+                onReplaceTextChange = { replaceQuery = it },
+                onToggleCaseSensitive = { searchCaseSensitive = !searchCaseSensitive },
+                onToggleUseRegex = { searchUseRegex = !searchUseRegex },
+                onPrevMatch = { jumpToSearchMatch(activeSearchMatchIdx - 1) },
+                onNextMatch = { jumpToSearchMatch(activeSearchMatchIdx + 1) },
+                onReplaceCurrent = {
+                    val match = activeSearchMatch ?: return@EditorSearchPopup
+                    pushUndoSnapshot()
+                    if (isSourceMode) {
+                        val updated = NoteSearchEngine.replaceRangeInText(
+                            sourceFieldValue.text,
+                            match.start,
+                            match.endExclusive,
+                            replaceQuery
+                        )
+                        val newPos = (match.start + replaceQuery.length).coerceIn(0, updated.length)
+                        sourceFieldValue = TextFieldValue(updated, TextRange(newPos))
+                    } else if (match.blockIndex in blocks.indices) {
+                        val txt = blocks[match.blockIndex].editableTextOrNull()
+                        if (txt != null) {
+                            val updated = NoteSearchEngine.replaceRangeInText(
+                                txt,
+                                match.start,
+                                match.endExclusive,
+                                replaceQuery
+                            )
+                            blocks[match.blockIndex] = blocks[match.blockIndex].withUpdatedText(updated)
+                        }
+                    }
+                    showInsertToast("已替换当前匹配项")
+                },
+                onReplaceAll = {
+                    if (findQuery.isEmpty() || searchEvaluation.regexError != null) return@EditorSearchPopup
+                    pushUndoSnapshot()
+                    var totalReplaced = 0
+                    if (isSourceMode) {
+                        val res = NoteSearchEngine.replaceAllInText(
+                            sourceFieldValue.text,
+                            findQuery,
+                            replaceQuery,
+                            searchOptions
+                        )
+                        if (res != null) {
+                            sourceFieldValue = TextFieldValue(res.first, TextRange(res.first.length))
+                            totalReplaced = res.second
+                        }
+                    } else {
+                        for (bIdx in blocks.indices) {
+                            val txt = blocks[bIdx].editableTextOrNull() ?: continue
+                            val res = NoteSearchEngine.replaceAllInText(txt, findQuery, replaceQuery, searchOptions)
+                            if (res != null && res.second > 0) {
+                                totalReplaced += res.second
+                                blocks[bIdx] = blocks[bIdx].withUpdatedText(res.first)
+                            }
+                        }
+                    }
+                    showInsertToast(if (totalReplaced > 0) "已完成 $totalReplaced 处替换" else "未找到可替换项")
+                },
+                onDismiss = { showFindReplaceBar = false }
             )
 
             // Floating Control Island ("控件岛") ONLY visible in EDIT mode when drawers are closed!
             val showBottomIsland = isEditMode && mathEditRequest == null && !showInsertSheet && !showTagPickerDrawer && !showOutlineSheet
+            val activeSelectedCount = if (isEditMode) {
+                if (isSourceMode) abs(sourceFieldValue.selection.end - sourceFieldValue.selection.start) else liveSelectionLength
+            } else {
+                0
+            }
             LaunchedEffect(showBottomIsland) {
                 if (!showBottomIsland) bottomIslandTopY = 0f
             }
@@ -1659,11 +2048,51 @@ fun TyporaEditorScreen(
                 exit = slideOutVertically(targetOffsetY = { it }, animationSpec = MistMotion.smoothSpring()) + fadeOut(animationSpec = tween(220)),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
+                    .zIndex(30f)
                     .imePadding()
                     .navigationBarsPadding()
             ) {
-                val headingCnNames = listOf("", "一级标题", "二级标题", "三级标题", "四级标题", "五级标题", "六级标题")
-                FloatingControlIsland(
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    // Quick MD3 Delete Selected Text Pill (solves missing "Delete" option in Android selection menus!)
+                    AnimatedVisibility(
+                        visible = activeSelectedCount > 0,
+                        enter = scaleIn(initialScale = 0.88f, animationSpec = MistMotion.smoothSpring()) + fadeIn(),
+                        exit = scaleOut(targetScale = 0.90f, animationSpec = MistMotion.gentleNoBounceSpring()) + fadeOut(),
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    ) {
+                        Surface(
+                            onClick = ::deleteActiveSelectedText,
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+                            shadowElevation = 6.dp
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = MistIcons.Delete,
+                                    contentDescription = "删除所选文本",
+                                    tint = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "删除所选 ($activeSelectedCount 字)",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                        }
+                    }
+
+                    val headingCnNames = listOf("", "一级标题", "二级标题", "三级标题", "四级标题", "五级标题", "六级标题")
+                    FloatingControlIsland(
                     showHeadingBar = showHeadingBar,
                     showFormatBar = showFormatBar,
                     activeHeadingLevel = activeHeadingLv,
@@ -1806,6 +2235,7 @@ fun TyporaEditorScreen(
                         }
                     }
                 )
+                }
             }
 
             // 120Hz In-Window Physics Drawers (kept inside root Box so zIndex layers cleanly!)
@@ -1959,7 +2389,11 @@ fun TyporaEditorScreen(
                                     showInsertToast("已插入数学公式")
                                 } else {
                                     if (isSourceMode) {
-                                        sourceCodeText += "$$finalLatex$"
+                                        val txt = sourceFieldValue.text
+                                        val pos = sourceFieldValue.selection.end.coerceIn(0, txt.length)
+                                        val inserted = "$$finalLatex$"
+                                        val next = txt.substring(0, pos) + inserted + txt.substring(pos)
+                                        sourceFieldValue = TextFieldValue(next, TextRange(pos + inserted.length))
                                     } else {
                                         applyInlineWrap("$$finalLatex$", "", "")
                                     }
@@ -2229,6 +2663,49 @@ fun TyporaEditorScreen(
         )
     }
 
+    if (showSyncSettingsDialog) {
+        val nbName = notebooks.find { it.id == currentNotebookId }?.name ?: "默认分册"
+        val liveNote = noteMeta.copy(notebookId = currentNotebookId)
+        val resolution = WebDavSyncManager.resolveEffectiveSync(liveNote, notebooks, webDavConfigs)
+        NoteSyncSettingsDialog(
+            noteTitle = title,
+            notebookName = nbName,
+            resolution = resolution,
+            configs = webDavConfigs,
+            onSelectConfig = { cfgId ->
+                onUpdateNoteWebDavConfig(noteMeta.id, cfgId)
+                showInsertToast(if (cfgId == null) "已关闭笔记同步" else "已更新笔记同步设置")
+            },
+            onOpenWebDavSettings = onOpenWebDavSettings,
+            onDismiss = { showSyncSettingsDialog = false }
+        )
+    }
+
+    if (showManualSyncTargetDialog) {
+        ManualSyncTargetDialog(
+            noteTitle = title,
+            configs = webDavConfigs,
+            onConfirmUpload = { cfgId, setAsDefault ->
+                scope.launch {
+                    val draftTitle = title
+                    val draftMd = currentSerializedMarkdown()
+                    showInsertToast("正在上传至 WebDAV…")
+                    val res = syncManager.syncNoteNow(
+                        noteId = noteMeta.id,
+                        overrideConfigId = cfgId,
+                        setAsNoteDefault = setAsDefault,
+                        isManual = true,
+                        overrideTitle = draftTitle,
+                        overrideBodyMarkdown = draftMd
+                    )
+                    showInsertToast(res.message)
+                }
+            },
+            onOpenWebDavSettings = onOpenWebDavSettings,
+            onDismiss = { showManualSyncTargetDialog = false }
+        )
+    }
+
     if (showDeleteConfirm) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
@@ -2244,6 +2721,181 @@ fun TyporaEditorScreen(
                 TextButton(onClick = { showDeleteConfirm = false }) { Text("取消") }
             }
         )
+    }
+}
+
+@Composable
+private fun EditorSearchPopup(
+    visible: Boolean,
+    isEditMode: Boolean,
+    query: String,
+    replaceText: String,
+    caseSensitive: Boolean,
+    useRegex: Boolean,
+    matchCount: Int,
+    activeMatchIndex: Int,
+    regexError: String?,
+    onQueryChange: (String) -> Unit,
+    onReplaceTextChange: (String) -> Unit,
+    onToggleCaseSensitive: () -> Unit,
+    onToggleUseRegex: () -> Unit,
+    onPrevMatch: () -> Unit,
+    onNextMatch: () -> Unit,
+    onReplaceCurrent: () -> Unit,
+    onReplaceAll: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    if (visible) {
+        BackHandler { onDismiss() }
+    }
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(visible) {
+        if (visible) {
+            try {
+                focusRequester.requestFocus()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    AnimatedVisibility(
+        visible = visible,
+        enter = slideInVertically(initialOffsetY = { -it }, animationSpec = MistMotion.smoothSpring()) + fadeIn(),
+        exit = slideOutVertically(targetOffsetY = { -it }, animationSpec = MistMotion.gentleNoBounceSpring()) + fadeOut(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .zIndex(50f)
+            .statusBarsPadding()
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.97f),
+            shadowElevation = 10.dp,
+            tonalElevation = 4.dp,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.48f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = onQueryChange,
+                        placeholder = { Text(if (useRegex) "输入正则表达式…" else "页内搜索…", fontSize = 14.sp) },
+                        leadingIcon = { Icon(MistIcons.Search, null, modifier = Modifier.size(18.dp)) },
+                        trailingIcon = {
+                            if (query.isNotEmpty()) {
+                                IconButton(onClick = { onQueryChange("") }, modifier = Modifier.size(28.dp)) {
+                                    Icon(MistIcons.Close, contentDescription = "清空", modifier = Modifier.size(15.dp))
+                                }
+                            }
+                        },
+                        isError = regexError != null,
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                            focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLowest
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .focusRequester(focusRequester)
+                    )
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(34.dp)) {
+                        Icon(MistIcons.Close, contentDescription = "关闭搜索", modifier = Modifier.size(19.dp))
+                    }
+                }
+
+                // Case-Sensitive (Aa), Regex (.*), Match Counter, and Prev/Next Navigation
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    FilterChip(
+                        selected = caseSensitive,
+                        onClick = onToggleCaseSensitive,
+                        label = { Text("Aa 大小写", fontSize = 11.5.sp, maxLines = 1, softWrap = false) }
+                    )
+                    FilterChip(
+                        selected = useRegex,
+                        onClick = onToggleUseRegex,
+                        label = { Text(".* 正则", fontSize = 11.5.sp, maxLines = 1, softWrap = false) }
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        text = when {
+                            query.isEmpty() -> ""
+                            regexError != null -> "正则错误"
+                            matchCount == 0 -> "0/0"
+                            else -> "${(activeMatchIndex.coerceIn(0, matchCount - 1)) + 1}/$matchCount"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (regexError != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                    )
+                    IconButton(
+                        enabled = matchCount > 0,
+                        onClick = onPrevMatch,
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(MistIcons.ArrowUp, contentDescription = "上一个匹配", modifier = Modifier.size(17.dp))
+                    }
+                    IconButton(
+                        enabled = matchCount > 0,
+                        onClick = onNextMatch,
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(MistIcons.ArrowDown, contentDescription = "下一个匹配", modifier = Modifier.size(17.dp))
+                    }
+                }
+
+                if (regexError != null) {
+                    Text(
+                        text = regexError,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+
+                if (isEditMode) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = replaceText,
+                            onValueChange = onReplaceTextChange,
+                            placeholder = { Text("替换为…", fontSize = 14.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                                focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLowest
+                            ),
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            enabled = matchCount > 0 && regexError == null,
+                            onClick = onReplaceCurrent
+                        ) {
+                            Text("替换", fontSize = 12.5.sp)
+                        }
+                        TextButton(
+                            enabled = query.isNotEmpty() && regexError == null,
+                            onClick = onReplaceAll
+                        ) {
+                            Text("全部", fontSize = 12.5.sp)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2316,7 +2968,7 @@ private fun RenderTyporaBlockItem(
                     focusRequestNonce = focusRequestNonce,
                     callbacks = callbacks
                 )
-                if (block.level <= 2) {
+                if (block.level == 1) {
                     HorizontalDivider(
                         modifier = Modifier.padding(top = 6.dp),
                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
@@ -3206,7 +3858,21 @@ private fun EditableTyporaRichLine(
         BasicTextField(
             value = tfv,
             onValueChange = { updated ->
+                val prevText = tfv.text
                 val newText = updated.text
+
+                // Real-Time Render Mode Paste: parse pasted Markdown as if pasted in Markdown Source Mode!
+                // Note: Do NOT gate on `updated.composition == null`, because Android IMEs frequently attach
+                // a composing span when pasting from clipboard!
+                if (newText != prevText && isFocused) {
+                    val handledAsPaste = callbacks.onTryPaste(blockId, prevText, newText)
+                    if (handledAsPaste) {
+                        enterConsumedInCycle = true
+                        tfv = TextFieldValue(prevText, TextRange(0))
+                        return@BasicTextField
+                    }
+                }
+
                 if (newText.contains('\n')) {
                     if (!enterConsumedInCycle && isFocused) {
                         enterConsumedInCycle = true
@@ -3222,7 +3888,7 @@ private fun EditableTyporaRichLine(
                     return@BasicTextField
                 }
 
-                val wasEmpty = tfv.text.isEmpty()
+                val wasEmpty = prevText.isEmpty()
                 tfv = updated
                 callbacks.onTextFieldValueChanged(blockId, updated)
                 if (wasEmpty && updated.text.isEmpty()) {

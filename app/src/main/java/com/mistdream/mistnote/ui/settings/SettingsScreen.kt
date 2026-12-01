@@ -1,5 +1,6 @@
 package com.mistdream.mistnote.ui.settings
 
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.activity.compose.BackHandler
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -27,6 +29,10 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -51,6 +57,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,16 +67,22 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mistdream.mistnote.data.AppThemeMode
 import com.mistdream.mistnote.data.NoteTag
+import com.mistdream.mistnote.data.ReleaseInfo
+import com.mistdream.mistnote.data.UpdateCheckResult
+import com.mistdream.mistnote.data.UpdateChecker
+import com.mistdream.mistnote.data.WebDavConfig
 import com.mistdream.mistnote.ui.components.rememberLiveImagePickerLauncher
 import com.mistdream.mistnote.ui.icons.MistIcons
 import com.mistdream.mistnote.ui.theme.MistMotion
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.roundToInt
@@ -85,6 +98,7 @@ fun SettingsScreen(
     backgroundMaskAlpha: Float,
     autoContinueListOnEnter: Boolean,
     globalTags: List<NoteTag>,
+    webDavConfigs: List<WebDavConfig>,
     lockedRefreshHz: Int,
     onUpdateTheme: (AppThemeMode, Boolean) -> Unit,
     onUpdateCustomThemeColor: (Long?) -> Unit,
@@ -93,10 +107,38 @@ fun SettingsScreen(
     onUpdateMaskAlpha: (Float) -> Unit,
     onUpdateAutoContinueList: (Boolean) -> Unit,
     onOpenTagManagement: () -> Unit,
+    onOpenWebDavSettings: () -> Unit,
     onNavigateBack: () -> Unit
 ) {
     BackHandler { onNavigateBack() }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+
+    val appVersionName = remember(context) {
+        try {
+            val info = context.packageManager.getPackageInfo(context.packageName, 0)
+            info.versionName ?: "1.1.0"
+        } catch (_: Exception) {
+            "1.1.0"
+        }
+    }
+    var checkingUpdate by remember { mutableStateOf(false) }
+    var updateStatusText by remember { mutableStateOf<String?>(null) }
+    var updateStatusIsError by remember { mutableStateOf(false) }
+    var availableRelease by remember { mutableStateOf<ReleaseInfo?>(null) }
+
+    fun openExternalUrl(url: String) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        } catch (_: Exception) {
+            updateStatusText = "无法打开系统浏览器"
+            updateStatusIsError = true
+        }
+    }
 
     val launchBgPicker = rememberLiveImagePickerLauncher { uri ->
         onRequestCropGlobalBackground(uri)
@@ -329,7 +371,54 @@ fun SettingsScreen(
                 }
             }
 
-            // 4. Global Tag Library Management Entry
+            // 4. WebDAV Cloud Sync Management Entry
+            item {
+                val enabledCount = webDavConfigs.count { it.enabled }
+                Surface(
+                    onClick = onOpenWebDavSettings,
+                    shape = RoundedCornerShape(22.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.90f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 18.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier.size(44.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    MistIcons.Cloud,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("WebDAV 云同步", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = if (webDavConfigs.isEmpty()) {
+                                    "支持坚果云/Nextcloud 多账号增量同步与附件去重"
+                                } else {
+                                    "已配置 ${webDavConfigs.size} 个账号（已启用 $enabledCount 个）· 点击管理"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(MistIcons.ArrowForward, contentDescription = "进入 WebDAV 管理", modifier = Modifier.size(20.dp))
+                    }
+                }
+            }
+
+            // 5. Global Tag Library Management Entry
             item {
                 Surface(
                     onClick = onOpenTagManagement,
@@ -371,7 +460,7 @@ fun SettingsScreen(
                 }
             }
 
-            // 4. High Refresh Rate & LTPO Guard Status Card
+            // 6. High Refresh Rate & LTPO Guard Status Card
             item {
                 SettingsGroupCard(title = "高帧率与 LTPO 策略", icon = MistIcons.Settings) {
                     Text(
@@ -386,6 +475,87 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+            }
+
+            // 7. About & Version Update Checker Card
+            item {
+                SettingsGroupCard(title = "关于 MistNote 与版本更新", icon = MistIcons.Info) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "当前版本：v$appVersionName",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = "检查 GitHub Releases 获取最新版本与更新说明",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(
+                            enabled = !checkingUpdate,
+                            shape = CircleShape,
+                            onClick = {
+                                checkingUpdate = true
+                                updateStatusText = null
+                                updateStatusIsError = false
+                                scope.launch {
+                                    when (val res = UpdateChecker.checkLatestRelease(appVersionName)) {
+                                        is UpdateCheckResult.UpdateAvailable -> {
+                                            availableRelease = res.release
+                                            updateStatusText = "发现新版本 ${res.release.tagName}"
+                                            updateStatusIsError = false
+                                        }
+                                        is UpdateCheckResult.UpToDate -> {
+                                            updateStatusText = "当前已是最新版本 (${res.latestTag})"
+                                            updateStatusIsError = false
+                                        }
+                                        is UpdateCheckResult.Error -> {
+                                            updateStatusText = res.message
+                                            updateStatusIsError = true
+                                        }
+                                    }
+                                    checkingUpdate = false
+                                }
+                            }
+                        ) {
+                            if (checkingUpdate) {
+                                CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(6.dp))
+                                Text("检查中…")
+                            } else {
+                                Icon(MistIcons.Sync, null, modifier = Modifier.size(17.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("检查最新版本")
+                            }
+                        }
+
+                        TextButton(onClick = { openExternalUrl(UpdateChecker.RELEASES_PAGE_URL) }) {
+                            Text("查看发布页")
+                        }
+                    }
+
+                    updateStatusText?.let { msg ->
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (updateStatusIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                        )
+                    }
                 }
             }
         }
@@ -413,6 +583,62 @@ fun SettingsScreen(
                 )
             }
         }
+    }
+
+    availableRelease?.let { rel ->
+        AlertDialog(
+            onDismissRequest = { availableRelease = null },
+            title = { Text("发现新版本 ${rel.tagName}") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "当前版本：v$appVersionName → 最新版本：${rel.tagName}",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    if (rel.releaseNotes.isNotBlank()) {
+                        Text(
+                            text = rel.releaseNotes,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        Text(
+                            text = "点击下方按钮前往 GitHub Release 页面下载更新安装包。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val targetUrl = rel.apkDownloadUrl ?: rel.htmlUrl
+                    availableRelease = null
+                    openExternalUrl(targetUrl)
+                }) {
+                    Text("前往下载更新")
+                }
+            },
+            dismissButton = {
+                Row {
+                    if (rel.apkDownloadUrl != null) {
+                        TextButton(onClick = {
+                            val pageUrl = rel.htmlUrl
+                            availableRelease = null
+                            openExternalUrl(pageUrl)
+                        }) { Text("发布详情") }
+                    }
+                    TextButton(onClick = { availableRelease = null }) { Text("稍后") }
+                }
+            }
+        )
     }
 }
 

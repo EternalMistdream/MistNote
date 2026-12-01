@@ -50,7 +50,16 @@ class WorkspaceStateHolder(
         commitAndPersist { cur ->
             val exists = cur.notebooks.any { it.id == stamped.id }
             val updatedList = if (exists) {
-                cur.notebooks.map { if (it.id == stamped.id) stamped.copy(sortOrder = it.sortOrder) else it }
+                cur.notebooks.map {
+                    if (it.id == stamped.id) {
+                        stamped.copy(
+                            sortOrder = it.sortOrder,
+                            webDavConfigId = it.webDavConfigId
+                        )
+                    } else {
+                        it
+                    }
+                }
             } else {
                 val sortedExisting = cur.notebooks.sortedBy { it.sortOrder }
                 val insertIdx = if (stamped.isPinned) {
@@ -292,5 +301,154 @@ class WorkspaceStateHolder(
         commitAndPersist { cur ->
             cur.copy(autoContinueListOnEnter = enabled)
         }
+    }
+
+    fun recordNoteOpened(noteId: String) {
+        val now = System.currentTimeMillis()
+        commitAndPersist { cur ->
+            cur.copy(
+                notes = cur.notes.map { n ->
+                    if (n.id == noteId) n.copy(lastOpenedAt = now) else n
+                }
+            )
+        }
+    }
+
+    fun updateNoteSortOrder(order: NoteSortOrder) {
+        commitAndPersist { cur ->
+            cur.copy(noteSortOrder = order)
+        }
+    }
+
+    // --- WebDAV Account & Hierarchical Sync Configuration ---
+
+    fun upsertWebDavConfig(config: WebDavConfig) {
+        commitAndPersist { cur ->
+            val exists = cur.webDavConfigs.any { it.id == config.id }
+            val updated = if (exists) {
+                cur.webDavConfigs.map { if (it.id == config.id) config else it }
+            } else {
+                cur.webDavConfigs + config
+            }
+            cur.copy(webDavConfigs = updated)
+        }
+    }
+
+    fun deleteWebDavConfig(configId: String) {
+        commitAndPersist { cur ->
+            cur.copy(
+                webDavConfigs = cur.webDavConfigs.filterNot { it.id == configId },
+                notebooks = cur.notebooks.map { nb ->
+                    if (nb.webDavConfigId == configId) nb.copy(webDavConfigId = null) else nb
+                },
+                notes = cur.notes.map { n ->
+                    var next = n
+                    if (next.webDavConfigId == configId) next = next.copy(webDavConfigId = null)
+                    if (next.lastSyncedConfigId == configId) {
+                        next = next.copy(
+                            lastSyncedConfigId = null,
+                            lastSyncedHash = null,
+                            lastSyncedEtag = null,
+                            lastSyncedRemotePath = null,
+                            lastSyncedAt = null
+                        )
+                    }
+                    next
+                }
+            )
+        }
+    }
+
+    fun updateWebDavSettings(settings: WebDavGlobalSettings) {
+        commitAndPersist { cur ->
+            cur.copy(
+                webDavSettings = settings.copy(
+                    maxAttachmentSizeMb = settings.maxAttachmentSizeMb.coerceIn(0, 500)
+                )
+            )
+        }
+    }
+
+    /**
+     * Sets or clears a Notebook's WebDAV sync target.
+     * IMPORTANT: Never touches or clears child notes' independent `webDavConfigId`!
+     */
+    fun updateNotebookWebDavConfig(notebookId: String, configId: String?) {
+        commitAndPersist { cur ->
+            cur.copy(
+                notebooks = cur.notebooks.map { nb ->
+                    if (nb.id == notebookId) nb.copy(webDavConfigId = configId) else nb
+                }
+            )
+        }
+    }
+
+    /**
+     * Sets or clears a Note's independent WebDAV sync target.
+     */
+    fun updateNoteWebDavConfig(noteId: String, configId: String?) {
+        commitAndPersist { cur ->
+            cur.copy(
+                notes = cur.notes.map { n ->
+                    if (n.id == noteId) n.copy(webDavConfigId = configId) else n
+                }
+            )
+        }
+    }
+
+    fun updateNoteSyncMetadata(
+        noteId: String,
+        configId: String?,
+        contentHash: String?,
+        etag: String?,
+        remotePath: String?,
+        syncedAt: Long?,
+        cloudMissing: Boolean = false
+    ) {
+        commitAndPersist { cur ->
+            cur.copy(
+                notes = cur.notes.map { n ->
+                    if (n.id == noteId) {
+                        n.copy(
+                            lastSyncedConfigId = configId,
+                            lastSyncedHash = contentHash,
+                            lastSyncedEtag = etag,
+                            lastSyncedRemotePath = remotePath,
+                            lastSyncedAt = syncedAt,
+                            cloudMissingOnLastSync = cloudMissing
+                        )
+                    } else {
+                        n
+                    }
+                }
+            )
+        }
+    }
+
+    fun markNoteCloudMissing(noteId: String, missing: Boolean) {
+        commitAndPersist { cur ->
+            cur.copy(
+                notes = cur.notes.map { n ->
+                    if (n.id == noteId) n.copy(cloudMissingOnLastSync = missing) else n
+                }
+            )
+        }
+    }
+
+    fun importDownloadedNote(
+        rawMarkdown: String,
+        fallbackTitle: String,
+        targetNotebookId: String
+    ): NoteDocument {
+        val (newMeta, body) = repository.importNoteFromRawMarkdown(rawMarkdown, fallbackTitle, targetNotebookId)
+        commitAndPersist { cur ->
+            cur.copy(
+                notes = listOf(newMeta) + cur.notes,
+                notebooks = cur.notebooks.map {
+                    if (it.id == targetNotebookId) it.copy(updatedAt = System.currentTimeMillis()) else it
+                }
+            )
+        }
+        return NoteDocument(newMeta, body)
     }
 }
