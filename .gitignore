@@ -21,3 +21,6 @@
 *.aab
 *.jks
 *.keystore
+/promo_video/
+*.mp4
+*.wav
