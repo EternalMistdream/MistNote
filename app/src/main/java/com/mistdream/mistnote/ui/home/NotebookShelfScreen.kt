@@ -164,7 +164,6 @@ fun NotebookShelfScreen(
     hasGlobalBackground: Boolean,
     repository: MistNoteRepository,
     syncManager: WebDavSyncManager,
-    onShelfScrollOrSheetActive: (Boolean) -> Unit,
     onSelectNotebook: (String?) -> Unit,
     onUpdateNoteSortOrder: (NoteSortOrder) -> Unit,
     onCreateNote: (targetNotebookId: String) -> Unit,
@@ -244,21 +243,6 @@ fun NotebookShelfScreen(
                 }
             }.toSet()
         }
-    }
-
-    LaunchedEffect(
-        listState.isScrollInProgress,
-        shelfRowState.isScrollInProgress,
-        editingNotebook != null,
-        creatingNotebook,
-        showReorderDrawer,
-        tagEditingNoteId != null,
-        showSearch
-    ) {
-        onShelfScrollOrSheetActive(
-            listState.isScrollInProgress || shelfRowState.isScrollInProgress ||
-                editingNotebook != null || creatingNotebook || showReorderDrawer || tagEditingNoteId != null || showSearch
-        )
     }
 
     val targetNbIdForNew = selectedNotebookId ?: notebooks.firstOrNull()?.id ?: "nb_default"

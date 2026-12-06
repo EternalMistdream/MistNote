@@ -165,7 +165,9 @@ object LatexCodec {
         "ldots" to ("…" to SymKind.SYMBOL),
         "cdots" to ("⋯" to SymKind.SYMBOL),
         "vdots" to ("⋮" to SymKind.SYMBOL),
-        "ddots" to ("⋱" to SymKind.SYMBOL)
+        "vdot" to ("⋮" to SymKind.SYMBOL),
+        "ddots" to ("⋱" to SymKind.SYMBOL),
+        "iddots" to ("⋰" to SymKind.SYMBOL)
     )
 
     private val knownFunctions = setOf(
@@ -273,6 +275,8 @@ object LatexCodec {
                 AccentKind.HAT -> "\\hat"
                 AccentKind.TILDE -> "\\tilde"
                 AccentKind.DOT -> "\\dot"
+                AccentKind.DDOT -> "\\ddot"
+                AccentKind.DDDOT -> "\\dddot"
             }
             "$cmd{${toLatex(node.base)}}"
         }
@@ -673,12 +677,14 @@ object LatexCodec {
                     val bodyAtom = parseAtomWithOptionalScripts()
                     MathNode.Limit(varSlot, targetSlot, MathSlot(nodes = listOfNotNull(bodyAtom)))
                 }
-                "vec", "overrightarrow", "overline", "bar", "hat", "widehat", "tilde", "widetilde", "dot" -> {
+                "vec", "overrightarrow", "overline", "bar", "hat", "widehat", "tilde", "widetilde", "dot", "ddot", "dddot" -> {
                     val kind = when (cmd) {
                         "vec", "overrightarrow" -> AccentKind.VEC
                         "overline", "bar" -> AccentKind.BAR
                         "hat", "widehat" -> AccentKind.HAT
                         "tilde", "widetilde" -> AccentKind.TILDE
+                        "ddot" -> AccentKind.DDOT
+                        "dddot" -> AccentKind.DDDOT
                         else -> AccentKind.DOT
                     }
                     MathNode.Accent(kind, readBraceOrSingleSlot())

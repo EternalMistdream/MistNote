@@ -67,6 +67,7 @@ class MistNoteRepository(
             val maskAlpha = root.optDouble("backgroundMaskAlpha", 0.80).toFloat().coerceIn(0.30f, 0.96f)
             val autoContinueList = root.optBoolean("autoContinueListOnEnter", true)
             val noteSortOrder = NoteSortOrder.fromName(root.optString("noteSortOrder", NoteSortOrder.UPDATED_DESC.name))
+            val suppressStartupUpdatePrompt = root.optBoolean("suppressStartupUpdatePrompt", false)
 
             val webDavSettingsObj = root.optJSONObject("webDavSettings")
             val webDavSettings = if (webDavSettingsObj != null) {
@@ -270,7 +271,8 @@ class MistNoteRepository(
                     autoContinueListOnEnter = autoContinueList,
                     noteSortOrder = noteSortOrder,
                     webDavConfigs = webDavConfigs,
-                    webDavSettings = webDavSettings
+                    webDavSettings = webDavSettings,
+                    suppressStartupUpdatePrompt = suppressStartupUpdatePrompt
                 )
             }
         } catch (_: Exception) {
@@ -299,6 +301,7 @@ class MistNoteRepository(
         root.put("backgroundMaskAlpha", state.backgroundMaskAlpha.toDouble())
         root.put("autoContinueListOnEnter", state.autoContinueListOnEnter)
         root.put("noteSortOrder", state.noteSortOrder.name)
+        root.put("suppressStartupUpdatePrompt", state.suppressStartupUpdatePrompt)
 
         val wdSettingsObj = JSONObject().apply {
             put("wifiOnly", state.webDavSettings.wifiOnly)

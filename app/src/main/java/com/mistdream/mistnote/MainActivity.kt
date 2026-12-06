@@ -1,6 +1,8 @@
 package com.mistdream.mistnote
 
+import android.content.Intent
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -22,9 +24,9 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -33,18 +35,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import com.mistdream.mistnote.data.CropTargetCategory
 import com.mistdream.mistnote.data.MistNoteRepository
 import com.mistdream.mistnote.data.NoteDocument
+import com.mistdream.mistnote.data.ReleaseInfo
+import com.mistdream.mistnote.data.UpdateCheckResult
+import com.mistdream.mistnote.data.UpdateChecker
 import com.mistdream.mistnote.data.WorkspaceStateHolder
 import com.mistdream.mistnote.data.webdav.WebDavSyncManager
 import com.mistdream.mistnote.ui.components.PendingCropRequest
 import com.mistdream.mistnote.ui.components.UniversalImageCropperOverlay
+import com.mistdream.mistnote.ui.components.VersionUpdateDialog
 import com.mistdream.mistnote.ui.editor.ConflictMergeScreen
 import com.mistdream.mistnote.ui.editor.TyporaEditorScreen
 import com.mistdream.mistnote.ui.home.NotebookShelfScreen
-import com.mistdream.mistnote.ui.perf.HighRefreshRateController
-import com.mistdream.mistnote.ui.perf.LtpoFrameRateGuard
 import com.mistdream.mistnote.ui.settings.SettingsScreen
 import com.mistdream.mistnote.ui.settings.TagManagementScreen
 import com.mistdream.mistnote.ui.settings.WebDavSettingsScreen
@@ -66,14 +71,12 @@ private sealed interface AppRoute {
 
 class MainActivity : ComponentActivity() {
 
-    private var lockedHz by mutableIntStateOf(120)
     private lateinit var stateHolder: WorkspaceStateHolder
     private lateinit var syncManager: WebDavSyncManager
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        lockedHz = HighRefreshRateController.lockWindowHighRefreshRate(this)
         val repository = MistNoteRepository(applicationContext)
         stateHolder = WorkspaceStateHolder(repository)
         syncManager = WebDavSyncManager(applicationContext, stateHolder)
@@ -86,8 +89,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             MistNoteRoot(
                 stateHolder = stateHolder,
-                syncManager = syncManager,
-                lockedRefreshHz = lockedHz
+                syncManager = syncManager
             )
         }
     }
@@ -98,30 +100,39 @@ class MainActivity : ComponentActivity() {
             syncManager.flushPendingAutoSyncs()
         }
     }
-
-    override fun onWindowFocusChanged(hasFocus: Boolean) {
-        super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) {
-            // Re-assert 120Hz display mode whenever returning from system photo picker / camera intents
-            lockedHz = HighRefreshRateController.lockWindowHighRefreshRate(this)
-        }
-    }
 }
 
 @Composable
 private fun MistNoteRoot(
     stateHolder: WorkspaceStateHolder,
-    syncManager: WebDavSyncManager,
-    lockedRefreshHz: Int
+    syncManager: WebDavSyncManager
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     val uiState by stateHolder.uiState.collectAsState()
-    val isSaving by stateHolder.isSaving.collectAsState()
 
     var selectedNotebookId by remember { mutableStateOf<String?>(null) }
     var currentRoute by remember { mutableStateOf<AppRoute>(AppRoute.Shelf) }
     var pendingCropRequest by remember { mutableStateOf<PendingCropRequest?>(null) }
-    var screenActivityBusy by remember { mutableStateOf(false) }
+    var startupUpdateRelease by remember { mutableStateOf<ReleaseInfo?>(null) }
+
+    val appVersionName = remember(context) {
+        try {
+            val info = context.packageManager.getPackageInfo(context.packageName, 0)
+            info.versionName ?: "1.1.1"
+        } catch (_: Exception) {
+            "1.1.1"
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (!stateHolder.uiState.value.suppressStartupUpdatePrompt) {
+            val res = UpdateChecker.checkLatestRelease(appVersionName)
+            if (res is UpdateCheckResult.UpdateAvailable) {
+                startupUpdateRelease = res.release
+            }
+        }
+    }
 
     val bgBitmap by produceState<android.graphics.Bitmap?>(
         initialValue = null,
@@ -153,9 +164,6 @@ private fun MistNoteRoot(
         customThemeColorArgb = uiState.customThemeColorArgb
     ) {
         CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onBackground) {
-        LtpoFrameRateGuard(
-            externalBusySignal = isSaving || screenActivityBusy || pendingCropRequest != null
-        ) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -229,7 +237,6 @@ private fun MistNoteRoot(
                                 hasGlobalBackground = bgBitmap != null,
                                 repository = stateHolder.repository,
                                 syncManager = syncManager,
-                                onShelfScrollOrSheetActive = { screenActivityBusy = it },
                                 onSelectNotebook = { selectedNotebookId = it },
                                 onUpdateNoteSortOrder = { order -> stateHolder.updateNoteSortOrder(order) },
                                 onCreateNote = { targetNbId ->
@@ -331,7 +338,6 @@ private fun MistNoteRoot(
                                 autoContinueListOnEnter = uiState.autoContinueListOnEnter,
                                 repository = stateHolder.repository,
                                 syncManager = syncManager,
-                                onEditorActivityStateChange = { screenActivityBusy = it },
                                 onRequestCropInlineImage = { srcUri, onReady, onCleanup ->
                                     pendingCropRequest = PendingCropRequest(
                                         sourceUri = srcUri,
@@ -346,11 +352,9 @@ private fun MistNoteRoot(
                                 },
                                 onRecordTagUsed = { tagId -> stateHolder.recordTagUsed(tagId) },
                                 onOpenConflictMerge = { noteId ->
-                                    screenActivityBusy = false
                                     currentRoute = AppRoute.ConflictMerge(noteId = noteId, returnToNoteId = noteId)
                                 },
                                 onOpenWebDavSettings = {
-                                    screenActivityBusy = false
                                     currentRoute = AppRoute.WebDavSettings
                                 },
                                 onCommitSaveSnapshot = { snapshot ->
@@ -371,7 +375,6 @@ private fun MistNoteRoot(
                                     currentRoute = AppRoute.Shelf
                                 },
                                 onExitReadModeToShelf = {
-                                    screenActivityBusy = false
                                     syncManager.flushPendingAutoSyncs()
                                     currentRoute = AppRoute.Shelf
                                 }
@@ -425,7 +428,7 @@ private fun MistNoteRoot(
                                 autoContinueListOnEnter = uiState.autoContinueListOnEnter,
                                 globalTags = uiState.globalTags,
                                 webDavConfigs = uiState.webDavConfigs,
-                                lockedRefreshHz = lockedRefreshHz,
+                                suppressStartupUpdatePrompt = uiState.suppressStartupUpdatePrompt,
                                 onUpdateTheme = { mode, dyn -> stateHolder.updateTheme(mode, dyn) },
                                 onUpdateCustomThemeColor = { color -> stateHolder.updateCustomThemeColor(color) },
                                 onRequestCropGlobalBackground = { srcUri ->
@@ -438,6 +441,7 @@ private fun MistNoteRoot(
                                 onClearGlobalBackground = { stateHolder.updateGlobalBackground(null) },
                                 onUpdateMaskAlpha = { alpha -> stateHolder.updateBackgroundMaskAlpha(alpha) },
                                 onUpdateAutoContinueList = { enabled -> stateHolder.updateAutoContinueListOnEnter(enabled) },
+                                onUpdateSuppressStartupUpdatePrompt = { suppress -> stateHolder.updateSuppressStartupUpdatePrompt(suppress) },
                                 onOpenTagManagement = { currentRoute = AppRoute.TagManagement },
                                 onOpenWebDavSettings = { currentRoute = AppRoute.WebDavSettings },
                                 onNavigateBack = { currentRoute = AppRoute.Shelf }
@@ -477,8 +481,30 @@ private fun MistNoteRoot(
                     repository = stateHolder.repository,
                     onDismiss = { pendingCropRequest = null }
                 )
+
+                startupUpdateRelease?.let { rel ->
+                    VersionUpdateDialog(
+                        release = rel,
+                        currentVersion = appVersionName,
+                        showDontPromptAgainOption = true,
+                        onDismiss = { suppress ->
+                            if (suppress) {
+                                stateHolder.updateSuppressStartupUpdatePrompt(true)
+                            }
+                            startupUpdateRelease = null
+                        },
+                        onOpenUrl = { url ->
+                            try {
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                context.startActivity(intent)
+                            } catch (_: Exception) {
+                            }
+                        }
+                    )
+                }
             }
-        }
         }
     }
 }

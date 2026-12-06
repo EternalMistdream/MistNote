@@ -321,6 +321,12 @@ class WorkspaceStateHolder(
         }
     }
 
+    fun updateSuppressStartupUpdatePrompt(suppress: Boolean) {
+        commitAndPersist { cur ->
+            cur.copy(suppressStartupUpdatePrompt = suppress)
+        }
+    }
+
     // --- WebDAV Account & Hierarchical Sync Configuration ---
 
     fun upsertWebDavConfig(config: WebDavConfig) {

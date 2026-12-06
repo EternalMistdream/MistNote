@@ -44,7 +44,8 @@ data class SlotHitTarget(
     val slotId: String,
     val depth: Int,
     val bounds: Rect,
-    val boundaryXs: List<Float>
+    val boundaryXs: List<Float>,
+    val isEmptyPlaceholder: Boolean = false
 )
 
 private val vectorArrowSymbols = setOf(
@@ -52,6 +53,62 @@ private val vectorArrowSymbols = setOf(
     "→", "⟶", "←", "⟵", "↔", "⟷",
     "↦", "⟼", "⇌"
 )
+
+private val vectorDotSymbols = setOf(
+    "·", "⋯", "…", "⋮", "⋱", "⋰"
+)
+
+private fun distanceToRectSquared(rect: Rect, p: Offset): Float {
+    val cx = p.x.coerceIn(rect.left, rect.right)
+    val cy = p.y.coerceIn(rect.top, rect.bottom)
+    val dx = p.x - cx
+    val dy = p.y - cy
+    return dx * dx + dy * dy
+}
+
+internal fun resolveTapCursor(hitTargets: List<SlotHitTarget>, tapOffset: Offset): MathCursor? {
+    if (hitTargets.isEmpty()) return null
+
+    val strictInner = hitTargets.filter { it.depth > 0 && it.bounds.contains(tapOffset) }
+    val matching = if (strictInner.isNotEmpty()) {
+        strictInner.minWithOrNull(
+            compareByDescending<SlotHitTarget> { it.depth }
+                .thenBy { if (it.isEmptyPlaceholder) 0 else 1 }
+                .thenBy { it.bounds.width * it.bounds.height }
+                .thenBy { (it.bounds.center - tapOffset).getDistanceSquared() }
+        )
+    } else {
+        val nearInner = hitTargets.filter { it.depth > 0 && it.bounds.inflate(10f).contains(tapOffset) }
+        if (nearInner.isNotEmpty()) {
+            nearInner.minWithOrNull(
+                compareBy<SlotHitTarget> { distanceToRectSquared(it.bounds, tapOffset) }
+                    .thenByDescending { it.depth }
+                    .thenBy { if (it.isEmptyPlaceholder) 0 else 1 }
+            )
+        } else {
+            val nearAll = hitTargets.filter { it.bounds.inflate(10f).contains(tapOffset) }
+            if (nearAll.isNotEmpty()) {
+                nearAll.minWithOrNull(
+                    compareByDescending<SlotHitTarget> { it.depth }
+                        .thenBy { distanceToRectSquared(it.bounds, tapOffset) }
+                )
+            } else {
+                hitTargets.minByOrNull { distanceToRectSquared(it.bounds, tapOffset) }
+            }
+        }
+    } ?: return null
+
+    var bestIdx = 0
+    var bestDist = Float.MAX_VALUE
+    matching.boundaryXs.forEachIndexed { idx, bx ->
+        val dist = abs(tapOffset.x - bx)
+        if (dist < bestDist) {
+            bestDist = dist
+            bestIdx = idx
+        }
+    }
+    return MathCursor(matching.slotId, bestIdx)
+}
 
 private sealed class PlacedItem {
     abstract val width: Float
@@ -83,6 +140,14 @@ private sealed class PlacedItem {
     ) : PlacedItem()
 
     data class VectorArrowGlyph(
+        val symbol: String,
+        val fontPx: Float,
+        override val width: Float,
+        override val ascent: Float,
+        override val descent: Float
+    ) : PlacedItem()
+
+    data class VectorDotsGlyph(
         val symbol: String,
         val fontPx: Float,
         override val width: Float,
@@ -274,9 +339,9 @@ private class MathTypesetter(
     private val interactive: Boolean
 ) {
     fun layoutRoot(root: MathSlot, baseFontPx: Float): PlacedItem.SlotBox =
-        layoutSlot(root, baseFontPx, depth = 0)
+        layoutSlot(root, baseFontPx, nestingDepth = 0, scaleDepth = 0)
 
-    private fun scaleForDepth(basePx: Float, depth: Int): Float = when (depth) {
+    private fun scaleForDepth(basePx: Float, scaleDepth: Int): Float = when (scaleDepth) {
         0 -> basePx
         1 -> basePx * 0.74f
         else -> basePx * 0.60f
@@ -307,14 +372,19 @@ private class MathTypesetter(
         )
     }
 
-    private fun layoutSlot(slot: MathSlot, fontPx: Float, depth: Int): PlacedItem.SlotBox {
+    private fun layoutSlot(
+        slot: MathSlot,
+        fontPx: Float,
+        nestingDepth: Int,
+        scaleDepth: Int
+    ): PlacedItem.SlotBox {
         if (slot.nodes.isEmpty()) {
             val boxW = fontPx * if (interactive) 0.76f else 0.52f
             val asc = fontPx * 0.72f
             val desc = fontPx * 0.20f
             return PlacedItem.SlotBox(
                 slot = slot,
-                depth = depth,
+                depth = nestingDepth,
                 fontPx = fontPx,
                 children = emptyList(),
                 width = boxW,
@@ -333,7 +403,7 @@ private class MathTypesetter(
             val leftPad = if (idx > 0) spacingBefore(node, fontPx) else 0f
             val rightPad = if (idx < slot.nodes.lastIndex) spacingAfter(node, fontPx) else 0f
             cursorX += leftPad
-            val item = layoutNode(node, fontPx, depth)
+            val item = layoutNode(node, fontPx, nestingDepth, scaleDepth)
             placedChildren.add(PlacedItem.PlacedChild(cursorX, item))
             cursorX += item.width + rightPad
             maxAsc = max(maxAsc, item.ascent)
@@ -342,7 +412,7 @@ private class MathTypesetter(
 
         return PlacedItem.SlotBox(
             slot = slot,
-            depth = depth,
+            depth = nestingDepth,
             fontPx = fontPx,
             children = placedChildren,
             width = max(cursorX, fontPx * 0.35f),
@@ -375,8 +445,14 @@ private class MathTypesetter(
         else -> fontPx * 0.03f
     }
 
-    private fun layoutNode(node: MathNode, fontPx: Float, depth: Int): PlacedItem {
-        val childPx = scaleForDepth(fontPx, depth + 1)
+    private fun layoutNode(
+        node: MathNode,
+        fontPx: Float,
+        nestingDepth: Int,
+        scaleDepth: Int
+    ): PlacedItem {
+        val childPx = scaleForDepth(fontPx, scaleDepth + 1)
+        val childNest = nestingDepth + 1
         val axis = fontPx * 0.28f
 
         return when (node) {
@@ -391,6 +467,19 @@ private class MathTypesetter(
                         ascent = fontPx * 0.68f,
                         descent = fontPx * 0.18f
                     )
+                } else if (node.display in vectorDotSymbols) {
+                    val (w, asc, desc) = when (node.display) {
+                        "·" -> Triple(fontPx * 0.42f, fontPx * 0.65f, fontPx * 0.16f)
+                        "⋮" -> Triple(fontPx * 0.46f, fontPx * 0.78f, fontPx * 0.22f)
+                        else -> Triple(fontPx * 1.08f, fontPx * 0.74f, fontPx * 0.20f)
+                    }
+                    PlacedItem.VectorDotsGlyph(
+                        symbol = node.display,
+                        fontPx = fontPx,
+                        width = w,
+                        ascent = asc,
+                        descent = desc
+                    )
                 } else {
                     val isCjk = node.display.any { Character.UnicodeScript.of(it.code) == Character.UnicodeScript.HAN }
                     val effectivePx = if (isCjk) fontPx * 0.85f else fontPx
@@ -400,8 +489,8 @@ private class MathTypesetter(
                 }
             }
             is MathNode.ExtensibleArrow -> {
-                val above = layoutSlot(node.above, childPx, depth + 1)
-                val below = node.below?.let { layoutSlot(it, childPx, depth + 1) }
+                val above = layoutSlot(node.above, childPx, childNest, scaleDepth + 1)
+                val below = node.below?.let { layoutSlot(it, childPx, childNest, scaleDepth + 1) }
                 val contentW = max(above.width, below?.width ?: 0f)
                 val totalW = max(fontPx * 1.4f, contentW + fontPx * 0.65f)
                 val asc = axis + fontPx * 0.18f + above.height
@@ -409,9 +498,9 @@ private class MathTypesetter(
                 PlacedItem.ExtensibleArrowBox(node.kind, fontPx, above, below, totalW, asc, desc)
             }
             is MathNode.Fraction -> {
-                val fracChildPx = if (depth == 0) fontPx * 0.86f else childPx
-                val num = layoutSlot(node.numerator, fracChildPx, depth + 1)
-                val den = layoutSlot(node.denominator, fracChildPx, depth + 1)
+                val fracChildPx = if (scaleDepth == 0) fontPx * 0.86f else childPx
+                val num = layoutSlot(node.numerator, fracChildPx, childNest, scaleDepth + 1)
+                val den = layoutSlot(node.denominator, fracChildPx, childNest, scaleDepth + 1)
                 val padH = fontPx * 0.22f
                 val gap = fontPx * 0.14f
                 val w = max(num.width, den.width) + padH * 2
@@ -420,8 +509,8 @@ private class MathTypesetter(
                 PlacedItem.FractionBox(num, den, fontPx, w, asc, desc)
             }
             is MathNode.Radical -> {
-                val rad = layoutSlot(node.radicand, fontPx, depth)
-                val deg = node.degree?.let { layoutSlot(it, fontPx * 0.58f, depth + 2) }
+                val rad = layoutSlot(node.radicand, fontPx, childNest, scaleDepth)
+                val deg = node.degree?.let { layoutSlot(it, fontPx * 0.58f, childNest, scaleDepth + 2) }
                 val hookW = fontPx * 0.54f
                 val overGap = fontPx * 0.15f
                 val degLead = if (deg != null) max(0f, deg.width - hookW * 0.38f) else 0f
@@ -432,9 +521,9 @@ private class MathTypesetter(
                 PlacedItem.RadicalBox(deg, rad, fontPx, hookW, degLead, radX, overGap, w, asc, desc)
             }
             is MathNode.Scripts -> {
-                val base = layoutSlot(node.base, fontPx, depth)
-                val sup = node.superscript?.let { layoutSlot(it, childPx, depth + 1) }
-                val sub = node.subscript?.let { layoutSlot(it, childPx, depth + 1) }
+                val base = layoutSlot(node.base, fontPx, childNest, scaleDepth)
+                val sup = node.superscript?.let { layoutSlot(it, childPx, childNest, scaleDepth + 1) }
+                val sub = node.subscript?.let { layoutSlot(it, childPx, childNest, scaleDepth + 1) }
                 val scriptX = base.width + fontPx * 0.05f
                 val supShift = max(base.ascent * 0.58f, fontPx * 0.42f)
                 val subShift = max(base.descent * 0.55f + fontPx * 0.22f, fontPx * 0.26f)
@@ -444,10 +533,10 @@ private class MathTypesetter(
                 PlacedItem.ScriptsBox(base, sup, sub, scriptX, supShift, subShift, scriptX + scriptW, asc, desc)
             }
             is MathNode.Integral -> {
-                val integrand = layoutSlot(node.integrand, fontPx, depth)
-                val lower = node.lower?.let { layoutSlot(it, childPx, depth + 1) }
-                val upper = node.upper?.let { layoutSlot(it, childPx, depth + 1) }
-                val diffVar = node.diffVar?.let { layoutSlot(it, fontPx, depth) }
+                val integrand = layoutSlot(node.integrand, fontPx, childNest, scaleDepth)
+                val lower = node.lower?.let { layoutSlot(it, childPx, childNest, scaleDepth + 1) }
+                val upper = node.upper?.let { layoutSlot(it, childPx, childNest, scaleDepth + 1) }
+                val diffVar = node.diffVar?.let { layoutSlot(it, fontPx, childNest, scaleDepth) }
                 val diffD = if (diffVar != null) measureText("d", fontPx, italic = false) else null
 
                 val signW = when (node.style) {
@@ -481,9 +570,9 @@ private class MathTypesetter(
                 )
             }
             is MathNode.BigOperator -> {
-                val lower = layoutSlot(node.lower, childPx, depth + 1)
-                val upper = layoutSlot(node.upper, childPx, depth + 1)
-                val body = layoutSlot(node.body, fontPx, depth)
+                val lower = layoutSlot(node.lower, childPx, childNest, scaleDepth + 1)
+                val upper = layoutSlot(node.upper, childPx, childNest, scaleDepth + 1)
+                val body = layoutSlot(node.body, fontPx, childNest, scaleDepth)
                 val symSize = fontPx * 1.16f
                 val stackW = max(symSize, max(lower.width, upper.width))
                 val bodyX = stackW + fontPx * 0.18f
@@ -494,10 +583,10 @@ private class MathTypesetter(
             }
             is MathNode.Limit -> {
                 val limGlyph = measureText("lim", fontPx, italic = false)
-                val varBox = layoutSlot(node.variable, childPx, depth + 1)
+                val varBox = layoutSlot(node.variable, childPx, childNest, scaleDepth + 1)
                 val arrow = PlacedItem.VectorArrowGlyph("→", childPx, childPx * 0.85f, childPx * 0.62f, childPx * 0.15f)
-                val targetBox = layoutSlot(node.target, childPx, depth + 1)
-                val body = layoutSlot(node.body, fontPx, depth)
+                val targetBox = layoutSlot(node.target, childPx, childNest, scaleDepth + 1)
+                val body = layoutSlot(node.body, fontPx, childNest, scaleDepth)
                 val subRowW = varBox.width + arrow.width + targetBox.width + childPx * 0.16f
                 val stackW = max(limGlyph.width, subRowW)
                 val bodyX = stackW + fontPx * 0.16f
@@ -507,7 +596,7 @@ private class MathTypesetter(
                 PlacedItem.LimitBox(fontPx, limGlyph, varBox, arrow, targetBox, body, stackW, subRowW, bodyX, bodyX + body.width, asc, desc)
             }
             is MathNode.Delimited -> {
-                val body = layoutSlot(node.body, fontPx, depth)
+                val body = layoutSlot(node.body, fontPx, childNest, scaleDepth)
                 val leftW = if (node.left.isEmpty()) 0f else fontPx * 0.30f
                 val rightW = if (node.right.isEmpty()) 0f else fontPx * 0.30f
                 val asc = max(body.ascent, fontPx * 0.78f) + fontPx * 0.05f
@@ -521,8 +610,8 @@ private class MathTypesetter(
             }
             is MathNode.FuncApply -> {
                 val nameGlyph = measureText(node.funcName, fontPx, italic = false)
-                val sub = node.subscript?.let { layoutSlot(it, childPx, depth + 1) }
-                val argBody = layoutSlot(node.argument, fontPx, depth)
+                val sub = node.subscript?.let { layoutSlot(it, childPx, childNest, scaleDepth + 1) }
+                val argBody = layoutSlot(node.argument, fontPx, childNest, scaleDepth)
                 val dW = fontPx * 0.28f
                 val argDelim = PlacedItem.DelimitedBox(
                     "(", ")", argBody, fontPx, dW, dW,
@@ -541,7 +630,7 @@ private class MathTypesetter(
             is MathNode.Matrix -> {
                 val cellPx = if (node.bracket == MatrixBracket.BINOM) childPx else fontPx * 0.90f
                 val cells = node.rows.map { row ->
-                    row.map { slot -> layoutSlot(slot, cellPx, depth + 1) }
+                    row.map { slot -> layoutSlot(slot, cellPx, childNest, scaleDepth + 1) }
                 }
                 val numRows = cells.size.coerceAtLeast(1)
                 val numCols = cells.maxOfOrNull { it.size }?.coerceAtLeast(1) ?: 1
@@ -565,7 +654,7 @@ private class MathTypesetter(
             is MathNode.PiecewiseCases -> {
                 val cellPx = fontPx * 0.90f
                 val laid = node.branches.map { (e, c) ->
-                    layoutSlot(e, cellPx, depth + 1) to layoutSlot(c, cellPx, depth + 1)
+                    layoutSlot(e, cellPx, childNest, scaleDepth + 1) to layoutSlot(c, cellPx, childNest, scaleDepth + 1)
                 }
                 val exprW = laid.maxOfOrNull { it.first.width } ?: cellPx
                 val condW = laid.maxOfOrNull { it.second.width } ?: cellPx
@@ -584,7 +673,7 @@ private class MathTypesetter(
                 )
             }
             is MathNode.Accent -> {
-                val base = layoutSlot(node.base, fontPx, depth)
+                val base = layoutSlot(node.base, fontPx, childNest, scaleDepth)
                 val accH = fontPx * 0.26f
                 PlacedItem.AccentBox(node.kind, fontPx, base, accH, base.width + fontPx * 0.08f, base.ascent + accH, base.descent)
             }
@@ -633,23 +722,7 @@ fun MathFormulaCanvas(
     val tapMod = if (interactive && onCursorChange != null) {
         Modifier.pointerInput(rootBox) {
             detectTapGestures { tapOffset ->
-                val matching = hitTargets
-                    .filter { it.bounds.inflate(8f).contains(tapOffset) }
-                    .maxByOrNull { it.depth }
-                    ?: hitTargets.minByOrNull { (it.bounds.center - tapOffset).getDistanceSquared() }
-
-                if (matching != null) {
-                    var bestIdx = 0
-                    var bestDist = Float.MAX_VALUE
-                    matching.boundaryXs.forEachIndexed { idx, bx ->
-                        val dist = abs(tapOffset.x - bx)
-                        if (dist < bestDist) {
-                            bestDist = dist
-                            bestIdx = idx
-                        }
-                    }
-                    onCursorChange(MathCursor(matching.slotId, bestIdx))
-                }
+                resolveTapCursor(hitTargets, tapOffset)?.let { onCursorChange(it) }
             }
         }
     } else {
@@ -699,7 +772,7 @@ private fun DrawScope.drawPlacedItem(
                     item.children.forEach { ch -> add(left + ch.xOffset + ch.item.width) }
                 }
             }
-            hitTargets.add(SlotHitTarget(item.slot.id, item.depth, rect, boundaries))
+            hitTargets.add(SlotHitTarget(item.slot.id, item.depth, rect, boundaries, item.isEmptyPlaceholder))
 
             val isActiveSlot = interactive && cursor?.slotId == item.slot.id
             if (item.isEmptyPlaceholder) {
@@ -777,6 +850,17 @@ private fun DrawScope.drawPlacedItem(
                 xStart = left + item.fontPx * 0.05f,
                 xEnd = left + item.width - item.fontPx * 0.05f,
                 axisY = axisY,
+                fontPx = item.fontPx,
+                color = textColor
+            )
+        }
+
+        is PlacedItem.VectorDotsGlyph -> {
+            drawPrecisionMathDots(
+                symbol = item.symbol,
+                left = left,
+                baselineY = baselineY,
+                width = item.width,
                 fontPx = item.fontPx,
                 color = textColor
             )
@@ -1124,7 +1208,71 @@ private fun DrawScope.drawPlacedItem(
                 AccentKind.DOT -> {
                     drawCircle(textColor, radius = strokeW * 1.15f, center = Offset(midX, accY))
                 }
+                AccentKind.DDOT -> {
+                    val r = strokeW * 1.05f
+                    val dx = max(strokeW * 1.7f, item.fontPx * 0.095f)
+                    drawCircle(textColor, radius = r, center = Offset(midX - dx, accY))
+                    drawCircle(textColor, radius = r, center = Offset(midX + dx, accY))
+                }
+                AccentKind.DDDOT -> {
+                    val r = strokeW * 0.96f
+                    val dx = max(strokeW * 2.3f, item.fontPx * 0.13f)
+                    drawCircle(textColor, radius = r, center = Offset(midX - dx, accY))
+                    drawCircle(textColor, radius = r, center = Offset(midX, accY))
+                    drawCircle(textColor, radius = r, center = Offset(midX + dx, accY))
+                }
             }
+        }
+    }
+}
+
+private fun DrawScope.drawPrecisionMathDots(
+    symbol: String,
+    left: Float,
+    baselineY: Float,
+    width: Float,
+    fontPx: Float,
+    color: Color
+) {
+    val r = max(1.4f, fontPx * 0.058f)
+    val cx = left + width * 0.5f
+    val axisY = baselineY - fontPx * 0.28f
+    when (symbol) {
+        "·" -> {
+            drawCircle(color, radius = r * 1.15f, center = Offset(cx, axisY))
+        }
+        "⋯" -> {
+            val step = fontPx * 0.26f
+            drawCircle(color, radius = r, center = Offset(cx - step, axisY))
+            drawCircle(color, radius = r, center = Offset(cx, axisY))
+            drawCircle(color, radius = r, center = Offset(cx + step, axisY))
+        }
+        "…" -> {
+            val step = fontPx * 0.26f
+            val baseDotY = baselineY - r
+            drawCircle(color, radius = r, center = Offset(cx - step, baseDotY))
+            drawCircle(color, radius = r, center = Offset(cx, baseDotY))
+            drawCircle(color, radius = r, center = Offset(cx + step, baseDotY))
+        }
+        "⋮" -> {
+            val step = fontPx * 0.24f
+            drawCircle(color, radius = r, center = Offset(cx, axisY - step))
+            drawCircle(color, radius = r, center = Offset(cx, axisY))
+            drawCircle(color, radius = r, center = Offset(cx, axisY + step))
+        }
+        "⋱" -> {
+            val dx = fontPx * 0.24f
+            val dy = fontPx * 0.22f
+            drawCircle(color, radius = r, center = Offset(cx - dx, axisY - dy))
+            drawCircle(color, radius = r, center = Offset(cx, axisY))
+            drawCircle(color, radius = r, center = Offset(cx + dx, axisY + dy))
+        }
+        "⋰" -> {
+            val dx = fontPx * 0.24f
+            val dy = fontPx * 0.22f
+            drawCircle(color, radius = r, center = Offset(cx - dx, axisY + dy))
+            drawCircle(color, radius = r, center = Offset(cx, axisY))
+            drawCircle(color, radius = r, center = Offset(cx + dx, axisY - dy))
         }
     }
 }

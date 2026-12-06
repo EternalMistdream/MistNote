@@ -192,5 +192,6 @@ data class WorkspaceUiState(
     val autoContinueListOnEnter: Boolean = true,
     val noteSortOrder: NoteSortOrder = NoteSortOrder.UPDATED_DESC,
     val webDavConfigs: List<WebDavConfig> = emptyList(),
-    val webDavSettings: WebDavGlobalSettings = WebDavGlobalSettings()
+    val webDavSettings: WebDavGlobalSettings = WebDavGlobalSettings(),
+    val suppressStartupUpdatePrompt: Boolean = false
 )

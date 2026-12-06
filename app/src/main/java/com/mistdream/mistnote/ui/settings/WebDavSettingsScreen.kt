@@ -481,7 +481,7 @@ private fun WebDavConfigEditorDialog(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "注意：同步时云端会自动生成 .mistnote-repo.json（及 .mistnote-cover/）等云同步版本控制文件，请勿自行修改或删除这些文件；日常 .md 笔记正文仍可在电脑端正常编辑。",
+                        text = "注意：同步时云端会自动生成 .mistnote-repo.json（及 .mistnote-cover/）等云同步版本控制文件，请勿自行修改或删除这些文件。",
                         style = MaterialTheme.typography.bodySmall,
                         fontWeight = FontWeight.Medium,
                         color = MaterialTheme.colorScheme.error,

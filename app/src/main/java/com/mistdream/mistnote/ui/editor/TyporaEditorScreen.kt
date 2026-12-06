@@ -30,8 +30,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -95,6 +98,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
@@ -117,6 +121,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -156,12 +161,15 @@ import com.mistdream.mistnote.data.webdav.WebDavSyncManager
 import com.mistdream.mistnote.markdown.AlertKind
 import com.mistdream.mistnote.markdown.BlockEnterController
 import com.mistdream.mistnote.markdown.CodeSyntaxHighlighter
+import com.mistdream.mistnote.markdown.CrossBlockSelection
+import com.mistdream.mistnote.markdown.CrossBlockSelectionHelper
 import com.mistdream.mistnote.markdown.EditorBlock
 import com.mistdream.mistnote.markdown.ListKind
 import com.mistdream.mistnote.markdown.LivePasteController
 import com.mistdream.mistnote.markdown.MarkdownCodec
 import com.mistdream.mistnote.markdown.NoteSearchEngine
 import com.mistdream.mistnote.markdown.NoteSearchOptions
+import com.mistdream.mistnote.markdown.OutlineBuilder
 import com.mistdream.mistnote.markdown.RenderedInlineMarkdownCellText
 import com.mistdream.mistnote.markdown.RenderedInlineMarkdownText
 import com.mistdream.mistnote.markdown.TableAlign
@@ -243,6 +251,7 @@ private class EditorBlockCallbacks(
     val onSelectTable: (blockId: String) -> Unit,
     val onJumpToHeading: (targetBlockId: String) -> Unit,
     val onPreviewImage: (path: String) -> Unit,
+    val onPreviewMermaid: (code: String) -> Unit,
     val onCopyCode: (code: String) -> Unit,
     val onReportCursorBounds: (blockId: String, topY: Float, bottomY: Float, shouldNudge: Boolean) -> Unit
 )
@@ -276,7 +285,6 @@ fun TyporaEditorScreen(
     autoContinueListOnEnter: Boolean,
     repository: MistNoteRepository,
     syncManager: WebDavSyncManager,
-    onEditorActivityStateChange: (Boolean) -> Unit,
     onRequestCropInlineImage: (sourceUri: Uri, onCroppedPathReady: (String) -> Unit, onCleanup: (() -> Unit)?) -> Unit,
     onCreateGlobalTag: (name: String, colorArgb: Long) -> NoteTag?,
     onRecordTagUsed: (tagId: String) -> Unit,
@@ -402,21 +410,11 @@ fun TyporaEditorScreen(
     var activeSearchMatchIdx by remember { mutableIntStateOf(0) }
     var mathEditRequest by remember { mutableStateOf<MathEditRequest?>(null) }
     var previewImagePath by remember { mutableStateOf<String?>(null) }
-
-    // Notify LTPO FrameRate Guard whenever scrolling, editing, or drawer is active
-    LaunchedEffect(
-        isEditMode,
-        listState.isScrollInProgress,
-        showInsertSheet,
-        showTagPickerDrawer,
-        mathEditRequest != null,
-        showOutlineSheet
-    ) {
-        onEditorActivityStateChange(
-            isEditMode || listState.isScrollInProgress || showInsertSheet ||
-                showTagPickerDrawer || mathEditRequest != null || showOutlineSheet
-        )
-    }
+    var previewMermaidCode by remember { mutableStateOf<String?>(null) }
+    var crossBlockSelection by remember(noteMeta.id) { mutableStateOf<CrossBlockSelection?>(null) }
+    var crossDragAutoScrollSpeed by remember { mutableFloatStateOf(0f) }
+    var crossDragLatestListY by remember { mutableFloatStateOf(Float.NaN) }
+    var lazyListHeightPx by remember { mutableFloatStateOf(0f) }
 
     val imeInsets = WindowInsets.ime
 
@@ -434,6 +432,8 @@ fun TyporaEditorScreen(
             pendingFocusBlockId = null
             pendingCursorPosition = null
             activeTableBlockId = null
+            crossBlockSelection = null
+            crossDragAutoScrollSpeed = 0f
             showHeadingBar = false
             showFormatBar = false
             liveSelectionLength = 0
@@ -689,6 +689,7 @@ fun TyporaEditorScreen(
     }
 
     fun commitDraftAndExitToReadMode() {
+        crossBlockSelection = null
         captureCursorAnchorBeforeExit()
         if (isSourceMode) {
             replaceBlocksFromMarkdown(sourceFieldValue.text)
@@ -705,6 +706,7 @@ fun TyporaEditorScreen(
     }
 
     fun discardDraftAndExitToReadMode() {
+        crossBlockSelection = null
         captureCursorAnchorBeforeExit()
         title = baselineSnapshot.title
         currentNotebookId = baselineSnapshot.notebookId
@@ -749,6 +751,9 @@ fun TyporaEditorScreen(
     // Rule B: In EDIT mode, NEVER exit note directly! Switch to READ_ONLY or ask to save if dirty.
     BackHandler(enabled = viewMode == NoteViewMode.EDIT) {
         when {
+            crossBlockSelection != null -> {
+                crossBlockSelection = null
+            }
             showHeadingBar || showFormatBar -> {
                 showHeadingBar = false
                 showFormatBar = false
@@ -1072,7 +1077,14 @@ fun TyporaEditorScreen(
     }
 
     // Derived lightweight snapshots so unfocused blocks NEVER subscribe to the entire SnapshotStateList
-    val tocHeadings by remember { derivedStateOf { blocks.filterIsInstance<EditorBlock.Heading>() } }
+    val outlineItems by remember {
+        derivedStateOf { OutlineBuilder.buildDocumentOutline(title, blocks) }
+    }
+    val tocHeadings by remember {
+        derivedStateOf {
+            outlineItems.map { EditorBlock.Heading(id = it.id, level = it.level, text = it.title) }
+        }
+    }
     val isSingleBlock by remember { derivedStateOf { blocks.size == 1 } }
     val focusedBlockObj by remember { derivedStateOf { blocks.find { it.id == focusedBlockId } } }
     val activeHeadingLv = (focusedBlockObj as? EditorBlock.Heading)?.level
@@ -1216,12 +1228,20 @@ fun TyporaEditorScreen(
                 if (viewMode == NoteViewMode.EDIT) activeTableBlockId = blockId
             },
             onJumpToHeading = { targetBlockId ->
-                val targetIdx = blocks.indexOfFirst { it.id == targetBlockId }
-                if (targetIdx >= 0) {
-                    scope.launch { listState.animateScrollToItem(targetIdx + 1) }
+                if (targetBlockId == OutlineBuilder.DOC_TITLE_OUTLINE_ID) {
+                    scope.launch { listState.animateScrollToItem(0) }
+                } else {
+                    val targetIdx = blocks.indexOfFirst { it.id == targetBlockId }
+                    if (targetIdx >= 0) {
+                        scope.launch { listState.animateScrollToItem(targetIdx + 1) }
+                    }
                 }
             },
             onPreviewImage = { path -> previewImagePath = path },
+            onPreviewMermaid = { code ->
+                dismissSoftKeyboardForOverlay()
+                previewMermaidCode = code
+            },
             onCopyCode = { code ->
                 context.getSystemService(ClipboardManager::class.java)
                     ?.setPrimaryClip(ClipData.newPlainText("Code", code))
@@ -1349,6 +1369,144 @@ fun TyporaEditorScreen(
                         }
                     }
                 } else {
+                    fun findExactBlockIndexAtListY(yInList: Float): Int? {
+                        val items = listState.layoutInfo.visibleItemsInfo
+                        val hit = items.firstOrNull { item ->
+                            val top = item.offset.toFloat()
+                            val bot = (item.offset + item.size).toFloat()
+                            yInList in top..bot
+                        } ?: return null
+                        val blkIdx = hit.index - 1
+                        return blkIdx.takeIf { it in blocks.indices }
+                    }
+
+                    fun findNearestBlockIndexAtListY(yInList: Float): Int? {
+                        if (blocks.isEmpty()) return null
+                        val items = listState.layoutInfo.visibleItemsInfo
+                        if (items.isEmpty()) return null
+                        val exact = items.firstOrNull { item ->
+                            val top = item.offset.toFloat()
+                            val bot = (item.offset + item.size).toFloat()
+                            yInList in top..bot
+                        }
+                        if (exact != null) {
+                            return (exact.index - 1).coerceIn(0, blocks.lastIndex)
+                        }
+                        val firstBlock = items.firstOrNull { it.index in 1..blocks.size }
+                        val lastBlock = items.lastOrNull { it.index in 1..blocks.size }
+                        return when {
+                            firstBlock != null && yInList < firstBlock.offset -> (firstBlock.index - 1).coerceIn(0, blocks.lastIndex)
+                            lastBlock != null -> (lastBlock.index - 1).coerceIn(0, blocks.lastIndex)
+                            else -> null
+                        }
+                    }
+
+                    LaunchedEffect(crossDragAutoScrollSpeed != 0f) {
+                        if (crossDragAutoScrollSpeed == 0f) return@LaunchedEffect
+                        while (crossDragAutoScrollSpeed != 0f && crossBlockSelection != null) {
+                            withFrameNanos { }
+                            val speed = crossDragAutoScrollSpeed
+                            if (speed != 0f) {
+                                listState.scrollBy(speed)
+                                val y = crossDragLatestListY
+                                if (!y.isNaN()) {
+                                    val hit = findNearestBlockIndexAtListY(y)
+                                    val cur = crossBlockSelection
+                                    if (hit != null && cur != null && hit != cur.focusIndex) {
+                                        crossBlockSelection = cur.copy(focusIndex = hit)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    val currentFocusedIdState = rememberUpdatedState(focusedBlockId)
+                    val currentCrossSelectionState = rememberUpdatedState(crossBlockSelection)
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .imePadding()
+                            .onGloballyPositioned { coords ->
+                                if (coords.isAttached) {
+                                    lazyColumnTopY = coords.boundsInWindow().top
+                                    lazyListHeightPx = coords.size.height.toFloat()
+                                }
+                            }
+                            .pointerInput(isEditMode, isSourceMode) {
+                                if (!isEditMode || isSourceMode) return@pointerInput
+                                val edgeThresholdPx = with(density) { 72.dp.toPx() }
+                                val maxScrollSpeedPx = with(density) { 14.dp.toPx() }
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                    val hitIdx = findExactBlockIndexAtListY(down.position.y) ?: return@awaitEachGesture
+                                    if (currentCrossSelectionState.value == null &&
+                                        blocks.getOrNull(hitIdx)?.id == currentFocusedIdState.value
+                                    ) {
+                                        return@awaitEachGesture
+                                    }
+
+                                    val touchSlop = viewConfiguration.touchSlop
+                                    val downPos = down.position
+                                    val cancelledBeforeLongPress = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                                        while (true) {
+                                            val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                            val change = ev.changes.firstOrNull { it.id == down.id } ?: ev.changes.firstOrNull()
+                                            if (change == null || !change.pressed) {
+                                                return@withTimeoutOrNull true
+                                            }
+                                            if ((change.position - downPos).getDistance() > touchSlop) {
+                                                return@withTimeoutOrNull true
+                                            }
+                                        }
+                                        @Suppress("UNREACHABLE_CODE")
+                                        false
+                                    }
+                                    if (cancelledBeforeLongPress == true) return@awaitEachGesture
+
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    dismissSoftKeyboardForOverlay()
+                                    focusedBlockId = null
+                                    activeTableBlockId = null
+                                    liveSelectionLength = 0
+                                    crossBlockSelection = CrossBlockSelection(anchorIndex = hitIdx, focusIndex = hitIdx)
+                                    crossDragLatestListY = down.position.y
+
+                                    try {
+                                        while (true) {
+                                            val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                            ev.changes.forEach { it.consume() }
+                                            val change = ev.changes.firstOrNull { it.id == down.id } ?: ev.changes.firstOrNull()
+                                            if (change == null || !change.pressed) break
+
+                                            val posY = change.position.y
+                                            crossDragLatestListY = posY
+                                            val nextHit = findNearestBlockIndexAtListY(posY)
+                                            val curSel = crossBlockSelection
+                                            if (nextHit != null && curSel != null && nextHit != curSel.focusIndex) {
+                                                crossBlockSelection = curSel.copy(focusIndex = nextHit)
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            }
+
+                                            crossDragAutoScrollSpeed = when {
+                                                posY < edgeThresholdPx && lazyListHeightPx > 0f -> {
+                                                    val ratio = ((edgeThresholdPx - posY) / edgeThresholdPx).coerceIn(0.2f, 1f)
+                                                    -maxScrollSpeedPx * ratio
+                                                }
+                                                lazyListHeightPx > 0f && posY > lazyListHeightPx - edgeThresholdPx -> {
+                                                    val ratio = ((posY - (lazyListHeightPx - edgeThresholdPx)) / edgeThresholdPx).coerceIn(0.2f, 1f)
+                                                    maxScrollSpeedPx * ratio
+                                                }
+                                                else -> 0f
+                                            }
+                                        }
+                                    } finally {
+                                        crossDragAutoScrollSpeed = 0f
+                                        crossDragLatestListY = Float.NaN
+                                    }
+                                }
+                            }
+                    ) {
                     LazyColumn(
                         state = listState,
                         contentPadding = PaddingValues(
@@ -1358,14 +1516,7 @@ fun TyporaEditorScreen(
                             bottom = navBarBottom + animatedContentBottomPadding
                         ),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .imePadding()
-                            .onGloballyPositioned { coords ->
-                                if (coords.isAttached) {
-                                    lazyColumnTopY = coords.boundsInWindow().top
-                                }
-                            }
+                        modifier = Modifier.fillMaxSize()
                     ) {
                         // Header Metadata + Multi-Tags + Note Title
                         item(key = "header_meta_and_title") {
@@ -1532,7 +1683,7 @@ fun TyporaEditorScreen(
                         itemsIndexed(
                             items = blocks,
                             key = { _, blk -> blk.id }
-                        ) { _, block ->
+                        ) { blkIdx, block ->
                             val isRowFocused = isEditMode && focusedBlockId == block.id
                             val isRowPendingFocus = isEditMode && pendingFocusBlockId == block.id
                             val rowPendingCursor = if (isRowPendingFocus) pendingCursorPosition else null
@@ -1541,6 +1692,7 @@ fun TyporaEditorScreen(
                             val rowTocHeadings = if (block is EditorBlock.Toc) tocHeadings else emptyList()
                             val rowIsSingleBlock = if (block is EditorBlock.Paragraph) isSingleBlock else false
                             val isActiveSearchHit = showFindReplaceBar && activeSearchMatch?.blockId == block.id
+                            val isInCrossSelection = isEditMode && !isSourceMode && crossBlockSelection?.let { blkIdx in it.range } == true
 
                             Box(
                                 modifier = Modifier
@@ -1550,14 +1702,18 @@ fun TyporaEditorScreen(
                                         placementSpec = MistMotion.smoothSpring()
                                     )
                                     .then(
-                                        if (isActiveSearchHit) {
-                                            Modifier
+                                        when {
+                                            isInCrossSelection -> Modifier
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.40f))
+                                                .border(1.2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.72f), RoundedCornerShape(10.dp))
+                                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                            isActiveSearchHit -> Modifier
                                                 .clip(RoundedCornerShape(10.dp))
                                                 .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f))
                                                 .border(1.2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
                                                 .padding(horizontal = 6.dp, vertical = 3.dp)
-                                        } else {
-                                            Modifier
+                                            else -> Modifier
                                         }
                                     )
                             ) {
@@ -1573,6 +1729,25 @@ fun TyporaEditorScreen(
                                     isActiveTable = rowIsActiveTable,
                                     callbacks = blockCallbacks
                                 )
+                                if (isEditMode && !isSourceMode && crossBlockSelection != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .matchParentSize()
+                                            .clickable(
+                                                interactionSource = remember { MutableInteractionSource() },
+                                                indication = null
+                                            ) {
+                                                crossBlockSelection?.let { sel ->
+                                                    crossBlockSelection = CrossBlockSelectionHelper.adjustSelectionOnTap(
+                                                        current = sel,
+                                                        tappedIndex = blkIdx,
+                                                        blockCount = blocks.size
+                                                    )
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                }
+                                            }
+                                    )
+                                }
                             }
                         }
 
@@ -1618,6 +1793,7 @@ fun TyporaEditorScreen(
                                 }
                             }
                         }
+                    }
                     }
                 }
             }
@@ -1818,6 +1994,7 @@ fun TyporaEditorScreen(
                                     replaceBlocksFromMarkdown(prev.markdown)
                                 }
                                 focusedBlockId = null
+                                crossBlockSelection = null
                                 liveSelectionLength = 0
                             }
                         }
@@ -1840,6 +2017,7 @@ fun TyporaEditorScreen(
                                     replaceBlocksFromMarkdown(nxt.markdown)
                                 }
                                 focusedBlockId = null
+                                crossBlockSelection = null
                                 liveSelectionLength = 0
                             }
                         }
@@ -1920,6 +2098,7 @@ fun TyporaEditorScreen(
                                             val serialized = MarkdownCodec.serialize(blocks)
                                             sourceFieldValue = TextFieldValue(serialized, TextRange(serialized.length))
                                             focusedBlockId = null
+                                            crossBlockSelection = null
                                             liveSelectionLength = 0
                                             isSourceMode = true
                                         }
@@ -2113,185 +2292,280 @@ fun TyporaEditorScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    // Quick MD3 Delete Selected Text Pill (solves missing "Delete" option in Android selection menus!)
-                    AnimatedVisibility(
-                        visible = activeSelectedCount > 0,
-                        enter = scaleIn(initialScale = 0.88f, animationSpec = MistMotion.smoothSpring()) + fadeIn(),
-                        exit = scaleOut(targetScale = 0.90f, animationSpec = MistMotion.gentleNoBounceSpring()) + fadeOut(),
-                        modifier = Modifier.padding(bottom = 8.dp)
-                    ) {
-                        Surface(
-                            onClick = ::deleteActiveSelectedText,
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.errorContainer,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
-                            shadowElevation = 6.dp
+                    val activeCrossSel = if (!isSourceMode) crossBlockSelection else null
+                    if (activeCrossSel != null) {
+                        val selCount = activeCrossSel.blockCount
+                        val selCharCount = remember(activeCrossSel, blocks.toList()) {
+                            CrossBlockSelectionHelper.countSelectedCharacters(blocks, activeCrossSel.range)
+                        }
+                        CrossBlockSelectionBar(
+                            selectedBlockCount = selCount,
+                            selectedCharCount = selCharCount,
+                            onSelectAll = {
+                                if (blocks.isNotEmpty()) {
+                                    crossBlockSelection = CrossBlockSelection(0, blocks.lastIndex)
+                                }
+                            },
+                            onCopy = {
+                                val md = CrossBlockSelectionHelper.serializeSelectedBlocks(blocks, activeCrossSel.range)
+                                context.getSystemService(ClipboardManager::class.java)
+                                    ?.setPrimaryClip(ClipData.newPlainText("Markdown", md))
+                                showInsertToast("已复制所选 $selCount 段")
+                            },
+                            onCut = {
+                                val md = CrossBlockSelectionHelper.serializeSelectedBlocks(blocks, activeCrossSel.range)
+                                context.getSystemService(ClipboardManager::class.java)
+                                    ?.setPrimaryClip(ClipData.newPlainText("Markdown", md))
+                                pushUndoSnapshot()
+                                val remaining = CrossBlockSelectionHelper.deleteSelectedBlocks(blocks, activeCrossSel.range)
+                                blocks.clear()
+                                blocks.addAll(remaining)
+                                crossBlockSelection = null
+                                showInsertToast("已剪切所选 $selCount 段")
+                            },
+                            onPrecisionTrimInSource = {
+                                val snapshotBlocks = blocks.toList()
+                                val serialized = MarkdownCodec.serialize(snapshotBlocks)
+                                val charRange = CrossBlockSelectionHelper.computeCharacterRangeInSerializedMarkdown(
+                                    snapshotBlocks,
+                                    activeCrossSel.range
+                                )
+                                val safeStart = charRange.first.coerceIn(0, serialized.length)
+                                val safeEnd = (charRange.last + 1).coerceIn(safeStart, serialized.length)
+                                sourceFieldValue = TextFieldValue(serialized, TextRange(safeStart, safeEnd))
+                                focusedBlockId = null
+                                crossBlockSelection = null
+                                liveSelectionLength = 0
+                                isSourceMode = true
+                                showInsertToast("已定位至源码片段，可精细删改")
+                            },
+                            onDeleteSelected = {
+                                pushUndoSnapshot()
+                                val remaining = CrossBlockSelectionHelper.deleteSelectedBlocks(blocks, activeCrossSel.range)
+                                blocks.clear()
+                                blocks.addAll(remaining)
+                                crossBlockSelection = null
+                                showInsertToast("已删除 $selCount 段（可撤销）")
+                            },
+                            onCancel = { crossBlockSelection = null },
+                            modifier = Modifier.onGloballyPositioned { coords ->
+                                if (coords.isAttached) {
+                                    bottomIslandTopY = coords.boundsInWindow().top
+                                }
+                            }
+                        )
+                    } else {
+                        // Quick MD3 Delete Selected Text Pill + Cross-Block Promotion Pill
+                        AnimatedVisibility(
+                            visible = activeSelectedCount > 0,
+                            enter = scaleIn(initialScale = 0.88f, animationSpec = MistMotion.smoothSpring()) + fadeIn(),
+                            exit = scaleOut(targetScale = 0.90f, animationSpec = MistMotion.gentleNoBounceSpring()) + fadeOut(),
+                            modifier = Modifier.padding(bottom = 8.dp)
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(
-                                    imageVector = MistIcons.Delete,
-                                    contentDescription = "删除所选文本",
-                                    tint = MaterialTheme.colorScheme.onErrorContainer,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Text(
-                                    text = "删除所选 ($activeSelectedCount 字)",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onErrorContainer
-                                )
-                            }
-                        }
-                    }
+                                Surface(
+                                    onClick = ::deleteActiveSelectedText,
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+                                    shadowElevation = 6.dp
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = MistIcons.Delete,
+                                            contentDescription = "删除所选文本",
+                                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Text(
+                                            text = "删除所选 ($activeSelectedCount 字)",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onErrorContainer
+                                        )
+                                    }
+                                }
 
-                    val headingCnNames = listOf("", "一级标题", "二级标题", "三级标题", "四级标题", "五级标题", "六级标题")
-                    FloatingControlIsland(
-                    showHeadingBar = showHeadingBar,
-                    showFormatBar = showFormatBar,
-                    activeHeadingLevel = activeHeadingLv,
-                    isBulletActive = isBulletFocused,
-                    isTaskActive = isTaskFocused,
-                    isQuoteActive = isQuoteFocused,
-                    onToggleHeadingBar = {
-                        showHeadingBar = !showHeadingBar
-                        if (showHeadingBar) showFormatBar = false
-                    },
-                    onToggleFormatBar = {
-                        showFormatBar = !showFormatBar
-                        if (showFormatBar) showHeadingBar = false
-                    },
-                    onSelectHeading = { lv ->
-                        showHeadingBar = false
-                        if (lv == null) {
-                            convertFocusedBlockStructural { txt -> EditorBlock.Paragraph(text = txt) }
-                            showInsertToast("已切换为正文")
-                        } else {
-                            convertFocusedBlockStructural { txt -> EditorBlock.Heading(level = lv, text = txt) }
-                            showInsertToast("已插入${headingCnNames.getOrElse(lv) { "标题" }}")
-                        }
-                    },
-                    onToggleBulletList = {
-                        showHeadingBar = false
-                        showFormatBar = false
-                        if (isBulletFocused) {
-                            convertFocusedBlockStructural { txt -> EditorBlock.Paragraph(text = txt) }
-                            showInsertToast("已退出无序列表")
-                        } else {
-                            convertFocusedBlockStructural { txt -> EditorBlock.ListItem(kind = ListKind.BULLET, text = txt) }
-                            showInsertToast("已插入无序列表")
-                        }
-                    },
-                    onToggleTask = {
-                        showHeadingBar = false
-                        showFormatBar = false
-                        if (isTaskFocused) {
-                            convertFocusedBlockStructural { txt -> EditorBlock.Paragraph(text = txt) }
-                            showInsertToast("已退出待办事项")
-                        } else {
-                            convertFocusedBlockStructural { txt -> EditorBlock.ListItem(kind = ListKind.TASK, checked = false, text = txt) }
-                            showInsertToast("已插入待办事项")
-                        }
-                    },
-                    onToggleQuote = {
-                        showHeadingBar = false
-                        showFormatBar = false
-                        if (isQuoteFocused) {
-                            convertFocusedBlockStructural { txt -> EditorBlock.Paragraph(text = txt) }
-                            showInsertToast("已退出引用块")
-                        } else {
-                            convertFocusedBlockStructural { txt -> EditorBlock.Quote(text = txt) }
-                            showInsertToast("已插入引用块")
-                        }
-                    },
-                    onOpenMath = {
-                        showHeadingBar = false
-                        showFormatBar = false
-                        dismissSoftKeyboardForOverlay()
-                        mathEditRequest = MathEditRequest.NewFormula(preferBlock = focusedBlockId == null)
-                    },
-                    onInlineFormat = { action ->
-                        when (action) {
-                            FormatInlineAction.BOLD -> {
-                                applyInlineWrap("**", "**", "加粗文字")
-                                showInsertToast("已应用粗体")
-                            }
-                            FormatInlineAction.ITALIC -> {
-                                applyInlineWrap("*", "*", "斜体文字")
-                                showInsertToast("已应用斜体")
-                            }
-                            FormatInlineAction.UNDERLINE -> {
-                                applyInlineWrap("<u>", "</u>", "下划线文字")
-                                showInsertToast("已应用下划线")
-                            }
-                            FormatInlineAction.STRIKE -> {
-                                applyInlineWrap("~~", "~~", "删除文字")
-                                showInsertToast("已应用删除线")
-                            }
-                            FormatInlineAction.HIGHLIGHT -> {
-                                applyInlineWrap("==", "==", "重点内容")
-                                showInsertToast("已应用高亮标记")
-                            }
-                            FormatInlineAction.TEXT_SUP -> {
-                                applyInlineWrap("^", "^", "2")
-                                showInsertToast("已插入上标")
-                            }
-                            FormatInlineAction.TEXT_SUB -> {
-                                applyInlineWrap("~", "~", "0")
-                                showInsertToast("已插入下标")
-                            }
-                            FormatInlineAction.INLINE_CODE -> {
-                                applyInlineWrap("`", "`", "code")
-                                showInsertToast("已插入行内代码")
-                            }
-                            FormatInlineAction.QUOTE -> {
-                                convertFocusedBlockStructural { txt -> EditorBlock.Quote(text = txt) }
-                                showInsertToast("已插入引用块")
-                            }
-                            FormatInlineAction.BULLET_LIST -> {
-                                convertFocusedBlockStructural { txt -> EditorBlock.ListItem(kind = ListKind.BULLET, text = txt) }
-                                showInsertToast("已插入无序列表")
-                            }
-                            FormatInlineAction.ORDERED_LIST -> {
-                                convertFocusedBlockStructural { txt -> EditorBlock.ListItem(kind = ListKind.ORDERED, orderNumber = 1, text = txt) }
-                                showInsertToast("已插入有序列表")
-                            }
-                            FormatInlineAction.INDENT -> {
-                                val idx = blocks.indexOfFirst { it.id == focusedBlockId }
-                                val li = blocks.getOrNull(idx) as? EditorBlock.ListItem
-                                if (li != null && li.indent < 4) {
-                                    pushUndoSnapshot()
-                                    blocks[idx] = li.copy(indent = li.indent + 1)
-                                    showInsertToast("已增加列表缩进")
+                                if (!isSourceMode && focusedBlockId != null) {
+                                    Surface(
+                                        onClick = {
+                                            val idx = blocks.indexOfFirst { it.id == focusedBlockId }
+                                            if (idx >= 0) {
+                                                dismissSoftKeyboardForOverlay()
+                                                focusedBlockId = null
+                                                liveSelectionLength = 0
+                                                crossBlockSelection = CrossBlockSelection(idx, idx)
+                                            }
+                                        },
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.secondaryContainer,
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+                                        shadowElevation = 6.dp
+                                    ) {
+                                        Text(
+                                            text = "跨段选择",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                        )
+                                    }
                                 }
                             }
-                            FormatInlineAction.OUTDENT -> {
-                                val idx = blocks.indexOfFirst { it.id == focusedBlockId }
-                                val li = blocks.getOrNull(idx) as? EditorBlock.ListItem
-                                if (li != null && li.indent > 0) {
-                                    pushUndoSnapshot()
-                                    blocks[idx] = li.copy(indent = li.indent - 1)
-                                    showInsertToast("已减少列表缩进")
+                        }
+
+                        val headingCnNames = listOf("", "一级标题", "二级标题", "三级标题", "四级标题", "五级标题", "六级标题")
+                        FloatingControlIsland(
+                            showHeadingBar = showHeadingBar,
+                            showFormatBar = showFormatBar,
+                            activeHeadingLevel = activeHeadingLv,
+                            isBulletActive = isBulletFocused,
+                            isTaskActive = isTaskFocused,
+                            isQuoteActive = isQuoteFocused,
+                            onToggleHeadingBar = {
+                                showHeadingBar = !showHeadingBar
+                                if (showHeadingBar) showFormatBar = false
+                            },
+                            onToggleFormatBar = {
+                                showFormatBar = !showFormatBar
+                                if (showFormatBar) showHeadingBar = false
+                            },
+                            onSelectHeading = { lv ->
+                                showHeadingBar = false
+                                if (lv == null) {
+                                    convertFocusedBlockStructural { txt -> EditorBlock.Paragraph(text = txt) }
+                                    showInsertToast("已切换为正文")
+                                } else {
+                                    convertFocusedBlockStructural { txt -> EditorBlock.Heading(level = lv, text = txt) }
+                                    showInsertToast("已插入${headingCnNames.getOrElse(lv) { "标题" }}")
+                                }
+                            },
+                            onToggleBulletList = {
+                                showHeadingBar = false
+                                showFormatBar = false
+                                if (isBulletFocused) {
+                                    convertFocusedBlockStructural { txt -> EditorBlock.Paragraph(text = txt) }
+                                    showInsertToast("已退出无序列表")
+                                } else {
+                                    convertFocusedBlockStructural { txt -> EditorBlock.ListItem(kind = ListKind.BULLET, text = txt) }
+                                    showInsertToast("已插入无序列表")
+                                }
+                            },
+                            onToggleTask = {
+                                showHeadingBar = false
+                                showFormatBar = false
+                                if (isTaskFocused) {
+                                    convertFocusedBlockStructural { txt -> EditorBlock.Paragraph(text = txt) }
+                                    showInsertToast("已退出待办事项")
+                                } else {
+                                    convertFocusedBlockStructural { txt -> EditorBlock.ListItem(kind = ListKind.TASK, checked = false, text = txt) }
+                                    showInsertToast("已插入待办事项")
+                                }
+                            },
+                            onToggleQuote = {
+                                showHeadingBar = false
+                                showFormatBar = false
+                                if (isQuoteFocused) {
+                                    convertFocusedBlockStructural { txt -> EditorBlock.Paragraph(text = txt) }
+                                    showInsertToast("已退出引用块")
+                                } else {
+                                    convertFocusedBlockStructural { txt -> EditorBlock.Quote(text = txt) }
+                                    showInsertToast("已插入引用块")
+                                }
+                            },
+                            onOpenMath = {
+                                showHeadingBar = false
+                                showFormatBar = false
+                                dismissSoftKeyboardForOverlay()
+                                mathEditRequest = MathEditRequest.NewFormula(preferBlock = focusedBlockId == null)
+                            },
+                            onInlineFormat = { action ->
+                                when (action) {
+                                    FormatInlineAction.BOLD -> {
+                                        applyInlineWrap("**", "**", "加粗文字")
+                                        showInsertToast("已应用粗体")
+                                    }
+                                    FormatInlineAction.ITALIC -> {
+                                        applyInlineWrap("*", "*", "斜体文字")
+                                        showInsertToast("已应用斜体")
+                                    }
+                                    FormatInlineAction.UNDERLINE -> {
+                                        applyInlineWrap("<u>", "</u>", "下划线文字")
+                                        showInsertToast("已应用下划线")
+                                    }
+                                    FormatInlineAction.STRIKE -> {
+                                        applyInlineWrap("~~", "~~", "删除文字")
+                                        showInsertToast("已应用删除线")
+                                    }
+                                    FormatInlineAction.HIGHLIGHT -> {
+                                        applyInlineWrap("==", "==", "重点内容")
+                                        showInsertToast("已应用高亮标记")
+                                    }
+                                    FormatInlineAction.TEXT_SUP -> {
+                                        applyInlineWrap("^", "^", "2")
+                                        showInsertToast("已插入上标")
+                                    }
+                                    FormatInlineAction.TEXT_SUB -> {
+                                        applyInlineWrap("~", "~", "0")
+                                        showInsertToast("已插入下标")
+                                    }
+                                    FormatInlineAction.INLINE_CODE -> {
+                                        applyInlineWrap("`", "`", "code")
+                                        showInsertToast("已插入行内代码")
+                                    }
+                                    FormatInlineAction.QUOTE -> {
+                                        convertFocusedBlockStructural { txt -> EditorBlock.Quote(text = txt) }
+                                        showInsertToast("已插入引用块")
+                                    }
+                                    FormatInlineAction.BULLET_LIST -> {
+                                        convertFocusedBlockStructural { txt -> EditorBlock.ListItem(kind = ListKind.BULLET, text = txt) }
+                                        showInsertToast("已插入无序列表")
+                                    }
+                                    FormatInlineAction.ORDERED_LIST -> {
+                                        convertFocusedBlockStructural { txt -> EditorBlock.ListItem(kind = ListKind.ORDERED, orderNumber = 1, text = txt) }
+                                        showInsertToast("已插入有序列表")
+                                    }
+                                    FormatInlineAction.INDENT -> {
+                                        val idx = blocks.indexOfFirst { it.id == focusedBlockId }
+                                        val li = blocks.getOrNull(idx) as? EditorBlock.ListItem
+                                        if (li != null && li.indent < 4) {
+                                            pushUndoSnapshot()
+                                            blocks[idx] = li.copy(indent = li.indent + 1)
+                                            showInsertToast("已增加列表缩进")
+                                        }
+                                    }
+                                    FormatInlineAction.OUTDENT -> {
+                                        val idx = blocks.indexOfFirst { it.id == focusedBlockId }
+                                        val li = blocks.getOrNull(idx) as? EditorBlock.ListItem
+                                        if (li != null && li.indent > 0) {
+                                            pushUndoSnapshot()
+                                            blocks[idx] = li.copy(indent = li.indent - 1)
+                                            showInsertToast("已减少列表缩进")
+                                        }
+                                    }
+                                    FormatInlineAction.LINK -> showLinkDialog = true
+                                }
+                            },
+                            onOpenAddSheet = {
+                                showHeadingBar = false
+                                showFormatBar = false
+                                dismissSoftKeyboardForOverlay()
+                                showInsertSheet = true
+                            },
+                            modifier = Modifier.onGloballyPositioned { coords ->
+                                if (coords.isAttached) {
+                                    bottomIslandTopY = coords.boundsInWindow().top
                                 }
                             }
-                            FormatInlineAction.LINK -> showLinkDialog = true
-                        }
-                    },
-                    onOpenAddSheet = {
-                        showHeadingBar = false
-                        showFormatBar = false
-                        dismissSoftKeyboardForOverlay()
-                        showInsertSheet = true
-                    },
-                    modifier = Modifier.onGloballyPositioned { coords ->
-                        if (coords.isAttached) {
-                            bottomIslandTopY = coords.boundsInWindow().top
-                        }
+                        )
                     }
-                )
                 }
             }
 
@@ -2321,6 +2595,10 @@ fun TyporaEditorScreen(
                         InsertTileAction.CODE_BLOCK -> {
                             insertBlockAfterFocused(EditorBlock.CodeFence(language = "kotlin", code = ""), focusNextParagraph = false)
                             showInsertToast("已插入代码块")
+                        }
+                        InsertTileAction.MERMAID_DIAGRAM -> {
+                            insertBlockAfterFocused(EditorBlock.CodeFence(language = "mermaid", code = DEFAULT_MERMAID_TEMPLATE), focusNextParagraph = false)
+                            showInsertToast("已插入 Mermaid 图表")
                         }
                         InsertTileAction.BULLET_LIST -> {
                             convertFocusedBlockStructural { txt -> EditorBlock.ListItem(kind = ListKind.BULLET, text = txt) }
@@ -2471,9 +2749,6 @@ fun TyporaEditorScreen(
                 visible = showOutlineSheet,
                 onDismissRequest = { showOutlineSheet = false }
             ) { requestClose ->
-                val headings = blocks.mapIndexedNotNull { idx, b ->
-                    (b as? EditorBlock.Heading)?.let { idx to it }
-                }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2489,16 +2764,16 @@ fun TyporaEditorScreen(
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.weight(1f)
                         )
-                        if (headings.isNotEmpty()) {
+                        if (outlineItems.isNotEmpty()) {
                             Text(
-                                text = "共 ${headings.size} 节",
+                                text = "共 ${outlineItems.size} 节",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
                     Spacer(Modifier.height(12.dp))
-                    if (headings.isEmpty()) {
+                    if (outlineItems.isEmpty()) {
                         Text(
                             "当前文档暂无标题段落",
                             style = MaterialTheme.typography.bodyMedium,
@@ -2512,23 +2787,27 @@ fun TyporaEditorScreen(
                                 .heightIn(max = 420.dp)
                                 .verticalScroll(rememberScrollState())
                         ) {
-                            headings.forEach { (blkIdx, h) ->
+                            outlineItems.forEach { item ->
                                 Surface(
                                     onClick = {
                                         requestClose()
-                                        scope.launch { listState.animateScrollToItem(blkIdx + 1) }
+                                        scope.launch { listState.animateScrollToItem(item.lazyListItemIndex) }
                                     },
                                     shape = RoundedCornerShape(10.dp),
                                     color = Color.Transparent,
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Text(
-                                        text = h.text.ifBlank { "未命名标题" },
+                                        text = item.title.ifBlank { "未命名标题" },
                                         style = MaterialTheme.typography.bodyLarge,
                                         color = MaterialTheme.colorScheme.onSurface,
-                                        fontWeight = if (h.level <= 2) FontWeight.SemiBold else FontWeight.Normal,
+                                        fontWeight = when {
+                                            item.level == 1 -> FontWeight.Bold
+                                            item.level == 2 -> FontWeight.SemiBold
+                                            else -> FontWeight.Normal
+                                        },
                                         modifier = Modifier.padding(
-                                            start = ((h.level - 1) * 16).dp,
+                                            start = ((item.level - 1) * 16).dp,
                                             top = 9.dp,
                                             bottom = 9.dp
                                         )
@@ -2691,6 +2970,14 @@ fun TyporaEditorScreen(
         FullScreenImagePreviewOverlay(
             path = path,
             onDismiss = { previewImagePath = null }
+        )
+    }
+
+    // Full-screen Pinch-Zoomable Mermaid Diagram Preview Lightbox
+    previewMermaidCode?.let { mmdCode ->
+        FullScreenMermaidPreviewOverlay(
+            code = mmdCode,
+            onDismiss = { previewMermaidCode = null }
         )
     }
 
@@ -3256,7 +3543,21 @@ private fun RenderTyporaBlockItem(
 
         is EditorBlock.CodeFence -> {
             val isDark = MaterialTheme.colorScheme.background.luminanceApprox() < 0.35f
-            val langs = listOf("kotlin", "python", "cpp", "java", "javascript", "rust", "sql", "bash", "json", "plain")
+            val isMermaid = isMermaidLanguage(block.language)
+            var showLangMenu by remember(block.id) { mutableStateOf(false) }
+            var showCustomLangDialog by remember(block.id) { mutableStateOf(false) }
+            var showMermaidPreview by remember(block.id, isMermaid) { mutableStateOf(true) }
+            var debouncedMermaidCode by remember(block.id) { mutableStateOf(block.code) }
+
+            LaunchedEffect(block.code, isMermaid, isEditMode) {
+                if (isMermaid && isEditMode) {
+                    delay(450L)
+                    debouncedMermaidCode = block.code
+                } else {
+                    debouncedMermaidCode = block.code
+                }
+            }
+
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f),
@@ -3280,26 +3581,111 @@ private fun RenderTyporaBlockItem(
                             .padding(horizontal = 12.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Surface(
-                            onClick = {
-                                if (isEditMode) {
-                                    val next = langs[(langs.indexOf(block.language) + 1) % langs.size]
-                                    callbacks.onUpdateBlockDirect(block.id, block.copy(language = next))
+                        Box {
+                            Surface(
+                                onClick = { if (isEditMode) showLangMenu = true },
+                                enabled = isEditMode,
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer
+                            ) {
+                                Text(
+                                    text = if (isEditMode) "${block.language} ▾" else block.language,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+
+                            DropdownMenu(
+                                expanded = showLangMenu,
+                                onDismissRequest = { showLangMenu = false },
+                                shape = RoundedCornerShape(16.dp),
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                modifier = Modifier.heightIn(max = 320.dp)
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("自定义语言…", fontWeight = FontWeight.Medium) },
+                                    leadingIcon = { Icon(MistIcons.Edit, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                    onClick = {
+                                        showLangMenu = false
+                                        showCustomLangDialog = true
+                                    }
+                                )
+                                HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                                CODE_FENCE_PRESET_LANGS.forEach { lang ->
+                                    val selected = block.language.equals(lang, ignoreCase = true)
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = lang,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                            )
+                                        },
+                                        trailingIcon = if (selected) {
+                                            {
+                                                Icon(
+                                                    MistIcons.Check,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        } else null,
+                                        onClick = {
+                                            showLangMenu = false
+                                            callbacks.onUpdateBlockDirect(block.id, block.copy(language = lang))
+                                        }
+                                    )
                                 }
-                            },
-                            enabled = isEditMode,
-                            shape = RoundedCornerShape(8.dp),
-                            color = MaterialTheme.colorScheme.secondaryContainer
-                        ) {
-                            Text(
-                                text = if (isEditMode) "${block.language} ▾" else block.language,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontFamily = FontFamily.Monospace,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
+                            }
                         }
+
                         Spacer(Modifier.weight(1f))
+
+                        if (isMermaid) {
+                            if (isEditMode) {
+                                Surface(
+                                    onClick = { showMermaidPreview = !showMermaidPreview },
+                                    shape = CircleShape,
+                                    color = if (showMermaidPreview) {
+                                        MaterialTheme.colorScheme.primaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainer
+                                    },
+                                    modifier = Modifier.padding(end = 6.dp)
+                                ) {
+                                    Text(
+                                        text = if (showMermaidPreview) "收起预览" else "预览",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (showMermaidPreview) {
+                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                            if (block.code.isNotBlank()) {
+                                Surface(
+                                    onClick = { callbacks.onPreviewMermaid(block.code) },
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.surfaceContainer,
+                                    modifier = Modifier.padding(end = 6.dp)
+                                ) {
+                                    Text(
+                                        text = "全屏",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                        }
+
                         IconButton(onClick = { callbacks.onCopyCode(block.code) }, modifier = Modifier.size(28.dp)) {
                             Icon(MistIcons.Copy, contentDescription = "复制代码", modifier = Modifier.size(16.dp))
                         }
@@ -3310,61 +3696,170 @@ private fun RenderTyporaBlockItem(
                         }
                     }
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(12.dp)
-                    ) {
-                        val lineCount = block.code.lines().size.coerceAtLeast(1)
-                        Text(
-                            text = (1..lineCount).joinToString("\n"),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 13.5.sp,
-                            lineHeight = 20.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
-                            modifier = Modifier.padding(end = 12.dp)
-                        )
-                        if (!isEditMode) {
-                            val highlightedCode = remember(block.code, isDark) {
-                                CodeSyntaxHighlighter.highlight(block.code, isDark)
+                    if (!isEditMode && isMermaid) {
+                        if (block.code.isBlank()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(16.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "◇ 空白 Mermaid 图表",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(8.dp)
+                            ) {
+                                MermaidDiagramView(
+                                    code = block.code,
+                                    isDark = isDark,
+                                    primaryColor = MaterialTheme.colorScheme.primary,
+                                    surfaceColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    onSurfaceColor = MaterialTheme.colorScheme.onSurface,
+                                    outlineColor = MaterialTheme.colorScheme.outlineVariant,
+                                    interactiveZoom = false
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .matchParentSize()
+                                        .pointerInput(block.id, block.code) {
+                                            detectTapGestures(
+                                                onTap = { callbacks.onPreviewMermaid(block.code) },
+                                                onDoubleTap = { callbacks.onEnterEditFromReadOnly(block.id) },
+                                                onLongPress = { callbacks.onEnterEditFromReadOnly(block.id) }
+                                            )
+                                        }
+                                )
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(12.dp)
+                        ) {
+                            val lineCount = block.code.lines().size.coerceAtLeast(1)
                             Text(
-                                text = highlightedCode,
+                                text = (1..lineCount).joinToString("\n"),
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 13.5.sp,
                                 lineHeight = 20.sp,
-                                color = MaterialTheme.colorScheme.onSurface
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                                modifier = Modifier.padding(end = 12.dp)
                             )
-                        } else {
-                            BasicTextField(
-                                value = block.code,
-                                onValueChange = { callbacks.onUpdateBlockDirect(block.id, block.copy(code = it)) },
-                                textStyle = TextStyle(
+                            if (!isEditMode) {
+                                val highlightedCode = remember(block.code, isDark) {
+                                    CodeSyntaxHighlighter.highlight(block.code, isDark)
+                                }
+                                Text(
+                                    text = highlightedCode,
                                     fontFamily = FontFamily.Monospace,
                                     fontSize = 13.5.sp,
                                     lineHeight = 20.sp,
                                     color = MaterialTheme.colorScheme.onSurface
-                                ),
-                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                visualTransformation = remember(isDark) { CodeSyntaxHighlighter.visualTransformation(isDark) },
-                                decorationBox = { inner ->
-                                    Box(modifier = Modifier.widthIn(min = 240.dp)) {
-                                        if (block.code.isEmpty()) {
-                                            Text(
-                                                "// 在此输入代码…",
-                                                fontFamily = FontFamily.Monospace,
-                                                fontSize = 13.5.sp,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
-                                            )
+                                )
+                            } else {
+                                BasicTextField(
+                                    value = block.code,
+                                    onValueChange = { callbacks.onUpdateBlockDirect(block.id, block.copy(code = it)) },
+                                    textStyle = TextStyle(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 13.5.sp,
+                                        lineHeight = 20.sp,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    ),
+                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                    visualTransformation = remember(isDark) { CodeSyntaxHighlighter.visualTransformation(isDark) },
+                                    decorationBox = { inner ->
+                                        Box(modifier = Modifier.widthIn(min = 240.dp)) {
+                                            if (block.code.isEmpty()) {
+                                                Text(
+                                                    if (isMermaid) "// 在此输入 Mermaid 语法…" else "// 在此输入代码…",
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = 13.5.sp,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                                                )
+                                            }
+                                            inner()
                                         }
-                                        inner()
                                     }
+                                )
+                            }
+                        }
+
+                        if (isEditMode && isMermaid && showMermaidPreview && debouncedMermaidCode.isNotBlank()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.38f))
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(8.dp)
+                            ) {
+                                Text(
+                                    text = "Mermaid 实时预览（点击放大）",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                                )
+                                Box(modifier = Modifier.fillMaxWidth()) {
+                                    MermaidDiagramView(
+                                        code = debouncedMermaidCode,
+                                        isDark = isDark,
+                                        primaryColor = MaterialTheme.colorScheme.primary,
+                                        surfaceColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        onSurfaceColor = MaterialTheme.colorScheme.onSurface,
+                                        outlineColor = MaterialTheme.colorScheme.outlineVariant,
+                                        interactiveZoom = false
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .matchParentSize()
+                                            .clickable { callbacks.onPreviewMermaid(debouncedMermaidCode) }
+                                    )
                                 }
-                            )
+                            }
                         }
                     }
                 }
+            }
+
+            if (showCustomLangDialog) {
+                var customLangDraft by remember(block.id) { mutableStateOf(block.language) }
+                AlertDialog(
+                    onDismissRequest = { showCustomLangDialog = false },
+                    title = { Text("自定义代码语言") },
+                    text = {
+                        OutlinedTextField(
+                            value = customLangDraft,
+                            onValueChange = { customLangDraft = it },
+                            label = { Text("语言标识") },
+                            placeholder = { Text("如：matlab、dockerfile、latex") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            val cleaned = customLangDraft.trim().ifBlank { "plain" }
+                            callbacks.onUpdateBlockDirect(block.id, block.copy(language = cleaned))
+                            showCustomLangDialog = false
+                        }) {
+                            Text("确定")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showCustomLangDialog = false }) {
+                            Text("取消")
+                        }
+                    }
+                )
             }
         }
 
@@ -4192,6 +4687,126 @@ private fun FullScreenImagePreviewOverlay(
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
             )
         }
+    }
+}
+
+private val CODE_FENCE_PRESET_LANGS = listOf(
+    "kotlin", "java", "python", "javascript", "typescript",
+    "c", "cpp", "csharp", "go", "rust", "swift",
+    "html", "css", "sql", "bash", "json", "yaml", "xml",
+    "markdown", "mermaid", "plain"
+)
+
+@Composable
+private fun CrossBlockSelectionBar(
+    selectedBlockCount: Int,
+    selectedCharCount: Int,
+    onSelectAll: () -> Unit,
+    onCopy: () -> Unit,
+    onCut: () -> Unit,
+    onPrecisionTrimInSource: () -> Unit,
+    onDeleteSelected: () -> Unit,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.97f),
+        shadowElevation = 10.dp,
+        tonalElevation = 4.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 8.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primaryContainer
+                ) {
+                    Text(
+                        text = "已选 $selectedBlockCount 段 · $selectedCharCount 字",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                IconButton(onClick = onCancel, modifier = Modifier.size(30.dp)) {
+                    Icon(MistIcons.Close, contentDescription = "取消跨段选择", modifier = Modifier.size(18.dp))
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CrossSelActionChip(label = "全选", onClick = onSelectAll)
+                CrossSelActionChip(label = "复制", onClick = onCopy)
+                CrossSelActionChip(label = "剪切", onClick = onCut)
+                CrossSelActionChip(label = "精剪", onClick = onPrecisionTrimInSource)
+                Surface(
+                    onClick = onDeleteSelected,
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            MistIcons.Delete,
+                            contentDescription = "删除所选片段",
+                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = "删除",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CrossSelActionChip(
+    label: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp)
+        )
     }
 }
 

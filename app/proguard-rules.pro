@@ -21,6 +21,11 @@
 -keep class androidx.core.content.FileProvider { *; }
 -keep class com.mistdream.mistnote.MainActivity { *; }
 
+# Keep WebView @JavascriptInterface bridge methods (Mermaid renderer)
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+
 # Keep Kotlin metadata and coroutines internals safely
 -keepattributes Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations,AnnotationDefault
 -dontwarn kotlinx.coroutines.**

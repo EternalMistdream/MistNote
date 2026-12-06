@@ -367,6 +367,11 @@ object ExportHelper {
     fun buildStyledHtml(title: String, markdownBody: String): String {
         val escapedTitle = escapeHtml(title.ifBlank { "未命名笔记" })
         val bodyHtml = convertMarkdownToCleanHtml(markdownBody)
+        val mermaidScript = if (bodyHtml.contains("class=\"mermaid\"")) {
+            "\n<script src=\"https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js\"></script>\n<script>mermaid.initialize({startOnLoad:true});</script>"
+        } else {
+            ""
+        }
         return """
 <!DOCTYPE html>
 <html lang="zh-CN">
@@ -433,7 +438,7 @@ object ExportHelper {
 </head>
 <body>
 <h1>$escapedTitle</h1>
-$bodyHtml
+$bodyHtml$mermaidScript
 </body>
 </html>
         """.trimIndent()
@@ -464,6 +469,7 @@ $bodyHtml
                     i++
                 }
                 trimmed.startsWith("```") -> {
+                    val lang = trimmed.removePrefix("```").trim()
                     i++
                     val codeLines = mutableListOf<String>()
                     while (i < lines.size && !lines[i].trim().startsWith("```")) {
@@ -471,7 +477,11 @@ $bodyHtml
                         i++
                     }
                     if (i < lines.size) i++
-                    sb.append("<pre><code>${escapeHtml(codeLines.joinToString("\n"))}</code></pre>\n")
+                    if (lang.equals("mermaid", ignoreCase = true)) {
+                        sb.append("<div class=\"mermaid\">${escapeHtml(codeLines.joinToString("\n"))}</div>\n")
+                    } else {
+                        sb.append("<pre><code>${escapeHtml(codeLines.joinToString("\n"))}</code></pre>\n")
+                    }
                 }
                 trimmed.startsWith("$$") -> {
                     val latex = if (trimmed.endsWith("$$") && trimmed.length > 4) {
@@ -625,6 +635,12 @@ $bodyHtml
             .replace("\\times", "&times;")
             .replace("\\div", "&divide;")
             .replace("\\pm", "&plusmn;")
+            .replace("\\cdots", "&#8943;")
+            .replace("\\ldots", "&hellip;")
+            .replace("\\vdots", "&#8942;")
+            .replace("\\vdot", "&#8942;")
+            .replace("\\ddots", "&#8945;")
+            .replace("\\cdot", "&middot;")
             .replace(Regex("\\\\xrightarrow\\{([^{}]+)\\}"), "&mdash;[$1]&rarr;")
             .replace(Regex("\\\\frac\\{([^{}]+)\\}\\{([^{}]+)\\}"), "($1)/($2)")
             .replace(Regex("\\\\sqrt\\{([^{}]+)\\}"), "&radic;($1)")

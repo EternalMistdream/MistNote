@@ -25,7 +25,3 @@
 *.mp4
 *.wav
 /PROJECT_ARCHITECTURE.md
-/webdav_vcs_sync_design.md
-/vcs_sync_state_table.html
-/VCS_SYNC_REFACTOR_PLAN.md
-/VCS_SYNC_ACCEPTANCE_CHECKLIST.md

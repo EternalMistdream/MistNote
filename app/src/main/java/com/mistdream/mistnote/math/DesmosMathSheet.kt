@@ -503,7 +503,7 @@ fun DesmosMathBottomSheet(
             Spacer(Modifier.height(8.dp))
 
             // 4. Concise Category Tab Row with Horizontal Edge Fade
-            val tabTitles = listOf("常用", "符号·箭头", "微积分", "矩阵", "函数·希腊", "公式模板")
+            val tabTitles = listOf("常用", "字母", "符号·箭头", "微积分", "矩阵", "函数", "公式模板")
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -542,10 +542,11 @@ fun DesmosMathBottomSheet(
             ) { tab ->
                 when (tab) {
                     0 -> FixedMathKeyMatrix(keys = remember { buildBasicDesmosKeys() }, columns = 6, current = snapshot, onPress = ::applyEdit)
-                    1 -> FixedMathKeyMatrix(keys = remember { buildArrowsAndLogicKeys() }, columns = 5, current = snapshot, onPress = ::applyEdit)
-                    2 -> FixedMathKeyMatrix(keys = remember { buildCalculusKeys() }, columns = 4, current = snapshot, onPress = ::applyEdit)
-                    3 -> FixedMathKeyMatrix(keys = remember { buildMatrixAndCasesKeys() }, columns = 4, current = snapshot, onPress = ::applyEdit)
-                    4 -> FixedMathKeyMatrix(keys = remember { buildFuncAndGreekKeys() }, columns = 6, current = snapshot, onPress = ::applyEdit)
+                    1 -> LettersAndGreekKeyboard(current = snapshot, onPress = ::applyEdit)
+                    2 -> FixedMathKeyMatrix(keys = remember { buildArrowsAndLogicKeys() }, columns = 6, current = snapshot, onPress = ::applyEdit)
+                    3 -> FixedMathKeyMatrix(keys = remember { buildCalculusKeys() }, columns = 4, current = snapshot, onPress = ::applyEdit)
+                    4 -> FixedMathKeyMatrix(keys = remember { buildMatrixAndCasesKeys() }, columns = 4, current = snapshot, onPress = ::applyEdit)
+                    5 -> FixedMathKeyMatrix(keys = remember { buildFunctionsOnlyKeys() }, columns = 5, current = snapshot, onPress = ::applyEdit)
                     else -> PresetFormulaGrid(
                         onInsertPreset = { presetLatex ->
                             val parsedPreset = LatexCodec.parseLatex(presetLatex)
@@ -643,6 +644,157 @@ private fun MiniStructChip(label: String, enabled: Boolean = true, onClick: () -
 }
 
 @Composable
+private fun LettersAndGreekKeyboard(
+    current: MathEditorSnapshot,
+    onPress: (MathEditorSnapshot) -> Unit
+) {
+    var uppercaseLatin by remember { mutableStateOf(false) }
+    val latinKeys = remember(uppercaseLatin) {
+        val letters = if (uppercaseLatin) ('A'..'Z') else ('a'..'z')
+        letters.map { ch ->
+            val s = ch.toString()
+            symKey(s, s, SymKind.VARIABLE, tier = KeyVisualTier.DIGIT_VAR)
+        }
+    }
+    val greekKeys = remember { buildGreekLettersKeys() }
+    val latinRows = remember(latinKeys) { latinKeys.chunked(7) }
+    val greekRows = remember(greekKeys) { greekKeys.chunked(7) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(220.dp)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        latinRows.forEachIndexed { rowIdx, rowKeys ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                rowKeys.forEach { key ->
+                    MathKeyButton(key = key, current = current, onPress = onPress, modifier = Modifier.weight(1f))
+                }
+                if (rowIdx == latinRows.lastIndex) {
+                    val toggleKey = MathKeySpec(
+                        label = if (uppercaseLatin) "a..z" else "A..Z",
+                        subHint = if (uppercaseLatin) "小写" else "大写",
+                        tier = KeyVisualTier.OPERATOR_ACCENT
+                    ) { s -> s }
+                    Surface(
+                        onClick = { uppercaseLatin = !uppercaseLatin },
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
+                        modifier = Modifier
+                            .weight(2f)
+                            .height(40.dp)
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                            modifier = Modifier.padding(horizontal = 2.dp)
+                        ) {
+                            Text(
+                                text = toggleKey.label,
+                                fontSize = 12.5.sp,
+                                fontFamily = FontFamily.Serif,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                            Text(
+                                text = toggleKey.subHint,
+                                fontSize = 8.5.sp,
+                                lineHeight = 9.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(
+            modifier = Modifier.padding(vertical = 4.dp, horizontal = 4.dp),
+            thickness = 0.8.dp,
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+        )
+
+        greekRows.forEach { rowKeys ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                rowKeys.forEach { key ->
+                    MathKeyButton(key = key, current = current, onPress = onPress, modifier = Modifier.weight(1f))
+                }
+                repeat((7 - rowKeys.size).coerceAtLeast(0)) {
+                    Spacer(Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MathKeyButton(
+    key: MathKeySpec,
+    current: MathEditorSnapshot,
+    onPress: (MathEditorSnapshot) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val (bg, fg) = when (key.tier) {
+        KeyVisualTier.DIGIT_VAR -> MaterialTheme.colorScheme.surfaceContainerHigh to MaterialTheme.colorScheme.onSurface
+        KeyVisualTier.TEMPLATE -> MaterialTheme.colorScheme.surfaceContainer to MaterialTheme.colorScheme.onSurface
+        KeyVisualTier.OPERATOR_ACCENT -> MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
+        KeyVisualTier.PRIMARY_CONFIRM -> MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
+    }
+    Surface(
+        onClick = { onPress(key.action(current)) },
+        shape = RoundedCornerShape(10.dp),
+        color = bg,
+        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
+        modifier = modifier.height(40.dp)
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+            modifier = Modifier.padding(horizontal = 2.dp)
+        ) {
+            Text(
+                text = key.label,
+                fontSize = if (key.label.length <= 3) 15.sp else 12.5.sp,
+                fontFamily = FontFamily.Serif,
+                fontStyle = if (key.label.length == 1 && key.label[0] in 'a'..'z') FontStyle.Italic else FontStyle.Normal,
+                fontWeight = if (key.tier == KeyVisualTier.OPERATOR_ACCENT || key.tier == KeyVisualTier.PRIMARY_CONFIRM) {
+                    FontWeight.SemiBold
+                } else {
+                    FontWeight.Medium
+                },
+                color = fg,
+                maxLines = 1,
+                softWrap = false
+            )
+            if (key.subHint.isNotEmpty()) {
+                Text(
+                    text = key.subHint,
+                    fontSize = 8.5.sp,
+                    lineHeight = 9.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun FixedMathKeyMatrix(
     keys: List<MathKeySpec>,
     columns: Int,
@@ -662,52 +814,7 @@ private fun FixedMathKeyMatrix(
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 rowKeys.forEach { key ->
-                    val (bg, fg) = when (key.tier) {
-                        KeyVisualTier.DIGIT_VAR -> MaterialTheme.colorScheme.surfaceContainerHigh to MaterialTheme.colorScheme.onSurface
-                        KeyVisualTier.TEMPLATE -> MaterialTheme.colorScheme.surfaceContainer to MaterialTheme.colorScheme.onSurface
-                        KeyVisualTier.OPERATOR_ACCENT -> MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
-                        KeyVisualTier.PRIMARY_CONFIRM -> MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
-                    }
-                    Surface(
-                        onClick = { onPress(key.action(current)) },
-                        shape = RoundedCornerShape(10.dp),
-                        color = bg,
-                        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(40.dp)
-                    ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center,
-                            modifier = Modifier.padding(horizontal = 2.dp)
-                        ) {
-                            Text(
-                                text = key.label,
-                                fontSize = if (key.label.length <= 3) 15.sp else 12.5.sp,
-                                fontFamily = FontFamily.Serif,
-                                fontStyle = if (key.label.length == 1 && key.label[0] in 'a'..'z') FontStyle.Italic else FontStyle.Normal,
-                                fontWeight = if (key.tier == KeyVisualTier.OPERATOR_ACCENT || key.tier == KeyVisualTier.PRIMARY_CONFIRM) {
-                                    FontWeight.SemiBold
-                                } else {
-                                    FontWeight.Medium
-                                },
-                                color = fg,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                            if (key.subHint.isNotEmpty()) {
-                                Text(
-                                    text = key.subHint,
-                                    fontSize = 8.5.sp,
-                                    lineHeight = 9.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            }
-                        }
-                    }
+                    MathKeyButton(key = key, current = current, onPress = onPress, modifier = Modifier.weight(1f))
                 }
                 repeat((columns - rowKeys.size).coerceAtLeast(0)) {
                     Spacer(Modifier.weight(1f))
@@ -782,7 +889,7 @@ private fun buildBasicDesmosKeys(): List<MathKeySpec> = listOf(
     symKey("7", "7", SymKind.NUMBER, tier = KeyVisualTier.DIGIT_VAR),
     symKey("8", "8", SymKind.NUMBER, tier = KeyVisualTier.DIGIT_VAR),
     symKey("9", "9", SymKind.NUMBER, tier = KeyVisualTier.DIGIT_VAR),
-    MathKeySpec("÷ /", "包裹分式", KeyVisualTier.OPERATOR_ACCENT) { s -> MathTreeOps.insertSmartFraction(s, wrapPrecedingTerm = true) },
+    symKey("÷", "\\div", SymKind.OPERATOR, tier = KeyVisualTier.OPERATOR_ACCENT),
 
     // Row 2
     MathKeySpec("a²", "平方", KeyVisualTier.TEMPLATE) { s ->
@@ -820,7 +927,7 @@ private fun buildBasicDesmosKeys(): List<MathKeySpec> = listOf(
 )
 
 private fun buildArrowsAndLogicKeys(): List<MathKeySpec> = listOf(
-    // Row 1 (5 cols): Core Implication & Evolution Arrows
+    // Row 1 (6 cols): Core Implication & Evolution Arrows
     symKey("⟹", "\\implies", SymKind.RELATION, "推出", KeyVisualTier.OPERATOR_ACCENT),
     symKey("⟺", "\\iff", SymKind.RELATION, "当且仅当", KeyVisualTier.OPERATOR_ACCENT),
     symKey("⟸", "\\impliedby", SymKind.RELATION, "被推出", KeyVisualTier.OPERATOR_ACCENT),
@@ -828,34 +935,39 @@ private fun buildArrowsAndLogicKeys(): List<MathKeySpec> = listOf(
     MathKeySpec("─□─▶", "条件箭头", KeyVisualTier.OPERATOR_ACCENT) { s ->
         MathTreeOps.insertNode(s, MathNode.ExtensibleArrow(ExtArrowKind.RIGHT_SINGLE))
     },
+    symKey("·", "\\cdot", SymKind.OPERATOR, "点乘", KeyVisualTier.OPERATOR_ACCENT),
 
-    // Row 2: Equilibrium & Standard Arrows
+    // Row 2: Equilibrium, Arrows & Ellipsis
     symKey("⇌", "\\rightleftharpoons", SymKind.RELATION, "可逆平衡"),
     symKey("→", "\\to", SymKind.RELATION, "趋近"),
     symKey("↦", "\\mapsto", SymKind.RELATION, "映射"),
     symKey("↑", "\\uparrow", SymKind.SYMBOL, "上升/气体"),
     symKey("↓", "\\downarrow", SymKind.SYMBOL, "沉淀/下降"),
+    symKey("⋯", "\\cdots", SymKind.SYMBOL, "中省略"),
 
-    // Row 3: Comparisons & Approximations
+    // Row 3: Comparisons, Approximations & Ellipsis
     symKey("≤", "\\le", SymKind.RELATION),
     symKey("≥", "\\ge", SymKind.RELATION),
     symKey("≠", "\\neq", SymKind.RELATION),
     symKey("≈", "\\approx", SymKind.RELATION),
     symKey("≡", "\\equiv", SymKind.RELATION),
+    symKey("…", "\\ldots", SymKind.SYMBOL, "底省略"),
 
-    // Row 4: Logic & Proof
+    // Row 4: Logic, Proof & Vertical Ellipsis
     symKey("∵", "\\because", SymKind.RELATION, "因为"),
     symKey("∴", "\\therefore", SymKind.RELATION, "所以"),
     symKey("∀", "\\forall", SymKind.SYMBOL, "任意"),
     symKey("∃", "\\exists", SymKind.SYMBOL, "存在"),
     symKey("±", "\\pm", SymKind.OPERATOR),
+    symKey("⋮", "\\vdots", SymKind.SYMBOL, "竖省略"),
 
-    // Row 5: Set Theory & Geometry
+    // Row 5: Set Theory, Geometry & Diagonal Ellipsis
     symKey("∈", "\\in", SymKind.RELATION),
     symKey("∉", "\\notin", SymKind.RELATION),
     symKey("⊆", "\\subseteq", SymKind.RELATION),
     symKey("∪", "\\cup", SymKind.OPERATOR),
-    symKey("∩", "\\cap", SymKind.OPERATOR)
+    symKey("∩", "\\cap", SymKind.OPERATOR),
+    symKey("⋱", "\\ddots", SymKind.SYMBOL, "斜省略")
 )
 
 private fun buildCalculusKeys(): List<MathKeySpec> = listOf(
@@ -968,43 +1080,82 @@ private fun buildMatrixAndCasesKeys(): List<MathKeySpec> = listOf(
     MathKeySpec("ẋ", "点导") { s -> MathTreeOps.insertNode(s, MathNode.Accent(AccentKind.DOT)) },
     MathKeySpec("[ □ ]", "中括号") { s -> MathTreeOps.insertNode(s, MathNode.Delimited("[", "]")) },
     MathKeySpec("{ □ }", "花括号") { s -> MathTreeOps.insertNode(s, MathNode.Delimited("{", "}")) },
-    MathKeySpec("‖ □ ‖", "范数") { s -> MathTreeOps.insertNode(s, MathNode.Delimited("‖", "‖")) }
+    MathKeySpec("‖ □ ‖", "范数") { s -> MathTreeOps.insertNode(s, MathNode.Delimited("‖", "‖")) },
+
+    MathKeySpec("ẍ", "二阶点") { s -> MathTreeOps.insertNode(s, MathNode.Accent(AccentKind.DDOT)) },
+    MathKeySpec("x⃛", "三阶点") { s -> MathTreeOps.insertNode(s, MathNode.Accent(AccentKind.DDDOT)) },
+    symKey("⋮", "\\vdots", SymKind.SYMBOL, "竖省略"),
+    symKey("⋱", "\\ddots", SymKind.SYMBOL, "斜省略")
 )
 
-private fun buildFuncAndGreekKeys(): List<MathKeySpec> = listOf(
-    // 6 cols × 5 rows = 30 keys
-    MathKeySpec("sin", tier = KeyVisualTier.OPERATOR_ACCENT) { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("sin")) },
-    MathKeySpec("cos", tier = KeyVisualTier.OPERATOR_ACCENT) { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("cos")) },
-    MathKeySpec("tan", tier = KeyVisualTier.OPERATOR_ACCENT) { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("tan")) },
-    MathKeySpec("ln", tier = KeyVisualTier.OPERATOR_ACCENT) { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("ln")) },
-    MathKeySpec("logₐ", tier = KeyVisualTier.OPERATOR_ACCENT) { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("log", subscript = MathSlot())) },
-    MathKeySpec("exp", tier = KeyVisualTier.OPERATOR_ACCENT) { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("exp")) },
-
-    MathKeySpec("arcsin") { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("arcsin")) },
-    MathKeySpec("arccos") { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("arccos")) },
-    MathKeySpec("arctan") { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("arctan")) },
-    symKey("⊥", "\\perp", SymKind.RELATION),
-    symKey("∥", "\\parallel", SymKind.RELATION),
-    symKey("∠", "\\angle", SymKind.SYMBOL),
-
+private fun buildGreekLettersKeys(): List<MathKeySpec> = listOf(
+    // Lowercase Greek (24 common letters)
     symKey("α", "\\alpha", SymKind.GREEK, tier = KeyVisualTier.DIGIT_VAR),
     symKey("β", "\\beta", SymKind.GREEK, tier = KeyVisualTier.DIGIT_VAR),
     symKey("γ", "\\gamma", SymKind.GREEK, tier = KeyVisualTier.DIGIT_VAR),
     symKey("δ", "\\delta", SymKind.GREEK, tier = KeyVisualTier.DIGIT_VAR),
     symKey("ε", "\\varepsilon", SymKind.GREEK, tier = KeyVisualTier.DIGIT_VAR),
+    symKey("ζ", "\\zeta", SymKind.GREEK, tier = KeyVisualTier.DIGIT_VAR),
+    symKey("η", "\\eta", SymKind.GREEK, tier = KeyVisualTier.DIGIT_VAR),
     symKey("θ", "\\theta", SymKind.GREEK, tier = KeyVisualTier.DIGIT_VAR),
-
+    symKey("ι", "\\iota", SymKind.GREEK, tier = KeyVisualTier.DIGIT_VAR),
+    symKey("κ", "\\kappa", SymKind.GREEK, tier = KeyVisualTier.DIGIT_VAR),
     symKey("λ", "\\lambda", SymKind.GREEK, tier = KeyVisualTier.DIGIT_VAR),
     symKey("μ", "\\mu", SymKind.GREEK, tier = KeyVisualTier.DIGIT_VAR),
+    symKey("ν", "\\nu", SymKind.GREEK, tier = KeyVisualTier.DIGIT_VAR),
+    symKey("ξ", "\\xi", SymKind.GREEK, tier = KeyVisualTier.DIGIT_VAR),
+    symKey("π", "\\pi", SymKind.GREEK, tier = KeyVisualTier.DIGIT_VAR),
     symKey("ρ", "\\rho", SymKind.GREEK, tier = KeyVisualTier.DIGIT_VAR),
     symKey("σ", "\\sigma", SymKind.GREEK, tier = KeyVisualTier.DIGIT_VAR),
     symKey("τ", "\\tau", SymKind.GREEK, tier = KeyVisualTier.DIGIT_VAR),
+    symKey("υ", "\\upsilon", SymKind.GREEK, tier = KeyVisualTier.DIGIT_VAR),
     symKey("φ", "\\varphi", SymKind.GREEK, tier = KeyVisualTier.DIGIT_VAR),
-
+    symKey("χ", "\\chi", SymKind.GREEK, tier = KeyVisualTier.DIGIT_VAR),
+    symKey("ψ", "\\psi", SymKind.GREEK, tier = KeyVisualTier.DIGIT_VAR),
     symKey("ω", "\\omega", SymKind.GREEK, tier = KeyVisualTier.DIGIT_VAR),
-    symKey("Δ", "\\Delta", SymKind.GREEK),
-    symKey("Σ", "\\Sigma", SymKind.GREEK),
-    symKey("Φ", "\\Phi", SymKind.GREEK),
-    symKey("Ω", "\\Omega", SymKind.GREEK),
+
+    // Uppercase Greek
+    symKey("Γ", "\\Gamma", SymKind.GREEK, tier = KeyVisualTier.TEMPLATE),
+    symKey("Δ", "\\Delta", SymKind.GREEK, tier = KeyVisualTier.TEMPLATE),
+    symKey("Θ", "\\Theta", SymKind.GREEK, tier = KeyVisualTier.TEMPLATE),
+    symKey("Λ", "\\Lambda", SymKind.GREEK, tier = KeyVisualTier.TEMPLATE),
+    symKey("Ξ", "\\Xi", SymKind.GREEK, tier = KeyVisualTier.TEMPLATE),
+    symKey("Π", "\\Pi", SymKind.GREEK, tier = KeyVisualTier.TEMPLATE),
+    symKey("Σ", "\\Sigma", SymKind.GREEK, tier = KeyVisualTier.TEMPLATE),
+    symKey("Φ", "\\Phi", SymKind.GREEK, tier = KeyVisualTier.TEMPLATE),
+    symKey("Ψ", "\\Psi", SymKind.GREEK, tier = KeyVisualTier.TEMPLATE),
+    symKey("Ω", "\\Omega", SymKind.GREEK, tier = KeyVisualTier.TEMPLATE)
+)
+
+private fun buildFunctionsOnlyKeys(): List<MathKeySpec> = listOf(
+    // 5 cols × 5 rows = 25 keys
+    MathKeySpec("sin", tier = KeyVisualTier.OPERATOR_ACCENT) { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("sin")) },
+    MathKeySpec("cos", tier = KeyVisualTier.OPERATOR_ACCENT) { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("cos")) },
+    MathKeySpec("tan", tier = KeyVisualTier.OPERATOR_ACCENT) { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("tan")) },
+    MathKeySpec("cot", tier = KeyVisualTier.OPERATOR_ACCENT) { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("cot")) },
+    MathKeySpec("sec", tier = KeyVisualTier.OPERATOR_ACCENT) { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("sec")) },
+
+    MathKeySpec("arcsin") { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("arcsin")) },
+    MathKeySpec("arccos") { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("arccos")) },
+    MathKeySpec("arctan") { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("arctan")) },
+    MathKeySpec("csc") { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("csc")) },
+    MathKeySpec("exp") { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("exp")) },
+
+    MathKeySpec("sinh") { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("sinh")) },
+    MathKeySpec("cosh") { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("cosh")) },
+    MathKeySpec("tanh") { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("tanh")) },
+    MathKeySpec("ln", tier = KeyVisualTier.OPERATOR_ACCENT) { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("ln")) },
+    MathKeySpec("logₐ", tier = KeyVisualTier.OPERATOR_ACCENT) { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("log", subscript = MathSlot())) },
+
+    MathKeySpec("max") { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("max")) },
+    MathKeySpec("min") { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("min")) },
+    MathKeySpec("det") { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("det")) },
+    MathKeySpec("arg") { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("arg")) },
+    MathKeySpec("gcd") { s -> MathTreeOps.insertNode(s, MathNode.FuncApply("gcd")) },
+
+    symKey("⊥", "\\perp", SymKind.RELATION),
+    symKey("∥", "\\parallel", SymKind.RELATION),
+    symKey("∠", "\\angle", SymKind.SYMBOL),
+    symKey("△", "\\triangle", SymKind.SYMBOL),
     symKey("°", "\\degree", SymKind.SYMBOL)
 )

@@ -41,7 +41,9 @@ enum class AccentKind {
     BAR,
     HAT,
     TILDE,
-    DOT
+    DOT,
+    DDOT,
+    DDDOT
 }
 
 enum class ExtArrowKind {

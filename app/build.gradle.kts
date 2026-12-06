@@ -52,8 +52,8 @@ android {
         applicationId = "com.mistdream.mistnote"
         minSdk = 26
         targetSdk = 36
-        versionCode = 7
-        versionName = "1.1.1-beta.1"
+        versionCode = 8
+        versionName = "1.1.1"
         manifestPlaceholders["appName"] = "MistNote"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

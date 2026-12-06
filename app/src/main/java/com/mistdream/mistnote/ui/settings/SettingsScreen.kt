@@ -30,8 +30,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -78,6 +76,7 @@ import com.mistdream.mistnote.data.ReleaseInfo
 import com.mistdream.mistnote.data.UpdateCheckResult
 import com.mistdream.mistnote.data.UpdateChecker
 import com.mistdream.mistnote.data.WebDavConfig
+import com.mistdream.mistnote.ui.components.VersionUpdateDialog
 import com.mistdream.mistnote.ui.components.rememberLiveImagePickerLauncher
 import com.mistdream.mistnote.ui.icons.MistIcons
 import com.mistdream.mistnote.ui.theme.MistMotion
@@ -99,13 +98,14 @@ fun SettingsScreen(
     autoContinueListOnEnter: Boolean,
     globalTags: List<NoteTag>,
     webDavConfigs: List<WebDavConfig>,
-    lockedRefreshHz: Int,
+    suppressStartupUpdatePrompt: Boolean,
     onUpdateTheme: (AppThemeMode, Boolean) -> Unit,
     onUpdateCustomThemeColor: (Long?) -> Unit,
     onRequestCropGlobalBackground: (Uri) -> Unit,
     onClearGlobalBackground: () -> Unit,
     onUpdateMaskAlpha: (Float) -> Unit,
     onUpdateAutoContinueList: (Boolean) -> Unit,
+    onUpdateSuppressStartupUpdatePrompt: (Boolean) -> Unit,
     onOpenTagManagement: () -> Unit,
     onOpenWebDavSettings: () -> Unit,
     onNavigateBack: () -> Unit
@@ -460,25 +460,7 @@ fun SettingsScreen(
                 }
             }
 
-            // 6. High Refresh Rate & LTPO Guard Status Card
-            item {
-                SettingsGroupCard(title = "高帧率与 LTPO 策略", icon = MistIcons.Settings) {
-                    Text(
-                        text = "窗口锁定刷新率：${lockedRefreshHz}Hz 高刷模式已激活",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "智能防过早降频守护已开启：在手势滑动、弹簧动画、编辑输入及状态落盘完全静止前维持满帧输出，静止冷却后自动交还系统省电。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-
-            // 7. About & Version Update Checker Card
+            // 6. About & Version Update Checker Card
             item {
                 SettingsGroupCard(title = "关于 MistNote 与版本更新", icon = MistIcons.Info) {
                     Row(
@@ -498,6 +480,30 @@ fun SettingsScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "启动时自动检查更新",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = "打开应用时检查 GitHub Releases 新版本并弹窗提示",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Switch(
+                            checked = !suppressStartupUpdatePrompt,
+                            onCheckedChange = { autoCheck -> onUpdateSuppressStartupUpdatePrompt(!autoCheck) }
+                        )
                     }
 
                     Spacer(Modifier.height(12.dp))
@@ -586,58 +592,12 @@ fun SettingsScreen(
     }
 
     availableRelease?.let { rel ->
-        AlertDialog(
-            onDismissRequest = { availableRelease = null },
-            title = { Text("发现新版本 ${rel.tagName}") },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 320.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = "当前版本：v$appVersionName → 最新版本：${rel.tagName}",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    if (rel.releaseNotes.isNotBlank()) {
-                        Text(
-                            text = rel.releaseNotes,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    } else {
-                        Text(
-                            text = "点击下方按钮前往 GitHub Release 页面下载更新安装包。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                Button(onClick = {
-                    val targetUrl = rel.apkDownloadUrl ?: rel.htmlUrl
-                    availableRelease = null
-                    openExternalUrl(targetUrl)
-                }) {
-                    Text("前往下载更新")
-                }
-            },
-            dismissButton = {
-                Row {
-                    if (rel.apkDownloadUrl != null) {
-                        TextButton(onClick = {
-                            val pageUrl = rel.htmlUrl
-                            availableRelease = null
-                            openExternalUrl(pageUrl)
-                        }) { Text("发布详情") }
-                    }
-                    TextButton(onClick = { availableRelease = null }) { Text("稍后") }
-                }
-            }
+        VersionUpdateDialog(
+            release = rel,
+            currentVersion = appVersionName,
+            showDontPromptAgainOption = false,
+            onDismiss = { availableRelease = null },
+            onOpenUrl = ::openExternalUrl
         )
     }
 }
