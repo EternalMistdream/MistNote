@@ -22,37 +22,23 @@ import java.io.File
 class MistNoteV110Test {
 
     @Test
-    fun webDavHierarchicalRule_notebookOverridesAndRestoresNoteOwnConfig() {
+    fun webDavNotebookRepoRule_onlyNotebookConfigDeterminesSyncTarget() {
         val cfgA = WebDavConfig(id = "wd_a", name = "坚果云", serverUrl = "https://dav.jianguoyun.com/dav", username = "u", password = "p", enabled = true)
-        val cfgB = WebDavConfig(id = "wd_b", name = "Nextcloud", serverUrl = "https://nc.example.com/dav", username = "u", password = "p", enabled = true)
-        val configs = listOf(cfgA, cfgB)
+        val cfgDisabled = WebDavConfig(id = "wd_off", name = "Disabled", serverUrl = "https://nc.example.com/dav", username = "u", password = "p", enabled = false)
+        val configs = listOf(cfgA, cfgDisabled)
 
-        // 1. Notebook sync ON (cfgA), note has its own preserved config (cfgB)
-        val nbEnabled = Notebook(id = "nb1", name = "分册A", webDavConfigId = "wd_a")
-        val note = NoteMeta(id = "n1", notebookId = "nb1", title = "测试笔记", webDavConfigId = "wd_b")
-        val r1 = WebDavSyncManager.resolveEffectiveSync(note, listOf(nbEnabled), configs)
-        assertEquals("wd_a", r1.effectiveConfig?.id)
-        assertTrue(r1.inheritedFromNotebook)
-        assertEquals("wd_b", r1.noteOwnConfigId) // Preserved!
+        val nbBound = Notebook(id = "nb1", name = "分册A", webDavConfigId = "wd_a")
+        val nbUnbound = Notebook(id = "nb2", name = "分册B", webDavConfigId = null)
+        val nbDisabled = Notebook(id = "nb3", name = "分册C", webDavConfigId = "wd_off")
+        val notebooks = listOf(nbBound, nbUnbound, nbDisabled)
 
-        // 2. Notebook sync turned OFF -> note's preserved independent config (cfgB) immediately resumes!
-        val nbDisabled = nbEnabled.copy(webDavConfigId = null)
-        val r2 = WebDavSyncManager.resolveEffectiveSync(note, listOf(nbDisabled), configs)
-        assertEquals("wd_b", r2.effectiveConfig?.id)
-        assertFalse(r2.inheritedFromNotebook)
+        val noteInBound = NoteMeta(id = "n1", notebookId = "nb1", title = "笔记1")
+        val noteInUnbound = NoteMeta(id = "n2", notebookId = "nb2", title = "笔记2")
+        val noteInDisabled = NoteMeta(id = "n3", notebookId = "nb3", title = "笔记3")
 
-        // 3. Cross-notebook move: moved to Notebook B (no sync) -> uses note's own cfgB; moved to Notebook C (cfgA) -> inherits cfgA
-        val nbNoSync = Notebook(id = "nb2", name = "分册B", webDavConfigId = null)
-        val nbWithSync = Notebook(id = "nb3", name = "分册C", webDavConfigId = "wd_a")
-        val movedToNoSync = note.copy(notebookId = "nb2")
-        val r3 = WebDavSyncManager.resolveEffectiveSync(movedToNoSync, listOf(nbEnabled, nbNoSync, nbWithSync), configs)
-        assertEquals("wd_b", r3.effectiveConfig?.id)
-        assertFalse(r3.inheritedFromNotebook)
-
-        val movedToSync = note.copy(notebookId = "nb3")
-        val r4 = WebDavSyncManager.resolveEffectiveSync(movedToSync, listOf(nbEnabled, nbNoSync, nbWithSync), configs)
-        assertEquals("wd_a", r4.effectiveConfig?.id)
-        assertTrue(r4.inheritedFromNotebook)
+        assertEquals("wd_a", WebDavSyncManager.resolveNoteConfig(noteInBound, notebooks, configs)?.id)
+        assertNull(WebDavSyncManager.resolveNoteConfig(noteInUnbound, notebooks, configs))
+        assertNull(WebDavSyncManager.resolveNoteConfig(noteInDisabled, notebooks, configs))
     }
 
     @Test
@@ -177,5 +163,9 @@ class MistNoteV110Test {
         assertEquals(0, UpdateChecker.compareSemanticVersions("1.1.0", "v1.1.0"))
         assertTrue(UpdateChecker.compareSemanticVersions("1.2.0", "v1.1.9") > 0)
         assertTrue(UpdateChecker.compareSemanticVersions("1.1.0", "v2.0.0-beta.1") < 0)
+        // SemVer 2.0.0 pre-release precedence rules
+        assertTrue(UpdateChecker.compareSemanticVersions("1.1.1-beta.1", "v1.1.1") < 0)
+        assertTrue(UpdateChecker.compareSemanticVersions("1.1.1-beta.1", "1.1.1-beta.2") < 0)
+        assertTrue(UpdateChecker.compareSemanticVersions("1.1.1", "1.1.1-beta.1") > 0)
     }
 }

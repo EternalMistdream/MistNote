@@ -657,4 +657,21 @@ object MistIcons {
             moveTo(12f, 8.2f); lineTo(12f, 8.4f)
         }
     }
+
+    val History: ImageVector = vector("History") {
+        path(
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.9f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        ) {
+            moveTo(4.2f, 9.2f)
+            curveTo(5.4f, 6.2f, 8.4f, 4.2f, 12f, 4.2f)
+            curveTo(16.6f, 4.2f, 20.2f, 7.8f, 20.2f, 12f)
+            curveTo(20.2f, 16.4f, 16.5f, 19.8f, 12f, 19.8f)
+            curveTo(8.5f, 19.8f, 5.6f, 17.7f, 4.4f, 14.8f)
+            moveTo(4.2f, 5.2f); lineTo(4.2f, 9.2f); lineTo(8.2f, 9.2f)
+            moveTo(12f, 8.0f); lineTo(12f, 12.2f); lineTo(15.0f, 14.0f)
+        }
+    }
 }

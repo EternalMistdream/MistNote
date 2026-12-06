@@ -54,7 +54,8 @@ class WorkspaceStateHolder(
                     if (it.id == stamped.id) {
                         stamped.copy(
                             sortOrder = it.sortOrder,
-                            webDavConfigId = it.webDavConfigId
+                            webDavConfigId = it.webDavConfigId,
+                            remoteRepoDirName = it.remoteRepoDirName
                         )
                     } else {
                         it
@@ -336,24 +337,33 @@ class WorkspaceStateHolder(
 
     fun deleteWebDavConfig(configId: String) {
         commitAndPersist { cur ->
+            val affectedNbIds = cur.notebooks.filter { it.webDavConfigId == configId }.map { it.id }.toSet()
             cur.copy(
                 webDavConfigs = cur.webDavConfigs.filterNot { it.id == configId },
                 notebooks = cur.notebooks.map { nb ->
-                    if (nb.webDavConfigId == configId) nb.copy(webDavConfigId = null) else nb
+                    if (nb.webDavConfigId == configId) {
+                        nb.copy(webDavConfigId = null, remoteRepoDirName = null)
+                    } else {
+                        nb
+                    }
                 },
                 notes = cur.notes.map { n ->
-                    var next = n
-                    if (next.webDavConfigId == configId) next = next.copy(webDavConfigId = null)
-                    if (next.lastSyncedConfigId == configId) {
-                        next = next.copy(
+                    if (n.lastSyncedConfigId == configId || n.notebookId in affectedNbIds) {
+                        n.copy(
+                            remoteFolderName = null,
                             lastSyncedConfigId = null,
                             lastSyncedHash = null,
                             lastSyncedEtag = null,
+                            lastSyncedLastModified = null,
+                            lastSyncedContentLength = null,
                             lastSyncedRemotePath = null,
-                            lastSyncedAt = null
+                            lastSyncedAt = null,
+                            cloudMissingOnLastSync = false,
+                            hasSyncConflict = false
                         )
+                    } else {
+                        n
                     }
-                    next
                 }
             )
         }
@@ -369,31 +379,93 @@ class WorkspaceStateHolder(
         }
     }
 
-    /**
-     * Sets or clears a Notebook's WebDAV sync target.
-     * IMPORTANT: Never touches or clears child notes' independent `webDavConfigId`!
-     */
     fun updateNotebookWebDavConfig(notebookId: String, configId: String?) {
         commitAndPersist { cur ->
             cur.copy(
                 notebooks = cur.notebooks.map { nb ->
-                    if (nb.id == notebookId) nb.copy(webDavConfigId = configId) else nb
+                    if (nb.id == notebookId) {
+                        if (nb.webDavConfigId != configId) {
+                            nb.copy(webDavConfigId = configId, remoteRepoDirName = null)
+                        } else {
+                            nb
+                        }
+                    } else {
+                        nb
+                    }
                 }
             )
         }
     }
 
-    /**
-     * Sets or clears a Note's independent WebDAV sync target.
-     */
-    fun updateNoteWebDavConfig(noteId: String, configId: String?) {
+    fun updateNotebookRemoteRepoDirName(notebookId: String, dirName: String?) {
         commitAndPersist { cur ->
             cur.copy(
-                notes = cur.notes.map { n ->
-                    if (n.id == noteId) n.copy(webDavConfigId = configId) else n
+                notebooks = cur.notebooks.map { nb ->
+                    if (nb.id == notebookId) nb.copy(remoteRepoDirName = dirName) else nb
                 }
             )
         }
+    }
+
+    fun updateNotebookAppearanceFromSync(
+        notebookId: String,
+        subtitle: String,
+        themeColor: Long,
+        coverPattern: CoverPattern,
+        coverImageUri: String?,
+        updatedAt: Long
+    ) {
+        commitAndPersist { cur ->
+            cur.copy(
+                notebooks = cur.notebooks.map { nb ->
+                    if (nb.id == notebookId) {
+                        nb.copy(
+                            subtitle = subtitle,
+                            themeColor = themeColor,
+                            coverPattern = coverPattern,
+                            coverImageUri = coverImageUri ?: nb.coverImageUri,
+                            updatedAt = updatedAt
+                        )
+                    } else {
+                        nb
+                    }
+                }
+            )
+        }
+    }
+
+    fun importNotebookBundle(bundle: MistNoteRepository.ImportedNotebookBundle): Notebook {
+        val now = System.currentTimeMillis()
+        val newNbId = UUID.randomUUID().toString()
+        val newNotebook = Notebook(
+            id = newNbId,
+            name = bundle.name,
+            subtitle = bundle.subtitle,
+            themeColor = bundle.themeColor,
+            coverPattern = bundle.coverPattern,
+            coverImageUri = bundle.coverImageUri,
+            isPinned = false,
+            sortOrder = _uiState.value.notebooks.size,
+            webDavConfigId = null,
+            createdAt = now,
+            updatedAt = now
+        )
+        upsertNotebook(newNotebook)
+
+        for (noteItem in bundle.notes) {
+            val resolvedTagIds = noteItem.tags.mapNotNull { t ->
+                createOrGetGlobalTag(t.name, t.colorArgb)?.id
+            }
+            createNoteWithId(
+                noteId = UUID.randomUUID().toString(),
+                notebookId = newNbId,
+                title = noteItem.title,
+                bodyMarkdown = noteItem.bodyMarkdown,
+                tagIds = resolvedTagIds,
+                isPinned = noteItem.isPinned
+            )
+        }
+        return _uiState.value.notebooks.find { it.id == newNbId } ?: newNotebook
     }
 
     fun updateNoteSyncMetadata(
@@ -403,19 +475,27 @@ class WorkspaceStateHolder(
         etag: String?,
         remotePath: String?,
         syncedAt: Long?,
-        cloudMissing: Boolean = false
+        cloudMissing: Boolean = false,
+        remoteFolderName: String? = null,
+        lastModified: String? = null,
+        contentLength: Long? = null,
+        hasConflict: Boolean = false
     ) {
         commitAndPersist { cur ->
             cur.copy(
                 notes = cur.notes.map { n ->
                     if (n.id == noteId) {
                         n.copy(
+                            remoteFolderName = remoteFolderName ?: n.remoteFolderName,
                             lastSyncedConfigId = configId,
                             lastSyncedHash = contentHash,
                             lastSyncedEtag = etag,
+                            lastSyncedLastModified = lastModified,
+                            lastSyncedContentLength = contentLength,
                             lastSyncedRemotePath = remotePath,
                             lastSyncedAt = syncedAt,
-                            cloudMissingOnLastSync = cloudMissing
+                            cloudMissingOnLastSync = cloudMissing,
+                            hasSyncConflict = hasConflict
                         )
                     } else {
                         n
@@ -433,6 +513,118 @@ class WorkspaceStateHolder(
                 }
             )
         }
+    }
+
+    fun updateNoteConflictState(noteId: String, hasConflict: Boolean) {
+        commitAndPersist { cur ->
+            cur.copy(
+                notes = cur.notes.map { n ->
+                    if (n.id == noteId) n.copy(hasSyncConflict = hasConflict) else n
+                }
+            )
+        }
+    }
+
+    fun updateNoteFullFromSync(
+        noteId: String,
+        notebookId: String,
+        title: String,
+        bodyMarkdown: String,
+        tagIds: List<String>,
+        isPinned: Boolean,
+        syncMetaUpdater: (NoteMeta) -> NoteMeta = { it }
+    ): NoteMeta {
+        val existing = _uiState.value.notes.find { it.id == noteId }
+        val baseWritten = repository.writeNoteMarkdown(
+            notebookId = notebookId,
+            noteId = noteId,
+            title = title,
+            bodyMarkdown = bodyMarkdown,
+            tagIds = tagIds,
+            existingMeta = existing
+        ).copy(isPinned = isPinned)
+        val finalMeta = syncMetaUpdater(baseWritten)
+        commitAndPersist { cur ->
+            val exists = cur.notes.any { it.id == noteId }
+            val updatedNotes = if (exists) {
+                cur.notes.map { if (it.id == noteId) finalMeta else it }
+            } else {
+                listOf(finalMeta) + cur.notes
+            }
+            cur.copy(
+                notes = updatedNotes,
+                notebooks = cur.notebooks.map {
+                    if (it.id == notebookId) it.copy(updatedAt = System.currentTimeMillis()) else it
+                }
+            )
+        }
+        return finalMeta
+    }
+
+    fun createNoteWithId(
+        noteId: String,
+        notebookId: String,
+        title: String,
+        bodyMarkdown: String,
+        tagIds: List<String> = emptyList(),
+        isPinned: Boolean = false
+    ): NoteDocument {
+        val created = repository.writeNoteMarkdown(
+            notebookId = notebookId,
+            noteId = noteId,
+            title = title,
+            bodyMarkdown = bodyMarkdown,
+            tagIds = tagIds,
+            existingMeta = null
+        ).copy(isPinned = isPinned)
+        commitAndPersist { cur ->
+            cur.copy(
+                notes = listOf(created) + cur.notes.filterNot { it.id == noteId },
+                notebooks = cur.notebooks.map {
+                    if (it.id == notebookId) it.copy(updatedAt = System.currentTimeMillis()) else it
+                }
+            )
+        }
+        return NoteDocument(created, bodyMarkdown)
+    }
+
+    fun createImportedNoteWithNewUuid(
+        title: String,
+        bodyMarkdown: String,
+        targetNotebookId: String
+    ): NoteDocument {
+        val newId = UUID.randomUUID().toString()
+        return createNoteWithId(
+            noteId = newId,
+            notebookId = targetNotebookId,
+            title = title,
+            bodyMarkdown = bodyMarkdown
+        )
+    }
+
+    fun overwriteNoteBodyFromImportOrRestore(
+        noteId: String,
+        newTitle: String,
+        newBodyMarkdown: String
+    ): NoteDocument? {
+        val existing = _uiState.value.notes.find { it.id == noteId } ?: return null
+        val updated = repository.writeNoteMarkdown(
+            notebookId = existing.notebookId,
+            noteId = noteId,
+            title = newTitle,
+            bodyMarkdown = newBodyMarkdown,
+            tagIds = existing.tagIds,
+            existingMeta = existing
+        )
+        commitAndPersist { cur ->
+            cur.copy(
+                notes = cur.notes.map { if (it.id == noteId) updated else it },
+                notebooks = cur.notebooks.map {
+                    if (it.id == existing.notebookId) it.copy(updatedAt = System.currentTimeMillis()) else it
+                }
+            )
+        }
+        return NoteDocument(updated, newBodyMarkdown)
     }
 
     fun importDownloadedNote(

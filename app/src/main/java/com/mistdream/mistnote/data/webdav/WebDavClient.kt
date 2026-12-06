@@ -13,6 +13,7 @@ import java.io.ByteArrayInputStream
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.xml.parsers.DocumentBuilderFactory
 
@@ -26,7 +27,8 @@ data class WebDavPutResult(
     val success: Boolean,
     val code: Int,
     val etag: String?,
-    val message: String
+    val message: String,
+    val lastModified: String? = null
 )
 
 data class WebDavRemoteEntry(
@@ -41,7 +43,9 @@ data class WebDavRemoteEntry(
 interface WebDavTransport {
     suspend fun testAndEnsureRoot(config: WebDavConfig, rootDirName: String = "MistNote"): WebDavOpResult
     suspend fun ensureDirectory(config: WebDavConfig, relativePath: String): WebDavOpResult
-    suspend fun exists(config: WebDavConfig, relativePath: String): Boolean
+    suspend fun stat(config: WebDavConfig, relativePath: String): RemoteStatResult
+    suspend fun exists(config: WebDavConfig, relativePath: String): Boolean =
+        stat(config, relativePath) is RemoteStatResult.Found
     suspend fun putBytes(
         config: WebDavConfig,
         relativePath: String,
@@ -49,8 +53,16 @@ interface WebDavTransport {
         contentType: String = "application/octet-stream"
     ): WebDavPutResult
     suspend fun move(config: WebDavConfig, fromRelativePath: String, toRelativePath: String): WebDavOpResult
-    suspend fun listDirectory(config: WebDavConfig, relativePath: String): Result<List<WebDavRemoteEntry>>
+    suspend fun delete(config: WebDavConfig, relativePath: String): WebDavOpResult
+    suspend fun listDirectoryDetailed(config: WebDavConfig, relativePath: String): RemoteListResult
+    suspend fun listDirectory(config: WebDavConfig, relativePath: String): Result<List<WebDavRemoteEntry>> =
+        when (val res = listDirectoryDetailed(config, relativePath)) {
+            is RemoteListResult.Found -> Result.success(res.entries)
+            RemoteListResult.NotFound -> Result.success(emptyList())
+            is RemoteListResult.Error -> Result.failure(IllegalStateException(res.message))
+        }
     suspend fun getBytes(config: WebDavConfig, relativePath: String): Result<ByteArray>
+    fun invalidateDirCache(configId: String, relativePrefix: String? = null) {}
 }
 
 class OkHttpWebDavTransport(
@@ -62,6 +74,21 @@ class OkHttpWebDavTransport(
         .followSslRedirects(true)
         .build()
 ) : WebDavTransport {
+
+    private val verifiedDirs = ConcurrentHashMap.newKeySet<String>()
+
+    override fun invalidateDirCache(configId: String, relativePrefix: String?) {
+        if (relativePrefix.isNullOrBlank()) {
+            verifiedDirs.removeIf { it.startsWith("$configId|") }
+        } else {
+            val cleaned = relativePrefix.replace('\\', '/').trim('/')
+            verifiedDirs.removeIf { key ->
+                if (!key.startsWith("$configId|")) return@removeIf false
+                val dir = key.substringAfter('|')
+                dir == cleaned || dir.startsWith("$cleaned/")
+            }
+        }
+    }
 
     companion object {
         private val XML_MEDIA_TYPE = "application/xml; charset=utf-8".toMediaType()
@@ -242,6 +269,9 @@ class OkHttpWebDavTransport(
             var current = ""
             for (seg in cleanSegments) {
                 current = if (current.isEmpty()) seg else "$current/$seg"
+                val cacheKey = "${config.id}|$current"
+                if (cacheKey in verifiedDirs) continue
+
                 val url = buildUrl(config.serverUrl, current, asDirectory = true)
                 try {
                     // Check existence first via PROPFIND Depth: 0 to avoid noisy 405 errors on strict servers
@@ -253,6 +283,7 @@ class OkHttpWebDavTransport(
                         .build()
                     val checkCode = client.newCall(checkReq).execute().use { it.code }
                     if (checkCode in 200..299 || checkCode == 207) {
+                        verifiedDirs.add(cacheKey)
                         continue
                     }
                     if (checkCode == 401 || checkCode == 403) {
@@ -268,6 +299,7 @@ class OkHttpWebDavTransport(
                     if (mkCode !in 200..299 && mkCode != 405 && mkCode != 301) {
                         return@withContext WebDavOpResult(false, mkCode, "创建目录 /$current 失败 (HTTP $mkCode)")
                     }
+                    verifiedDirs.add(cacheKey)
                 } catch (e: Exception) {
                     return@withContext WebDavOpResult(false, -1, "创建目录异常：${e.localizedMessage ?: e.javaClass.simpleName}")
                 }
@@ -275,7 +307,7 @@ class OkHttpWebDavTransport(
             WebDavOpResult(true, 201, "目录已就绪")
         }
 
-    override suspend fun exists(config: WebDavConfig, relativePath: String): Boolean =
+    override suspend fun stat(config: WebDavConfig, relativePath: String): RemoteStatResult =
         withContext(Dispatchers.IO) {
             val url = buildUrl(config.serverUrl, relativePath, asDirectory = false)
             try {
@@ -284,23 +316,72 @@ class OkHttpWebDavTransport(
                     .header("Authorization", authHeader(config))
                     .head()
                     .build()
-                val code = client.newCall(headReq).execute().use { it.code }
-                if (code in 200..299) return@withContext true
-                if (code == 405) {
-                    val propReq = Request.Builder()
-                        .url(url)
-                        .header("Authorization", authHeader(config))
-                        .header("Depth", "0")
-                        .method("PROPFIND", PROPFIND_BODY.toRequestBody(XML_MEDIA_TYPE))
-                        .build()
-                    val pCode = client.newCall(propReq).execute().use { it.code }
-                    return@withContext pCode in 200..299 || pCode == 207
+                client.newCall(headReq).execute().use { resp ->
+                    val code = resp.code
+                    when {
+                        code in 200..299 -> {
+                            val etag = resp.header("ETag")?.trim()?.trim('"')?.takeIf { it.isNotEmpty() }
+                            val lastMod = resp.header("Last-Modified")?.trim()?.takeIf { it.isNotEmpty() }
+                            val len = resp.header("Content-Length")?.trim()?.toLongOrNull()
+                            return@withContext RemoteStatResult.Found(etag, lastMod, len)
+                        }
+                        code == 404 -> return@withContext RemoteStatResult.NotFound
+                        code == 401 || code == 403 -> return@withContext RemoteStatResult.Error(code, "认证失败 ($code)")
+                        code != 405 -> return@withContext RemoteStatResult.Error(code, "探测云端失败 (HTTP $code)")
+                    }
                 }
-                false
-            } catch (_: Exception) {
-                false
+
+                // Fallback when server rejects HEAD with 405
+                val propReq = Request.Builder()
+                    .url(url)
+                    .header("Authorization", authHeader(config))
+                    .header("Depth", "0")
+                    .method("PROPFIND", PROPFIND_BODY.toRequestBody(XML_MEDIA_TYPE))
+                    .build()
+                client.newCall(propReq).execute().use { pResp ->
+                    val pCode = pResp.code
+                    when {
+                        pCode == 404 -> RemoteStatResult.NotFound
+                        pCode == 401 || pCode == 403 -> RemoteStatResult.Error(pCode, "认证失败 ($pCode)")
+                        pCode in 200..299 || pCode == 207 -> {
+                            val bytes = pResp.body?.bytes() ?: ByteArray(0)
+                            val parsed = parsePropfindSelfProps(bytes)
+                            RemoteStatResult.Found(
+                                etag = parsed.first ?: pResp.header("ETag")?.trim()?.trim('"')?.takeIf { it.isNotEmpty() },
+                                lastModified = parsed.second ?: pResp.header("Last-Modified")?.trim()?.takeIf { it.isNotEmpty() },
+                                contentLength = parsed.third ?: pResp.header("Content-Length")?.trim()?.toLongOrNull()
+                            )
+                        }
+                        else -> RemoteStatResult.Error(pCode, "探测云端失败 (HTTP $pCode)")
+                    }
+                }
+            } catch (e: Exception) {
+                RemoteStatResult.Error(-1, "网络异常：${e.localizedMessage ?: e.javaClass.simpleName}")
             }
         }
+
+    private fun parsePropfindSelfProps(xmlBytes: ByteArray): Triple<String?, String?, Long?> {
+        if (xmlBytes.isEmpty()) return Triple(null, null, null)
+        return try {
+            val factory = DocumentBuilderFactory.newInstance().apply {
+                isNamespaceAware = true
+                try {
+                    setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+                } catch (_: Exception) {
+                }
+            }
+            val doc = factory.newDocumentBuilder().parse(ByteArrayInputStream(xmlBytes))
+            val responses = doc.getElementsByTagNameNS("*", "response")
+            if (responses.length == 0) return Triple(null, null, null)
+            val respEl = responses.item(0) as? Element ?: return Triple(null, null, null)
+            val etag = firstChildTextByLocalName(respEl, "getetag")?.trim()?.trim('"')?.takeIf { it.isNotEmpty() }
+            val lastMod = firstChildTextByLocalName(respEl, "getlastmodified")?.trim()?.takeIf { it.isNotEmpty() }
+            val len = firstChildTextByLocalName(respEl, "getcontentlength")?.trim()?.toLongOrNull()
+            Triple(etag, lastMod, len)
+        } catch (_: Exception) {
+            Triple(null, null, null)
+        }
+    }
 
     override suspend fun putBytes(
         config: WebDavConfig,
@@ -316,12 +397,13 @@ class OkHttpWebDavTransport(
                 .put(bytes.toRequestBody(contentType.toMediaType()))
                 .build()
             client.newCall(req).execute().use { resp ->
-                val etag = resp.header("ETag")?.trim()?.trim('"')
+                val etag = resp.header("ETag")?.trim()?.trim('"')?.takeIf { it.isNotEmpty() }
+                val lastMod = resp.header("Last-Modified")?.trim()?.takeIf { it.isNotEmpty() }
                 if (resp.isSuccessful) {
-                    WebDavPutResult(true, resp.code, etag, "上传成功")
+                    WebDavPutResult(true, resp.code, etag, "上传成功", lastMod)
                 } else {
                     val hint = if (resp.code == 401 || resp.code == 403) "认证失败 (${resp.code})" else "上传失败 (HTTP ${resp.code})"
-                    WebDavPutResult(false, resp.code, etag, hint)
+                    WebDavPutResult(false, resp.code, etag, hint, lastMod)
                 }
             }
         } catch (e: Exception) {
@@ -343,6 +425,7 @@ class OkHttpWebDavTransport(
                     .build()
                 client.newCall(req).execute().use { resp ->
                     if (resp.code in 200..299) {
+                        invalidateDirCache(config.id, fromRelativePath)
                         WebDavOpResult(true, resp.code, "云端移动成功")
                     } else {
                         WebDavOpResult(false, resp.code, "云端移动失败 (HTTP ${resp.code})")
@@ -353,7 +436,30 @@ class OkHttpWebDavTransport(
             }
         }
 
-    override suspend fun listDirectory(config: WebDavConfig, relativePath: String): Result<List<WebDavRemoteEntry>> =
+    override suspend fun delete(config: WebDavConfig, relativePath: String): WebDavOpResult =
+        withContext(Dispatchers.IO) {
+            val url = buildUrl(config.serverUrl, relativePath, asDirectory = false)
+            try {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Authorization", authHeader(config))
+                    .delete()
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (resp.code in 200..299 || resp.code == 404) {
+                        invalidateDirCache(config.id, relativePath)
+                        WebDavOpResult(true, resp.code, "云端删除成功")
+                    } else {
+                        val hint = if (resp.code == 401 || resp.code == 403) "认证失败 (${resp.code})" else "云端删除失败 (HTTP ${resp.code})"
+                        WebDavOpResult(false, resp.code, hint)
+                    }
+                }
+            } catch (e: Exception) {
+                WebDavOpResult(false, -1, "云端删除异常：${e.localizedMessage ?: e.javaClass.simpleName}")
+            }
+        }
+
+    override suspend fun listDirectoryDetailed(config: WebDavConfig, relativePath: String): RemoteListResult =
         withContext(Dispatchers.IO) {
             val url = buildUrl(config.serverUrl, relativePath, asDirectory = true)
             try {
@@ -365,20 +471,20 @@ class OkHttpWebDavTransport(
                     .build()
                 client.newCall(req).execute().use { resp ->
                     if (resp.code == 401 || resp.code == 403) {
-                        return@withContext Result.failure(IllegalStateException("认证失败 (${resp.code})"))
+                        return@withContext RemoteListResult.Error(resp.code, "认证失败 (${resp.code})")
                     }
                     if (resp.code == 404) {
-                        return@withContext Result.success(emptyList())
+                        return@withContext RemoteListResult.NotFound
                     }
                     if (resp.code !in 200..299 && resp.code != 207) {
-                        return@withContext Result.failure(IllegalStateException("列目录失败 (HTTP ${resp.code})"))
+                        return@withContext RemoteListResult.Error(resp.code, "列目录失败 (HTTP ${resp.code})")
                     }
                     val bytes = resp.body?.bytes() ?: ByteArray(0)
-                    if (bytes.isEmpty()) return@withContext Result.success(emptyList())
-                    Result.success(parsePropfindXml(bytes, config.serverUrl, relativePath))
+                    if (bytes.isEmpty()) return@withContext RemoteListResult.Found(emptyList())
+                    RemoteListResult.Found(parsePropfindXml(bytes, config.serverUrl, relativePath))
                 }
             } catch (e: Exception) {
-                Result.failure(e)
+                RemoteListResult.Error(-1, "列目录异常：${e.localizedMessage ?: e.javaClass.simpleName}")
             }
         }
 

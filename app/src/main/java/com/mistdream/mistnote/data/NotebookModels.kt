@@ -52,6 +52,7 @@ data class Notebook(
     val isPinned: Boolean = false,
     val sortOrder: Int = 0,
     val webDavConfigId: String? = null,
+    val remoteRepoDirName: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
 )
@@ -79,15 +80,18 @@ data class NoteMeta(
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
     val lastOpenedAt: Long = updatedAt,
-    /** Independent note-level WebDAV config target. Preserved even when overridden by parent Notebook! */
-    val webDavConfigId: String? = null,
+    val remoteFolderName: String? = null,
     val lastSyncedConfigId: String? = null,
     val lastSyncedHash: String? = null,
     val lastSyncedEtag: String? = null,
+    val lastSyncedLastModified: String? = null,
+    val lastSyncedContentLength: Long? = null,
     val lastSyncedRemotePath: String? = null,
     val lastSyncedAt: Long? = null,
-    /** Set true when the file existed in the last sync snapshot, disappeared on WebDAV, and local content is unchanged. */
-    val cloudMissingOnLastSync: Boolean = false
+    /** Set true when the file existed in the last sync snapshot and returned HTTP 404 on WebDAV. */
+    val cloudMissingOnLastSync: Boolean = false,
+    /** Set true when a 3-way merge conflict is pending user resolution. */
+    val hasSyncConflict: Boolean = false
 )
 
 data class NoteDocument(
@@ -126,7 +130,9 @@ data class WebDavConfig(
 data class WebDavGlobalSettings(
     val wifiOnly: Boolean = false,
     /** Skip uploading attachments larger than this threshold (in MB). 0 means no limit. */
-    val maxAttachmentSizeMb: Int = 20
+    val maxAttachmentSizeMb: Int = 20,
+    /** Enable VS Code style block-level Diff3 merge screen on conflicts instead of simple 3-choice dialog. */
+    val advancedBlockMergeEnabled: Boolean = false
 )
 
 enum class SyncStatusKind {
@@ -134,6 +140,7 @@ enum class SyncStatusKind {
     UNSYNCED,
     SYNCING,
     SYNCED,
+    CONFLICT,
     FAILED
 }
 
@@ -141,16 +148,6 @@ data class NoteSyncUiState(
     val status: SyncStatusKind = SyncStatusKind.NONE,
     val message: String? = null,
     val updatedAt: Long = System.currentTimeMillis()
-)
-
-/**
- * Resolved effective WebDAV target for a note, accounting for Notebook-level override.
- */
-data class EffectiveSyncResolution(
-    val effectiveConfig: WebDavConfig?,
-    val inheritedFromNotebook: Boolean,
-    val notebookConfigId: String?,
-    val noteOwnConfigId: String?
 )
 
 /**

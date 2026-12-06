@@ -9,6 +9,11 @@ import android.util.Base64
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.core.content.FileProvider
+import com.mistdream.mistnote.data.webdav.LocalSyncRepoStore
+import com.mistdream.mistnote.data.webdav.RemoteRepoManifest
+import com.mistdream.mistnote.data.webdav.RemoteRepoNoteEntry
+import com.mistdream.mistnote.data.webdav.RemoteTagSnapshot
+import com.mistdream.mistnote.data.webdav.WebDavSyncManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedOutputStream
@@ -217,6 +222,125 @@ object ExportHelper {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(Intent.createChooser(shareIntent, "分享 Markdown 笔记"))
+    }
+
+    fun writeNotebookZipBundleToStream(
+        outputStream: OutputStream,
+        notebook: Notebook,
+        notesWithBodies: List<Pair<NoteMeta, String>>,
+        globalTags: List<NoteTag>
+    ) {
+        val tagMap = globalTags.associateBy { it.id }
+        val usedFolderNames = hashSetOf<String>()
+        val manifestNotes = mutableListOf<RemoteRepoNoteEntry>()
+
+        ZipOutputStream(BufferedOutputStream(outputStream)).use { zos ->
+            val coverFile = notebook.coverImageUri?.let { File(it) }?.takeIf { it.exists() && it.isFile }
+            var coverRelPath: String? = null
+            var coverSha256: String? = null
+            if (coverFile != null) {
+                val coverBytes = coverFile.readBytes()
+                val hash = LocalSyncRepoStore.computeSha256Hex(coverBytes)
+                val dotIdx = coverFile.name.lastIndexOf('.')
+                val ext = if (dotIdx >= 0) coverFile.name.substring(dotIdx).lowercase().take(10) else ".jpg"
+                val rel = ".mistnote-cover/${hash.take(24)}$ext"
+                coverRelPath = rel
+                coverSha256 = hash
+                zos.putNextEntry(ZipEntry(rel))
+                zos.write(coverBytes)
+                zos.closeEntry()
+            }
+
+            val writtenMediaPaths = hashSetOf<String>()
+            for ((note, body) in notesWithBodies) {
+                val safeTitle = sanitizeFileName(note.title.ifBlank { "未命名笔记" })
+                val folderName = if (safeTitle !in usedFolderNames) {
+                    safeTitle
+                } else {
+                    "${safeTitle}_${note.id.take(4)}"
+                }
+                usedFolderNames.add(folderName)
+                val mdFileName = "$safeTitle.md"
+
+                val prepared = WebDavSyncManager.prepareNotePayload(
+                    title = note.title,
+                    bodyMarkdown = body,
+                    maxAttachmentSizeMb = 0
+                )
+                zos.putNextEntry(ZipEntry("$folderName/$mdFileName"))
+                zos.write(prepared.fullMarkdown.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+
+                for (att in prepared.attachmentsToUpload) {
+                    val entryPath = "$folderName/${att.relativeMediaPath}"
+                    if (entryPath in writtenMediaPaths) continue
+                    writtenMediaPaths.add(entryPath)
+                    zos.putNextEntry(ZipEntry(entryPath))
+                    att.sourceFile.inputStream().use { input -> input.copyTo(zos) }
+                    zos.closeEntry()
+                }
+
+                val tagSnaps = note.tagIds.mapNotNull { tid ->
+                    tagMap[tid]?.let { RemoteTagSnapshot(it.name, it.colorArgb) }
+                }
+                manifestNotes.add(
+                    RemoteRepoNoteEntry(
+                        noteId = note.id,
+                        remoteFolderName = folderName,
+                        mdFileName = mdFileName,
+                        title = note.title,
+                        tags = tagSnaps,
+                        isPinned = note.isPinned,
+                        contentHash = prepared.contentSha256,
+                        updatedAt = note.updatedAt
+                    )
+                )
+            }
+
+            val manifest = RemoteRepoManifest(
+                schemaVersion = 1,
+                notebookId = notebook.id,
+                notebookName = notebook.name,
+                remoteRepoDirName = sanitizeFileName(notebook.name.ifBlank { "默认分册" }),
+                updatedAt = System.currentTimeMillis(),
+                subtitle = notebook.subtitle,
+                themeColor = notebook.themeColor,
+                coverPattern = notebook.coverPattern.name,
+                coverImageRelPath = coverRelPath,
+                coverImageSha256 = coverSha256,
+                notebookMetaUpdatedAt = notebook.updatedAt,
+                notes = manifestNotes
+            )
+            zos.putNextEntry(ZipEntry(WebDavSyncManager.MANIFEST_FILE_NAME))
+            zos.write(manifest.toJson().toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+        }
+    }
+
+    fun shareNotebookZip(
+        context: Context,
+        notebook: Notebook,
+        notesWithBodies: List<Pair<NoteMeta, String>>,
+        globalTags: List<NoteTag>
+    ) {
+        val safeName = sanitizeFileName(notebook.name.ifBlank { "默认分册" })
+        val shareDir = File(context.cacheDir, "share_exports").apply { mkdirs() }
+        val zipFile = File(shareDir, "$safeName.zip")
+        zipFile.outputStream().use { out ->
+            writeNotebookZipBundleToStream(out, notebook, notesWithBodies, globalTags)
+        }
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            zipFile
+        )
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/zip"
+            putExtra(Intent.EXTRA_SUBJECT, safeName)
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(shareIntent, "导出分册压缩包"))
     }
 
     fun printNoteAsPdf(context: Context, title: String, markdownBody: String) {

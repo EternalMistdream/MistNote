@@ -20,6 +20,7 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -33,15 +34,16 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.mistdream.mistnote.data.EffectiveSyncResolution
-import com.mistdream.mistnote.data.NoteDocument
+import com.mistdream.mistnote.data.NoteMeta
 import com.mistdream.mistnote.data.NoteSyncUiState
 import com.mistdream.mistnote.data.Notebook
 import com.mistdream.mistnote.data.SyncStatusKind
 import com.mistdream.mistnote.data.WebDavConfig
+import com.mistdream.mistnote.data.webdav.SimpleConflictChoice
 import com.mistdream.mistnote.data.webdav.WebDavRemoteEntry
 import com.mistdream.mistnote.data.webdav.WebDavSyncManager
 import com.mistdream.mistnote.ui.icons.MistIcons
@@ -80,6 +82,14 @@ fun SyncStatusBadge(
                 modifier = modifier.size(15.dp)
             )
         }
+        SyncStatusKind.CONFLICT -> {
+            Icon(
+                imageVector = MistIcons.CloudError,
+                contentDescription = syncState.message ?: "存在冲突",
+                tint = Color(0xFFE65100),
+                modifier = modifier.size(15.dp)
+            )
+        }
         SyncStatusKind.FAILED -> {
             Icon(
                 imageVector = MistIcons.CloudError,
@@ -110,14 +120,14 @@ fun NotebookSyncSettingsDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "开启分册同步后，该分册下所有笔记将强制跟随此配置；笔记自身的独立同步配置会被保留，关闭分册同步后自动恢复。",
+                    text = "开启分册同步后，该分册将作为独立 VCS 仓库进行双向同步，下属所有笔记自动跟随此账号同步。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
                 SyncOptionRow(
                     title = "不上传（默认）",
-                    subtitle = "仅保存在本地，下属笔记按各自独立规则同步",
+                    subtitle = "仅保存在本地，不参与自动云同步",
                     selected = selectedId == null,
                     enabled = true,
                     onClick = { selectedId = null }
@@ -173,128 +183,20 @@ fun NotebookSyncSettingsDialog(
 }
 
 /**
- * Note-level WebDAV Sync Settings Dialog.
- * Greys out & locks editing when parent Notebook has active WebDAV sync enabled,
- * while preserving and displaying the note's own saved config!
- */
-@Composable
-fun NoteSyncSettingsDialog(
-    noteTitle: String,
-    notebookName: String,
-    resolution: EffectiveSyncResolution,
-    configs: List<WebDavConfig>,
-    onSelectConfig: (String?) -> Unit,
-    onOpenWebDavSettings: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    val lockedByNotebook = resolution.inheritedFromNotebook
-    var selectedId by remember(resolution.noteOwnConfigId) { mutableStateOf(resolution.noteOwnConfigId) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("笔记同步设置") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = noteTitle.ifBlank { "未命名笔记" },
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-
-                if (lockedByNotebook) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = "当前正跟随所属分册「$notebookName」的同步设置（${resolution.effectiveConfig?.name ?: ""}）。本笔记原有独立配置已保留，关闭分册同步后将自动恢复生效。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.padding(10.dp)
-                        )
-                    }
-                }
-
-                SyncOptionRow(
-                    title = "不上传（默认）",
-                    subtitle = "仅本地保存",
-                    selected = selectedId == null,
-                    enabled = !lockedByNotebook,
-                    onClick = { selectedId = null }
-                )
-
-                if (configs.isEmpty()) {
-                    Text(
-                        text = "尚未配置 WebDAV 账号，请先前往设置添加。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                } else {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 240.dp)
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        configs.forEach { cfg ->
-                            SyncOptionRow(
-                                title = cfg.name,
-                                subtitle = if (cfg.enabled) cfg.serverUrl else "${cfg.serverUrl}（已停用）",
-                                selected = selectedId == cfg.id,
-                                enabled = !lockedByNotebook && cfg.enabled,
-                                onClick = { selectedId = cfg.id }
-                            )
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            if (!lockedByNotebook) {
-                TextButton(onClick = {
-                    onSelectConfig(selectedId)
-                    onDismiss()
-                }) {
-                    Text("保存", fontWeight = FontWeight.Bold)
-                }
-            } else {
-                TextButton(onClick = onDismiss) { Text("知道了") }
-            }
-        },
-        dismissButton = {
-            if (!lockedByNotebook) {
-                Row {
-                    if (configs.isEmpty()) {
-                        TextButton(onClick = {
-                            onDismiss()
-                            onOpenWebDavSettings()
-                        }) { Text("去配置") }
-                    }
-                    TextButton(onClick = onDismiss) { Text("取消") }
-                }
-            }
-        }
-    )
-}
-
-/**
- * Dialog shown when user clicks "手动上传 / 立即同步" on a note with NO default WebDAV target bound.
+ * Dialog shown when user clicks "立即同步 / 手动上传" on a note in an unbound Notebook.
  */
 @Composable
 fun ManualSyncTargetDialog(
     noteTitle: String,
+    notebookName: String,
     configs: List<WebDavConfig>,
-    onConfirmUpload: (configId: String, setAsDefault: Boolean) -> Unit,
+    onConfirmUpload: (configId: String, bindNotebook: Boolean) -> Unit,
     onOpenWebDavSettings: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val enabledConfigs = remember(configs) { configs.filter { it.enabled } }
     var selectedId by remember(enabledConfigs) { mutableStateOf(enabledConfigs.firstOrNull()?.id) }
-    var setAsDefault by remember { mutableStateOf(false) }
+    var bindNotebook by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -302,7 +204,7 @@ fun ManualSyncTargetDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "笔记「${noteTitle.ifBlank { "未命名笔记" }}」尚未绑定默认同步目标，请选择本次要上传的 WebDAV 账号：",
+                    text = "所属分册「$notebookName」尚未绑定同步账号，可为「${noteTitle.ifBlank { "未命名笔记" }}」临时上传一次，或顺便绑定分册：",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -334,9 +236,9 @@ fun ManualSyncTargetDialog(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Checkbox(checked = setAsDefault, onCheckedChange = { setAsDefault = it })
+                        Checkbox(checked = bindNotebook, onCheckedChange = { bindNotebook = it })
                         Spacer(Modifier.width(4.dp))
-                        Text("设为该笔记的默认同步目标", style = MaterialTheme.typography.bodyMedium)
+                        Text("同时将所属分册「$notebookName」绑定到此账号", style = MaterialTheme.typography.bodyMedium)
                     }
                 }
             }
@@ -344,7 +246,7 @@ fun ManualSyncTargetDialog(
         confirmButton = {
             if (enabledConfigs.isNotEmpty() && selectedId != null) {
                 TextButton(onClick = {
-                    onConfirmUpload(selectedId!!, setAsDefault)
+                    onConfirmUpload(selectedId!!, bindNotebook)
                     onDismiss()
                 }) {
                     Text("立即上传", fontWeight = FontWeight.Bold)
@@ -365,15 +267,200 @@ fun ManualSyncTargetDialog(
 }
 
 /**
+ * S8: Dialog shown when user taps the red "未同步" badge on a note whose cloud file returned 404.
+ */
+@Composable
+fun CloudMissingActionDialog(
+    note: NoteMeta,
+    onReuploadRestore: () -> Unit,
+    onConfirmDeleteLocal: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var confirmDeleteStep by remember(note.id) { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = if (confirmDeleteStep) "确认删除本地笔记？" else "云端文件已不存在"
+            )
+        },
+        text = {
+            Text(
+                text = if (confirmDeleteStep) {
+                    "确定要彻底删除本地笔记「${note.title}」吗？此操作无法撤销。"
+                } else {
+                    "上次同步的云端文件已被删除或移动，本地正文与图片已完整保留并置顶，请选择处理方式："
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        },
+        confirmButton = {
+            if (confirmDeleteStep) {
+                TextButton(onClick = {
+                    onDismiss()
+                    onConfirmDeleteLocal()
+                }) {
+                    Text("确认删除本地", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
+                }
+            } else {
+                TextButton(onClick = {
+                    onDismiss()
+                    onReuploadRestore()
+                }) {
+                    Text("重新上传恢复", fontWeight = FontWeight.Bold)
+                }
+            }
+        },
+        dismissButton = {
+            if (confirmDeleteStep) {
+                TextButton(onClick = { confirmDeleteStep = false }) { Text("返回") }
+            } else {
+                Row {
+                    TextButton(onClick = { confirmDeleteStep = true }) {
+                        Text("删除本地", color = MaterialTheme.colorScheme.error)
+                    }
+                    TextButton(onClick = onDismiss) { Text("取消") }
+                }
+            }
+        }
+    )
+}
+
+/**
+ * S6 (Simple mode): 3-choice conflict resolution dialog.
+ */
+@Composable
+fun SimpleConflictResolutionDialog(
+    note: NoteMeta,
+    onResolve: (SimpleConflictChoice) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var selected by remember(note.id) { mutableStateOf(SimpleConflictChoice.KEEP_BOTH_COPY) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("解决同步冲突") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "笔记「${note.title}」在本地与云端修改了同一段落（可在 WebDAV 设置中开启「高级块级冲突合并」进行逐块对比）。请选择处理方式：",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                SyncOptionRow(
+                    title = "均保留（推荐）",
+                    subtitle = "新建一篇「[冲突] ${note.title}」保留本地版本，当前笔记采用云端版本",
+                    selected = selected == SimpleConflictChoice.KEEP_BOTH_COPY,
+                    enabled = true,
+                    onClick = { selected = SimpleConflictChoice.KEEP_BOTH_COPY }
+                )
+                SyncOptionRow(
+                    title = "保留本地（覆盖云端）",
+                    subtitle = "先备份历史快照，再用本地内容覆盖云端",
+                    selected = selected == SimpleConflictChoice.KEEP_LOCAL,
+                    enabled = true,
+                    onClick = { selected = SimpleConflictChoice.KEEP_LOCAL }
+                )
+                SyncOptionRow(
+                    title = "采用云端（覆盖本地）",
+                    subtitle = "先备份本地进历史快照，再覆盖为云端版本",
+                    selected = selected == SimpleConflictChoice.USE_REMOTE,
+                    enabled = true,
+                    onClick = { selected = SimpleConflictChoice.USE_REMOTE }
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                onDismiss()
+                onResolve(selected)
+            }) {
+                Text("确认处理", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+enum class DuplicateImportAction {
+    IMPORT_AS_NEW,
+    VCS_MERGE_WITH_EXISTING,
+    BACKUP_AND_OVERWRITE
+}
+
+/**
+ * S12: Dialog shown when an external import (.md / .zip / WebDAV download) matches an existing title in the target notebook.
+ */
+@Composable
+fun DuplicateImportConflictDialog(
+    incomingTitle: String,
+    notebookName: String,
+    onAction: (DuplicateImportAction) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var selected by remember(incomingTitle) { mutableStateOf(DuplicateImportAction.IMPORT_AS_NEW) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("分册内已存在同名笔记") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "目标分册「$notebookName」中已有一篇名为「$incomingTitle」的笔记，请选择导入方式：",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                SyncOptionRow(
+                    title = "作为新笔记导入（推荐）",
+                    subtitle = "签发全新 UUID，与原笔记完全独立隔离、互不覆盖",
+                    selected = selected == DuplicateImportAction.IMPORT_AS_NEW,
+                    enabled = true,
+                    onClick = { selected = DuplicateImportAction.IMPORT_AS_NEW }
+                )
+                SyncOptionRow(
+                    title = "与已有笔记 VCS 对比合并",
+                    subtitle = "先备份原笔记进历史快照，再进入对比合并流程",
+                    selected = selected == DuplicateImportAction.VCS_MERGE_WITH_EXISTING,
+                    enabled = true,
+                    onClick = { selected = DuplicateImportAction.VCS_MERGE_WITH_EXISTING }
+                )
+                SyncOptionRow(
+                    title = "备份历史快照后覆盖",
+                    subtitle = "将原版存入最近 10 次历史快照，再用导入内容覆盖",
+                    selected = selected == DuplicateImportAction.BACKUP_AND_OVERWRITE,
+                    enabled = true,
+                    onClick = { selected = DuplicateImportAction.BACKUP_AND_OVERWRITE }
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                onDismiss()
+                onAction(selected)
+            }) {
+                Text("继续", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+/**
  * WebDAV Remote Browser & Download/Import Dialog (accessible from the Shelf Import menu).
  */
 @Composable
 fun WebDavImportBrowserDialog(
     configs: List<WebDavConfig>,
-    targetNotebookId: String,
     targetNotebookName: String,
     syncManager: WebDavSyncManager,
-    onImported: (NoteDocument) -> Unit,
+    onDownloadedCandidate: (title: String, bodyMarkdown: String) -> Unit,
+    onImportedNotebook: (Notebook) -> Unit = {},
     onOpenWebDavSettings: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -482,8 +569,42 @@ fun WebDavImportBrowserDialog(
                             color = MaterialTheme.colorScheme.error
                         )
                     } else {
+                        val hasNotebookManifest = entries.any {
+                            !it.isDirectory && it.displayName == WebDavSyncManager.MANIFEST_FILE_NAME
+                        }
+                        if (hasNotebookManifest && selectedConfig != null) {
+                            OutlinedButton(
+                                enabled = importingPath == null,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = {
+                                    val cfg = selectedConfig ?: return@OutlinedButton
+                                    importingPath = currentPath
+                                    errorMsg = null
+                                    scope.launch {
+                                        val res = syncManager.importRemoteNotebookRepo(cfg, currentPath)
+                                        importingPath = null
+                                        res.onSuccess { nb ->
+                                            onDismiss()
+                                            onImportedNotebook(nb)
+                                        }.onFailure { err ->
+                                            errorMsg = err.localizedMessage ?: "导入分册失败"
+                                        }
+                                    }
+                                }
+                            ) {
+                                Icon(MistIcons.Book, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = if (importingPath == currentPath) "正在导入整本分册…" else "导入整本分册（含封面与全部笔记）",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+
                         val visibleEntries = entries.filter {
-                            it.isDirectory && !it.displayName.equals("media", ignoreCase = true) ||
+                            (it.isDirectory && !it.displayName.equals("media", ignoreCase = true) && !it.displayName.startsWith(".")) ||
                                 it.displayName.endsWith(".md", ignoreCase = true) ||
                                 it.displayName.endsWith(".markdown", ignoreCase = true)
                         }
@@ -514,15 +635,14 @@ fun WebDavImportBrowserDialog(
                                                 importingPath = entry.relativePath
                                                 errorMsg = null
                                                 scope.launch {
-                                                    val res = syncManager.downloadAndImportNote(
+                                                    val res = syncManager.downloadWebDavImportCandidate(
                                                         config = cfg,
-                                                        remoteMdPath = entry.relativePath,
-                                                        targetNotebookId = targetNotebookId
+                                                        remoteMdPath = entry.relativePath
                                                     )
                                                     importingPath = null
-                                                    res.onSuccess { doc ->
-                                                        onImported(doc)
+                                                    res.onSuccess { (title, body) ->
                                                         onDismiss()
+                                                        onDownloadedCandidate(title, body)
                                                     }.onFailure { err ->
                                                         errorMsg = err.localizedMessage ?: "导入失败"
                                                     }

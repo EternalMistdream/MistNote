@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -179,6 +180,25 @@ fun WebDavSettingsScreen(
                             }
 
                             Spacer(Modifier.height(12.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("高级块级冲突合并（Diff3）", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                                    Text(
+                                        "开启后点击冲突笔记进入全屏逐块对比合并页；关闭则使用简易三选一弹窗",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = settings.advancedBlockMergeEnabled,
+                                    onCheckedChange = { onUpdateSettings(settings.copy(advancedBlockMergeEnabled = it)) }
+                                )
+                            }
+
+                            Spacer(Modifier.height(12.dp))
                             Text(
                                 text = "超大附件跳过阈值",
                                 style = MaterialTheme.typography.labelLarge,
@@ -213,13 +233,9 @@ fun WebDavSettingsScreen(
                                         syncingAll = true
                                         syncAllMessage = null
                                         scope.launch {
-                                            val (ok, fail) = syncManager.syncAllConfiguredNotes()
+                                            val summary = syncManager.syncAllConfiguredNotebooks(isManual = true)
                                             syncingAll = false
-                                            syncAllMessage = when {
-                                                ok == 0 && fail == 0 -> "暂无已绑定同步目标的笔记"
-                                                fail == 0 -> "已成功同步 $ok 篇笔记"
-                                                else -> "同步完成：成功 $ok 篇，失败 $fail 篇"
-                                            }
+                                            syncAllMessage = summary.toUserSummary("暂无已绑定 WebDAV 的分册")
                                         }
                                     }
                                 ) {
@@ -407,7 +423,7 @@ fun WebDavSettingsScreen(
         AlertDialog(
             onDismissRequest = { deletingConfig = null },
             title = { Text("删除 WebDAV 配置「${target.name}」？") },
-            text = { Text("删除后绑定到该账号的分册与笔记将自动切换为「不上传」，本地笔记文件不受影响。") },
+            text = { Text("删除后绑定到该账号的分册将自动切换为「不上传」，本地笔记文件不受影响。") },
             confirmButton = {
                 TextButton(onClick = {
                     onDeleteConfig(target.id)
@@ -454,7 +470,24 @@ private fun WebDavConfigEditorDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (initial == null) "添加 WebDAV 账号" else "编辑 WebDAV 账号") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.28f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "注意：同步时云端会自动生成 .mistnote-repo.json（及 .mistnote-cover/）等云同步版本控制文件，请勿自行修改或删除这些文件；日常 .md 笔记正文仍可在电脑端正常编辑。",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },

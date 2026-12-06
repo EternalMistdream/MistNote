@@ -40,6 +40,7 @@ import com.mistdream.mistnote.data.WorkspaceStateHolder
 import com.mistdream.mistnote.data.webdav.WebDavSyncManager
 import com.mistdream.mistnote.ui.components.PendingCropRequest
 import com.mistdream.mistnote.ui.components.UniversalImageCropperOverlay
+import com.mistdream.mistnote.ui.editor.ConflictMergeScreen
 import com.mistdream.mistnote.ui.editor.TyporaEditorScreen
 import com.mistdream.mistnote.ui.home.NotebookShelfScreen
 import com.mistdream.mistnote.ui.perf.HighRefreshRateController
@@ -57,6 +58,7 @@ import java.io.File
 private sealed interface AppRoute {
     data object Shelf : AppRoute
     data class NoteDetail(val doc: NoteDocument) : AppRoute
+    data class ConflictMerge(val noteId: String, val returnToNoteId: String? = null) : AppRoute
     data object Settings : AppRoute
     data object TagManagement : AppRoute
     data object WebDavSettings : AppRoute
@@ -78,8 +80,8 @@ class MainActivity : ComponentActivity() {
 
         // Sweep any orphaned camera temp files from previous interrupted sessions
         Thread { repository.cleanupStaleCameraCache(0L) }.start()
-        // Verify cloud sync snapshots in background to detect missing cloud files & refresh badges
-        syncManager.checkCloudSnapshotsAsync()
+        // Lightweight background repository sync check on startup (honors Wi-Fi only policy)
+        syncManager.syncAllConfiguredNotebooksAsync(isManual = false)
 
         setContent {
             MistNoteRoot(
@@ -179,6 +181,7 @@ private fun MistNoteRoot(
                     targetState = currentRoute,
                     transitionSpec = {
                         val isForward = targetState !is AppRoute.Shelf &&
+                            !(initialState is AppRoute.ConflictMerge && targetState is AppRoute.NoteDetail) &&
                             !((initialState is AppRoute.TagManagement || initialState is AppRoute.WebDavSettings) && targetState is AppRoute.Settings)
                         if (isForward) {
                             (slideInHorizontally(
@@ -204,6 +207,7 @@ private fun MistNoteRoot(
                         when (route) {
                             AppRoute.Shelf -> "shelf"
                             is AppRoute.NoteDetail -> "note_${route.doc.meta.id}"
+                            is AppRoute.ConflictMerge -> "conflict_${route.noteId}"
                             AppRoute.Settings -> "settings"
                             AppRoute.TagManagement -> "tag_mgmt"
                             AppRoute.WebDavSettings -> "webdav_settings"
@@ -221,6 +225,7 @@ private fun MistNoteRoot(
                                 selectedNotebookId = selectedNotebookId,
                                 noteSortOrder = uiState.noteSortOrder,
                                 webDavConfigs = uiState.webDavConfigs,
+                                webDavSettings = uiState.webDavSettings,
                                 hasGlobalBackground = bgBitmap != null,
                                 repository = stateHolder.repository,
                                 syncManager = syncManager,
@@ -239,7 +244,23 @@ private fun MistNoteRoot(
                                     currentRoute = AppRoute.NoteDetail(NoteDocument(latestMeta, md))
                                 },
                                 onSaveNotebook = { savedNb ->
+                                    val prevNb = stateHolder.uiState.value.notebooks.find { it.id == savedNb.id }
                                     stateHolder.upsertNotebook(savedNb)
+                                    if (prevNb != null && prevNb.name != savedNb.name) {
+                                        scope.launch {
+                                            syncManager.handleNotebookRenamed(savedNb.id, prevNb.name, savedNb.name)
+                                        }
+                                    } else if (prevNb != null && savedNb.webDavConfigId != null && (
+                                            prevNb.subtitle != savedNb.subtitle ||
+                                                prevNb.themeColor != savedNb.themeColor ||
+                                                prevNb.coverPattern != savedNb.coverPattern ||
+                                                prevNb.coverImageUri != savedNb.coverImageUri
+                                            )
+                                    ) {
+                                        scope.launch {
+                                            syncManager.syncNotebookRepo(savedNb.id, isManual = false)
+                                        }
+                                    }
                                 },
                                 onReorderNotebooks = { orderedIds ->
                                     stateHolder.reorderNotebooks(orderedIds)
@@ -251,8 +272,8 @@ private fun MistNoteRoot(
                                 onUpdateNotebookWebDavConfig = { nbId, cfgId ->
                                     stateHolder.updateNotebookWebDavConfig(nbId, cfgId)
                                 },
-                                onUpdateNoteWebDavConfig = { nId, cfgId ->
-                                    stateHolder.updateNoteWebDavConfig(nId, cfgId)
+                                onOpenConflictMerge = { noteId ->
+                                    currentRoute = AppRoute.ConflictMerge(noteId = noteId, returnToNoteId = null)
                                 },
                                 onRequestCropNotebookCover = { srcUri, onReady ->
                                     pendingCropRequest = PendingCropRequest(
@@ -270,20 +291,26 @@ private fun MistNoteRoot(
                                 },
                                 onRecordTagUsed = { tagId -> stateHolder.recordTagUsed(tagId) },
                                 onMoveNote = { meta, targetNbId ->
+                                    val prevNbId = meta.notebookId
                                     stateHolder.moveNote(meta.id, targetNbId)
-                                    syncManager.triggerAutoSyncImmediately(meta.id)
-                                },
-                                onDeleteNote = { meta -> stateHolder.deleteNote(meta.id) },
-                                onImportMdUri = { uri, targetNbId ->
                                     scope.launch {
-                                        val imported = stateHolder.importMarkdown(uri, targetNbId)
-                                        if (imported != null) {
-                                            currentRoute = AppRoute.NoteDetail(imported)
-                                        }
+                                        syncManager.handleNoteMoved(meta, prevNbId, targetNbId)
                                     }
                                 },
-                                onWebDavNoteImported = { doc ->
-                                    currentRoute = AppRoute.NoteDetail(doc)
+                                onDeleteNote = { meta ->
+                                    stateHolder.deleteNote(meta.id)
+                                    scope.launch {
+                                        syncManager.handleNoteDeletedLocally(meta)
+                                    }
+                                },
+                                onCreateImportedNote = { impTitle, impBody, targetNbId ->
+                                    stateHolder.createImportedNoteWithNewUuid(impTitle, impBody, targetNbId)
+                                },
+                                onImportNotebookBundle = { bundle ->
+                                    stateHolder.importNotebookBundle(bundle)
+                                },
+                                onOverwriteNoteFromImport = { noteId, impTitle, impBody ->
+                                    stateHolder.overwriteNoteBodyFromImportOrRestore(noteId, impTitle, impBody)
                                 },
                                 onOpenSettings = { currentRoute = AppRoute.Settings },
                                 onOpenWebDavSettings = { currentRoute = AppRoute.WebDavSettings }
@@ -299,6 +326,7 @@ private fun MistNoteRoot(
                                 globalTags = uiState.globalTags,
                                 recentTagIds = uiState.recentTagIds,
                                 webDavConfigs = uiState.webDavConfigs,
+                                webDavSettings = uiState.webDavSettings,
                                 hasGlobalBackground = bgBitmap != null,
                                 autoContinueListOnEnter = uiState.autoContinueListOnEnter,
                                 repository = stateHolder.repository,
@@ -317,24 +345,71 @@ private fun MistNoteRoot(
                                     stateHolder.createOrGetGlobalTag(name, color)
                                 },
                                 onRecordTagUsed = { tagId -> stateHolder.recordTagUsed(tagId) },
-                                onUpdateNoteWebDavConfig = { nId, cfgId ->
-                                    stateHolder.updateNoteWebDavConfig(nId, cfgId)
+                                onOpenConflictMerge = { noteId ->
+                                    screenActivityBusy = false
+                                    currentRoute = AppRoute.ConflictMerge(noteId = noteId, returnToNoteId = noteId)
                                 },
                                 onOpenWebDavSettings = {
                                     screenActivityBusy = false
                                     currentRoute = AppRoute.WebDavSettings
                                 },
                                 onCommitSaveSnapshot = { snapshot ->
+                                    val prevMeta = stateHolder.uiState.value.notes.find { it.id == route.doc.meta.id }
                                     stateHolder.saveNoteSnapshot(route.doc.meta.id, snapshot)
+                                    if (prevMeta != null && prevMeta.notebookId != snapshot.notebookId) {
+                                        scope.launch {
+                                            syncManager.handleNoteMoved(prevMeta, prevMeta.notebookId, snapshot.notebookId)
+                                        }
+                                    }
                                 },
                                 onDeleteNote = {
+                                    val deletedMeta = stateHolder.uiState.value.notes.find { it.id == route.doc.meta.id } ?: liveMeta
                                     stateHolder.deleteNote(route.doc.meta.id)
+                                    scope.launch {
+                                        syncManager.handleNoteDeletedLocally(deletedMeta)
+                                    }
                                     currentRoute = AppRoute.Shelf
                                 },
                                 onExitReadModeToShelf = {
                                     screenActivityBusy = false
                                     syncManager.flushPendingAutoSyncs()
                                     currentRoute = AppRoute.Shelf
+                                }
+                            )
+                        }
+
+                        is AppRoute.ConflictMerge -> {
+                            ConflictMergeScreen(
+                                noteId = route.noteId,
+                                syncManager = syncManager,
+                                hasGlobalBackground = bgBitmap != null,
+                                onResolved = {
+                                    val returnId = route.returnToNoteId
+                                    if (returnId != null) {
+                                        val latestMeta = stateHolder.uiState.value.notes.find { it.id == returnId }
+                                        if (latestMeta != null) {
+                                            val md = stateHolder.repository.readNoteMarkdown(latestMeta)
+                                            currentRoute = AppRoute.NoteDetail(NoteDocument(latestMeta, md))
+                                        } else {
+                                            currentRoute = AppRoute.Shelf
+                                        }
+                                    } else {
+                                        currentRoute = AppRoute.Shelf
+                                    }
+                                },
+                                onNavigateBack = {
+                                    val returnId = route.returnToNoteId
+                                    if (returnId != null) {
+                                        val latestMeta = stateHolder.uiState.value.notes.find { it.id == returnId }
+                                        if (latestMeta != null) {
+                                            val md = stateHolder.repository.readNoteMarkdown(latestMeta)
+                                            currentRoute = AppRoute.NoteDetail(NoteDocument(latestMeta, md))
+                                        } else {
+                                            currentRoute = AppRoute.Shelf
+                                        }
+                                    } else {
+                                        currentRoute = AppRoute.Shelf
+                                    }
                                 }
                             )
                         }

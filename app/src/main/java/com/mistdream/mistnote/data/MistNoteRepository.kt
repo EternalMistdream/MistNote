@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.provider.OpenableColumns
+import com.mistdream.mistnote.data.webdav.RemoteRepoManifest
+import com.mistdream.mistnote.data.webdav.RemoteTagSnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -16,9 +18,26 @@ import java.net.URLDecoder
 import java.util.UUID
 import java.util.zip.ZipInputStream
 
-class MistNoteRepository(private val context: Context) {
+class MistNoteRepository(
+    private val context: Context?,
+    private val rootDir: File,
+    private val enablePersistence: Boolean = true
+) {
+    constructor(context: Context) : this(
+        context = context,
+        rootDir = File(context.filesDir, "mistnote_workspace").apply { mkdirs() },
+        enablePersistence = true
+    )
 
-    private val rootDir = File(context.filesDir, "mistnote_workspace").apply { mkdirs() }
+    constructor(rootDir: File, enablePersistence: Boolean = false) : this(
+        context = null,
+        rootDir = rootDir.apply { mkdirs() },
+        enablePersistence = enablePersistence
+    )
+
+    val workspaceRootDir: File
+        get() = rootDir
+
     private val notebooksDir = File(rootDir, "notebooks").apply { mkdirs() }
     private val coversDir = File(rootDir, "covers").apply { mkdirs() }
     private val backgroundsDir = File(rootDir, "backgrounds").apply { mkdirs() }
@@ -27,6 +46,9 @@ class MistNoteRepository(private val context: Context) {
 
     @Synchronized
     fun loadWorkspace(): WorkspaceUiState {
+        if (!enablePersistence) {
+            return WorkspaceUiState()
+        }
         if (!metaFile.exists()) {
             val initial = createInitialSeed()
             saveWorkspaceInternal(initial)
@@ -50,7 +72,8 @@ class MistNoteRepository(private val context: Context) {
             val webDavSettings = if (webDavSettingsObj != null) {
                 WebDavGlobalSettings(
                     wifiOnly = webDavSettingsObj.optBoolean("wifiOnly", false),
-                    maxAttachmentSizeMb = webDavSettingsObj.optInt("maxAttachmentSizeMb", 20).coerceIn(0, 500)
+                    maxAttachmentSizeMb = webDavSettingsObj.optInt("maxAttachmentSizeMb", 20).coerceIn(0, 500),
+                    advancedBlockMergeEnabled = webDavSettingsObj.optBoolean("advancedBlockMergeEnabled", false)
                 )
             } else {
                 WebDavGlobalSettings()
@@ -123,6 +146,8 @@ class MistNoteRepository(private val context: Context) {
 
                     val nbWebDavId = obj.optString("webDavConfigId", "")
                         .takeIf { it.isNotBlank() && it in validWebDavIds }
+                    val nbRemoteRepoDir = obj.optString("remoteRepoDirName", "")
+                        .takeIf { it.isNotBlank() }
 
                     add(
                         Notebook(
@@ -135,6 +160,7 @@ class MistNoteRepository(private val context: Context) {
                             isPinned = obj.optBoolean("isPinned", false),
                             sortOrder = explicitOrder,
                             webDavConfigId = nbWebDavId,
+                            remoteRepoDirName = nbRemoteRepoDir,
                             createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
                             updatedAt = obj.optLong("updatedAt", System.currentTimeMillis())
                         )
@@ -165,14 +191,21 @@ class MistNoteRepository(private val context: Context) {
                     }
                     val updatedTs = obj.optLong("updatedAt", System.currentTimeMillis())
                     val lastOpenedTs = obj.optLong("lastOpenedAt", updatedTs)
-                    val noteWebDavId = obj.optString("webDavConfigId", "")
-                        .takeIf { it.isNotBlank() && it in validWebDavIds }
+                    // Legacy note-level `webDavConfigId` in old JSON is safely ignored.
+                    val remoteFolderName = obj.optString("remoteFolderName", "").takeIf { it.isNotBlank() }
                     val syncedCfgId = obj.optString("lastSyncedConfigId", "").takeIf { it.isNotBlank() }
                     val syncedHash = obj.optString("lastSyncedHash", "").takeIf { it.isNotBlank() }
                     val syncedEtag = obj.optString("lastSyncedEtag", "").takeIf { it.isNotBlank() }
+                    val syncedLastModified = obj.optString("lastSyncedLastModified", "").takeIf { it.isNotBlank() }
+                    val syncedContentLength = if (obj.has("lastSyncedContentLength") && !obj.isNull("lastSyncedContentLength")) {
+                        obj.optLong("lastSyncedContentLength")
+                    } else {
+                        null
+                    }
                     val syncedRemote = obj.optString("lastSyncedRemotePath", "").takeIf { it.isNotBlank() }
                     val syncedAt = if (obj.has("lastSyncedAt") && !obj.isNull("lastSyncedAt")) obj.optLong("lastSyncedAt") else null
                     val cloudMissing = obj.optBoolean("cloudMissingOnLastSync", false)
+                    val hasConflict = obj.optBoolean("hasSyncConflict", false)
                     add(
                         NoteMeta(
                             id = obj.getString("id"),
@@ -187,13 +220,16 @@ class MistNoteRepository(private val context: Context) {
                             createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
                             updatedAt = updatedTs,
                             lastOpenedAt = lastOpenedTs,
-                            webDavConfigId = noteWebDavId,
+                            remoteFolderName = remoteFolderName,
                             lastSyncedConfigId = syncedCfgId,
                             lastSyncedHash = syncedHash,
                             lastSyncedEtag = syncedEtag,
+                            lastSyncedLastModified = syncedLastModified,
+                            lastSyncedContentLength = syncedContentLength,
                             lastSyncedRemotePath = syncedRemote,
                             lastSyncedAt = syncedAt,
-                            cloudMissingOnLastSync = cloudMissing
+                            cloudMissingOnLastSync = cloudMissing,
+                            hasSyncConflict = hasConflict
                         )
                     )
                 }
@@ -246,6 +282,7 @@ class MistNoteRepository(private val context: Context) {
 
     @Synchronized
     fun saveWorkspace(state: WorkspaceUiState) {
+        if (!enablePersistence) return
         saveWorkspaceInternal(state)
     }
 
@@ -266,6 +303,7 @@ class MistNoteRepository(private val context: Context) {
         val wdSettingsObj = JSONObject().apply {
             put("wifiOnly", state.webDavSettings.wifiOnly)
             put("maxAttachmentSizeMb", state.webDavSettings.maxAttachmentSizeMb)
+            put("advancedBlockMergeEnabled", state.webDavSettings.advancedBlockMergeEnabled)
         }
         root.put("webDavSettings", wdSettingsObj)
 
@@ -314,6 +352,9 @@ class MistNoteRepository(private val context: Context) {
             if (!nb.webDavConfigId.isNullOrBlank()) {
                 obj.put("webDavConfigId", nb.webDavConfigId)
             }
+            if (!nb.remoteRepoDirName.isNullOrBlank()) {
+                obj.put("remoteRepoDirName", nb.remoteRepoDirName)
+            }
             obj.put("createdAt", nb.createdAt)
             obj.put("updatedAt", nb.updatedAt)
             nbArr.put(obj)
@@ -337,13 +378,16 @@ class MistNoteRepository(private val context: Context) {
             obj.put("createdAt", n.createdAt)
             obj.put("updatedAt", n.updatedAt)
             obj.put("lastOpenedAt", n.lastOpenedAt)
-            if (!n.webDavConfigId.isNullOrBlank()) obj.put("webDavConfigId", n.webDavConfigId)
+            if (!n.remoteFolderName.isNullOrBlank()) obj.put("remoteFolderName", n.remoteFolderName)
             if (!n.lastSyncedConfigId.isNullOrBlank()) obj.put("lastSyncedConfigId", n.lastSyncedConfigId)
             if (!n.lastSyncedHash.isNullOrBlank()) obj.put("lastSyncedHash", n.lastSyncedHash)
             if (!n.lastSyncedEtag.isNullOrBlank()) obj.put("lastSyncedEtag", n.lastSyncedEtag)
+            if (!n.lastSyncedLastModified.isNullOrBlank()) obj.put("lastSyncedLastModified", n.lastSyncedLastModified)
+            if (n.lastSyncedContentLength != null) obj.put("lastSyncedContentLength", n.lastSyncedContentLength)
             if (!n.lastSyncedRemotePath.isNullOrBlank()) obj.put("lastSyncedRemotePath", n.lastSyncedRemotePath)
             if (n.lastSyncedAt != null) obj.put("lastSyncedAt", n.lastSyncedAt)
             if (n.cloudMissingOnLastSync) obj.put("cloudMissingOnLastSync", true)
+            if (n.hasSyncConflict) obj.put("hasSyncConflict", true)
             notesArr.put(obj)
         }
         root.put("notes", notesArr)
@@ -364,6 +408,12 @@ class MistNoteRepository(private val context: Context) {
         } else {
             raw
         }
+    }
+
+    fun readNoteFullDiskMarkdown(meta: NoteMeta): String {
+        val body = readNoteMarkdown(meta)
+        val cleanTitle = meta.title.trim().ifBlank { "未命名笔记" }
+        return "# $cleanTitle\n\n$body"
     }
 
     fun writeNoteMarkdown(
@@ -396,13 +446,16 @@ class MistNoteRepository(private val context: Context) {
             createdAt = existingMeta?.createdAt ?: now,
             updatedAt = now,
             lastOpenedAt = existingMeta?.lastOpenedAt ?: now,
-            webDavConfigId = existingMeta?.webDavConfigId,
+            remoteFolderName = existingMeta?.remoteFolderName,
             lastSyncedConfigId = existingMeta?.lastSyncedConfigId,
             lastSyncedHash = existingMeta?.lastSyncedHash,
             lastSyncedEtag = existingMeta?.lastSyncedEtag,
+            lastSyncedLastModified = existingMeta?.lastSyncedLastModified,
+            lastSyncedContentLength = existingMeta?.lastSyncedContentLength,
             lastSyncedRemotePath = existingMeta?.lastSyncedRemotePath,
             lastSyncedAt = existingMeta?.lastSyncedAt,
-            cloudMissingOnLastSync = existingMeta?.cloudMissingOnLastSync ?: false
+            cloudMissingOnLastSync = existingMeta?.cloudMissingOnLastSync ?: false,
+            hasSyncConflict = existingMeta?.hasSyncConflict ?: false
         )
     }
 
@@ -454,7 +507,8 @@ class MistNoteRepository(private val context: Context) {
         }
 
     fun createCameraTempFile(): File {
-        val cacheCam = File(context.cacheDir, "camera_raw").apply { mkdirs() }
+        val cacheBase = context?.cacheDir ?: rootDir
+        val cacheCam = File(cacheBase, "camera_raw").apply { mkdirs() }
         return File(cacheCam, "cam_raw_${System.currentTimeMillis()}.jpg")
     }
 
@@ -468,7 +522,8 @@ class MistNoteRepository(private val context: Context) {
 
     fun cleanupStaleCameraCache(maxAgeMs: Long = 10 * 60 * 1000L) {
         try {
-            val cacheCam = File(context.cacheDir, "camera_raw")
+            val cacheBase = context?.cacheDir ?: rootDir
+            val cacheCam = File(cacheBase, "camera_raw")
             if (!cacheCam.exists() || !cacheCam.isDirectory) return
             val cutoff = System.currentTimeMillis() - maxAgeMs
             cacheCam.listFiles()?.forEach { f ->
@@ -493,6 +548,19 @@ class MistNoteRepository(private val context: Context) {
         }
     }
 
+    fun saveCoverBytes(bytes: ByteArray, preferredName: String): String? {
+        return try {
+            coversDir.mkdirs()
+            val dotIdx = preferredName.lastIndexOf('.')
+            val ext = if (dotIdx >= 0) preferredName.substring(dotIdx).take(10) else ".jpg"
+            val dest = File(coversDir, "cover_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}$ext")
+            dest.writeBytes(bytes)
+            dest.absolutePath
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun importNoteFromRawMarkdown(
         rawMarkdown: String,
         fallbackTitle: String,
@@ -509,10 +577,32 @@ class MistNoteRepository(private val context: Context) {
         return meta to parsedBody
     }
 
-    suspend fun importMarkdownUri(uri: Uri, targetNotebookId: String): Pair<NoteMeta, String>? =
+    data class ImportedNotebookNote(
+        val title: String,
+        val bodyMarkdown: String,
+        val tags: List<RemoteTagSnapshot>,
+        val isPinned: Boolean
+    )
+
+    data class ImportedNotebookBundle(
+        val name: String,
+        val subtitle: String,
+        val themeColor: Long,
+        val coverPattern: CoverPattern,
+        val coverImageUri: String?,
+        val notes: List<ImportedNotebookNote>
+    )
+
+    sealed interface ParsedImportResult {
+        data class SingleNote(val title: String, val bodyMarkdown: String) : ParsedImportResult
+        data class NotebookBundle(val bundle: ImportedNotebookBundle) : ParsedImportResult
+    }
+
+    suspend fun parseImportFromUri(uri: Uri): ParsedImportResult? =
         withContext(Dispatchers.IO) {
+            val ctx = context ?: return@withContext null
             try {
-                val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                val rawBytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                     ?: return@withContext null
                 val displayName = queryDisplayName(uri)
                 val looksLikeZip = (displayName?.endsWith(".zip", ignoreCase = true) == true) ||
@@ -523,34 +613,181 @@ class MistNoteRepository(private val context: Context) {
 
                 if (looksLikeZip) {
                     val fallbackTitle = displayName?.removeSuffix(".zip")?.ifBlank { "导入笔记" } ?: "导入笔记"
-                    return@withContext importZipBundleFromStream(
+                    return@withContext parseZipStreamAsNotebookOrNote(
                         inputStream = ByteArrayInputStream(rawBytes),
-                        fallbackTitle = fallbackTitle,
-                        targetNotebookId = targetNotebookId
+                        fallbackTitle = fallbackTitle
                     )
                 }
 
                 val rawText = rawBytes.toString(Charsets.UTF_8)
                 val fileName = displayName?.removeSuffix(".md")?.removeSuffix(".markdown")?.removeSuffix(".txt")
-                val (parsedTitle, parsedBody) = splitImportedTitleAndBody(rawText, fileName)
-                val noteId = UUID.randomUUID().toString()
-                val meta = writeNoteMarkdown(
-                    notebookId = targetNotebookId,
-                    noteId = noteId,
-                    title = parsedTitle,
-                    bodyMarkdown = parsedBody
-                )
-                meta to parsedBody
+                val (title, body) = splitImportedTitleAndBody(rawText, fileName)
+                ParsedImportResult.SingleNote(title, body)
             } catch (_: Exception) {
                 null
             }
         }
 
-    fun importZipBundleFromStream(
+    fun parseZipStreamAsNotebookOrNote(
         inputStream: InputStream,
-        fallbackTitle: String,
-        targetNotebookId: String
-    ): Pair<NoteMeta, String>? {
+        fallbackTitle: String
+    ): ParsedImportResult? {
+        return try {
+            val entryBytesByPath = linkedMapOf<String, ByteArray>()
+            ZipInputStream(BufferedInputStream(inputStream)).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    if (!entry.isDirectory) {
+                        val normalized = normalizeZipEntryPath(entry.name)
+                        if (normalized != null && !normalized.lowercase().startsWith("__macosx/")) {
+                            entryBytesByPath[normalized] = zis.readBytes()
+                        }
+                    }
+                    zis.closeEntry()
+                    entry = zis.nextEntry
+                }
+            }
+            if (entryBytesByPath.isEmpty()) return null
+
+            val manifestKey = entryBytesByPath.keys.firstOrNull { key ->
+                key == ".mistnote-repo.json" ||
+                    (key.endsWith("/.mistnote-repo.json") && key.count { it == '/' } == 1)
+            }
+            val manifest = manifestKey?.let { key ->
+                RemoteRepoManifest.fromJson(entryBytesByPath[key]!!.toString(Charsets.UTF_8))
+            }
+
+            if (manifest != null) {
+                val rootPrefix = if (manifestKey == ".mistnote-repo.json") {
+                    ""
+                } else {
+                    manifestKey.substringBeforeLast('/') + "/"
+                }
+
+                val savedCoverPath = manifest.coverImageRelPath?.let { rel ->
+                    val coverBytes = entryBytesByPath[rootPrefix + rel.trimStart('/')]
+                    if (coverBytes != null) {
+                        saveCoverBytes(coverBytes, rel.substringAfterLast('/'))
+                    } else {
+                        null
+                    }
+                }
+
+                val importedNotes = mutableListOf<ImportedNotebookNote>()
+                for (noteEntry in manifest.notes) {
+                    val noteFolderRel = noteEntry.remoteFolderName.trim('/')
+                    val noteFolderPrefix = "$rootPrefix$noteFolderRel/"
+                    val mdBytes = entryBytesByPath[noteFolderPrefix + noteEntry.mdFileName]
+                        ?: entryBytesByPath.entries.firstOrNull { (k, _) ->
+                            k.startsWith(noteFolderPrefix) &&
+                                (k.endsWith(".md", true) || k.endsWith(".markdown", true))
+                        }?.value
+                        ?: continue
+
+                    val savedAssetMap = linkedMapOf<String, String>()
+                    for ((entryPath, assetBytes) in entryBytesByPath) {
+                        if (!entryPath.startsWith(noteFolderPrefix)) continue
+                        val lower = entryPath.lowercase()
+                        if (lower.endsWith(".md") || lower.endsWith(".markdown")) continue
+                        val relInsideRoot = entryPath.removePrefix(rootPrefix)
+                        val savedLocal = saveMediaBytes(assetBytes, entryPath.substringAfterLast('/'))
+                        if (savedLocal != null) {
+                            savedAssetMap[relInsideRoot] = savedLocal
+                        }
+                    }
+
+                    val rewrittenMd = rewriteImportedMarkdownAssetPaths(
+                        markdown = mdBytes.toString(Charsets.UTF_8),
+                        mdBaseDir = noteFolderRel,
+                        savedAssetMap = savedAssetMap
+                    )
+                    val (parsedTitle, parsedBody) = splitImportedTitleAndBody(rewrittenMd, noteEntry.title)
+                    importedNotes.add(
+                        ImportedNotebookNote(
+                            title = parsedTitle,
+                            bodyMarkdown = parsedBody,
+                            tags = noteEntry.tags,
+                            isPinned = noteEntry.isPinned
+                        )
+                    )
+                }
+
+                return ParsedImportResult.NotebookBundle(
+                    ImportedNotebookBundle(
+                        name = manifest.notebookName.ifBlank { fallbackTitle },
+                        subtitle = manifest.subtitle,
+                        themeColor = manifest.themeColor ?: CoverPreset.MIST_INDIGO.primaryHex,
+                        coverPattern = manifest.coverPattern?.let { CoverPattern.fromName(it) } ?: CoverPattern.CLASSIC_SPINE,
+                        coverImageUri = savedCoverPath,
+                        notes = importedNotes
+                    )
+                )
+            }
+
+            // Fallback: single-note ZIP import
+            var chosenMdPath: String? = null
+            var chosenMdText: String? = null
+            val savedAssetMap = linkedMapOf<String, String>()
+            for ((normalized, bytes) in entryBytesByPath) {
+                val lower = normalized.lowercase()
+                if (lower.endsWith(".md") || lower.endsWith(".markdown")) {
+                    val text = bytes.toString(Charsets.UTF_8)
+                    val currentDepth = chosenMdPath?.count { it == '/' } ?: Int.MAX_VALUE
+                    val newDepth = normalized.count { it == '/' }
+                    if (chosenMdPath == null || newDepth < currentDepth) {
+                        chosenMdPath = normalized
+                        chosenMdText = text
+                    }
+                } else {
+                    val savedLocal = saveMediaBytes(bytes, normalized.substringAfterLast('/'))
+                    if (savedLocal != null) {
+                        savedAssetMap[normalized] = savedLocal
+                    }
+                }
+            }
+            val mdText = chosenMdText ?: return null
+            val mdEntryPath = chosenMdPath ?: ""
+            val mdBaseDir = mdEntryPath.substringBeforeLast('/', "")
+            val mdFileName = mdEntryPath.substringAfterLast('/')
+                .removeSuffix(".md")
+                .removeSuffix(".markdown")
+                .ifBlank { fallbackTitle }
+            val rewrittenText = rewriteImportedMarkdownAssetPaths(
+                markdown = mdText,
+                mdBaseDir = mdBaseDir,
+                savedAssetMap = savedAssetMap
+            )
+            val (title, body) = splitImportedTitleAndBody(rewrittenText, mdFileName)
+            ParsedImportResult.SingleNote(title, body)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    suspend fun parseImportCandidateFromUri(uri: Uri): Pair<String, String>? {
+        val parsed = parseImportFromUri(uri) ?: return null
+        return when (parsed) {
+            is ParsedImportResult.SingleNote -> parsed.title to parsed.bodyMarkdown
+            is ParsedImportResult.NotebookBundle -> null
+        }
+    }
+
+    suspend fun importMarkdownUri(uri: Uri, targetNotebookId: String): Pair<NoteMeta, String>? {
+        val (parsedTitle, parsedBody) = parseImportCandidateFromUri(uri) ?: return null
+        val noteId = UUID.randomUUID().toString()
+        val meta = writeNoteMarkdown(
+            notebookId = targetNotebookId,
+            noteId = noteId,
+            title = parsedTitle,
+            bodyMarkdown = parsedBody
+        )
+        return meta to parsedBody
+    }
+
+    fun parseZipBundleCandidateFromStream(
+        inputStream: InputStream,
+        fallbackTitle: String
+    ): Pair<String, String>? {
         return try {
             var chosenMdPath: String? = null
             var chosenMdText: String? = null
@@ -606,18 +843,26 @@ class MistNoteRepository(private val context: Context) {
                 mdBaseDir = mdBaseDir,
                 savedAssetMap = savedAssetMap
             )
-            val (parsedTitle, parsedBody) = splitImportedTitleAndBody(rewrittenText, mdFileName)
-            val noteId = UUID.randomUUID().toString()
-            val meta = writeNoteMarkdown(
-                notebookId = targetNotebookId,
-                noteId = noteId,
-                title = parsedTitle,
-                bodyMarkdown = parsedBody
-            )
-            meta to parsedBody
+            splitImportedTitleAndBody(rewrittenText, mdFileName)
         } catch (_: Exception) {
             null
         }
+    }
+
+    fun importZipBundleFromStream(
+        inputStream: InputStream,
+        fallbackTitle: String,
+        targetNotebookId: String
+    ): Pair<NoteMeta, String>? {
+        val (parsedTitle, parsedBody) = parseZipBundleCandidateFromStream(inputStream, fallbackTitle) ?: return null
+        val noteId = UUID.randomUUID().toString()
+        val meta = writeNoteMarkdown(
+            notebookId = targetNotebookId,
+            noteId = noteId,
+            title = parsedTitle,
+            bodyMarkdown = parsedBody
+        )
+        return meta to parsedBody
     }
 
     private fun splitImportedTitleAndBody(rawText: String, fallbackName: String?): Pair<String, String> =
@@ -633,8 +878,9 @@ class MistNoteRepository(private val context: Context) {
     ): String = Companion.rewriteImportedMarkdownAssetPaths(markdown, mdBaseDir, savedAssetMap)
 
     private fun queryDisplayName(uri: Uri): String? {
+        val ctx = context ?: return null
         return try {
-            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
                 if (cursor.moveToFirst()) cursor.getString(0) else null
             }
         } catch (_: Exception) {

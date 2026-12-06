@@ -151,6 +151,7 @@ import com.mistdream.mistnote.data.NoteViewMode
 import com.mistdream.mistnote.data.Notebook
 import com.mistdream.mistnote.data.SyncStatusKind
 import com.mistdream.mistnote.data.WebDavConfig
+import com.mistdream.mistnote.data.WebDavGlobalSettings
 import com.mistdream.mistnote.data.webdav.WebDavSyncManager
 import com.mistdream.mistnote.markdown.AlertKind
 import com.mistdream.mistnote.markdown.BlockEnterController
@@ -173,10 +174,12 @@ import com.mistdream.mistnote.markdown.withUpdatedText
 import com.mistdream.mistnote.math.DesmosMathBottomSheet
 import com.mistdream.mistnote.math.LatexCodec
 import com.mistdream.mistnote.math.MathFormulaCanvas
+import com.mistdream.mistnote.ui.components.CloudMissingActionDialog
 import com.mistdream.mistnote.ui.components.FloatingToastEvent
 import com.mistdream.mistnote.ui.components.ManualSyncTargetDialog
-import com.mistdream.mistnote.ui.components.NoteSyncSettingsDialog
 import com.mistdream.mistnote.ui.components.PhysicsBottomDrawer
+import com.mistdream.mistnote.ui.components.SimpleConflictResolutionDialog
+import com.mistdream.mistnote.ui.components.SyncHistoryDrawer
 import com.mistdream.mistnote.ui.components.SyncStatusBadge
 import com.mistdream.mistnote.ui.components.TopFloatingPillToast
 import com.mistdream.mistnote.ui.components.rememberLiveImagePickerLauncher
@@ -268,6 +271,7 @@ fun TyporaEditorScreen(
     globalTags: List<NoteTag>,
     recentTagIds: List<String>,
     webDavConfigs: List<WebDavConfig>,
+    webDavSettings: WebDavGlobalSettings,
     hasGlobalBackground: Boolean,
     autoContinueListOnEnter: Boolean,
     repository: MistNoteRepository,
@@ -276,7 +280,7 @@ fun TyporaEditorScreen(
     onRequestCropInlineImage: (sourceUri: Uri, onCroppedPathReady: (String) -> Unit, onCleanup: (() -> Unit)?) -> Unit,
     onCreateGlobalTag: (name: String, colorArgb: Long) -> NoteTag?,
     onRecordTagUsed: (tagId: String) -> Unit,
-    onUpdateNoteWebDavConfig: (noteId: String, configId: String?) -> Unit,
+    onOpenConflictMerge: (noteId: String) -> Unit,
     onOpenWebDavSettings: () -> Unit,
     onCommitSaveSnapshot: (NoteSnapshot) -> Unit,
     onDeleteNote: () -> Unit,
@@ -387,7 +391,9 @@ fun TyporaEditorScreen(
     var showUnsavedExitDialog by remember { mutableStateOf(false) }
     var showFindReplaceBar by remember { mutableStateOf(false) }
     var showWordStatsDialog by remember { mutableStateOf(false) }
-    var showSyncSettingsDialog by remember { mutableStateOf(false) }
+    var showSyncHistoryDrawer by remember { mutableStateOf(false) }
+    var showCloudMissingDialog by remember { mutableStateOf(false) }
+    var showSimpleConflictDialog by remember { mutableStateOf(false) }
     var showManualSyncTargetDialog by remember { mutableStateOf(false) }
     var findQuery by remember { mutableStateOf("") }
     var replaceQuery by remember { mutableStateOf("") }
@@ -900,8 +906,29 @@ fun TyporaEditorScreen(
 
     val currentNotebook = notebooks.find { it.id == currentNotebookId } ?: notebooks.firstOrNull()
 
+    // Sync external updates (from background pull, conflict merge, or history snapshot restore) when in Read-Only mode
+    LaunchedEffect(noteMeta.id, noteMeta.updatedAt, noteMeta.title, isEditMode) {
+        if (!isEditMode) {
+            val diskMd = withContext(Dispatchers.IO) { repository.readNoteMarkdown(noteMeta) }
+            if (diskMd != currentSerializedMarkdown() || noteMeta.title != title || noteMeta.notebookId != currentNotebookId || noteMeta.tagIds != currentTagIds.toList()) {
+                title = noteMeta.title
+                currentNotebookId = noteMeta.notebookId
+                currentTagIds.clear()
+                currentTagIds.addAll(noteMeta.tagIds)
+                sourceFieldValue = TextFieldValue(diskMd)
+                replaceBlocksFromMarkdown(diskMd)
+                baselineSnapshot = NoteSnapshot(
+                    title = noteMeta.title,
+                    markdownBody = diskMd,
+                    notebookId = noteMeta.notebookId,
+                    tagIds = noteMeta.tagIds
+                )
+            }
+        }
+    }
+
     // Debounced word count via snapshotFlow: avoids synchronous full-document Markdown serialization
-    // on every keystroke or focus change!
+    // on every keystroke or focus change! (Drafts are NEVER auto-uploaded before clicking "完成".)
     var liveWordCount by remember(noteMeta.id) {
         mutableIntStateOf(MistNoteRepository.computeWordCount(noteMeta.title, initialMarkdown))
     }
@@ -912,13 +939,6 @@ fun TyporaEditorScreen(
             delay(220L)
             val md = if (srcMode) content as String else MarkdownCodec.serialize(blocks)
             liveWordCount = MistNoteRepository.computeWordCount(t, md)
-            if (isEditMode && (t != baselineSnapshot.title || md != baselineSnapshot.markdownBody)) {
-                syncManager.scheduleDebouncedDraftSync(
-                    noteId = noteMeta.id,
-                    draftTitle = t,
-                    draftBodyMarkdown = md
-                )
-            }
         }
     }
 
@@ -973,21 +993,42 @@ fun TyporaEditorScreen(
         }
     }
 
+    fun openConflictResolution() {
+        if (webDavSettings.advancedBlockMergeEnabled) {
+            onOpenConflictMerge(noteMeta.id)
+        } else {
+            showSimpleConflictDialog = true
+        }
+    }
+
     fun triggerManualSync() {
-        val liveEffective = WebDavSyncManager.resolveEffectiveSync(noteMeta, notebooks, webDavConfigs)
-        if (liveEffective.effectiveConfig == null) {
+        if (noteMeta.cloudMissingOnLastSync) {
+            showCloudMissingDialog = true
+            return
+        }
+        if (noteMeta.hasSyncConflict) {
+            openConflictResolution()
+            return
+        }
+        if (isEditMode) {
+            if (isSourceMode) {
+                replaceBlocksFromMarkdown(sourceFieldValue.text)
+                isSourceMode = false
+            }
+            val committed = buildCurrentDraftSnapshot()
+            if (committed != baselineSnapshot) {
+                onCommitSaveSnapshot(committed)
+                baselineSnapshot = committed
+            }
+        }
+        val liveMeta = noteMeta.copy(notebookId = currentNotebookId)
+        val cfg = WebDavSyncManager.resolveNoteConfig(liveMeta, notebooks, webDavConfigs)
+        if (cfg == null) {
             showManualSyncTargetDialog = true
         } else {
             scope.launch {
-                val draftTitle = title
-                val draftMd = currentSerializedMarkdown()
-                showInsertToast("正在同步至 ${liveEffective.effectiveConfig.name}…")
-                val res = syncManager.syncNoteNow(
-                    noteId = noteMeta.id,
-                    isManual = true,
-                    overrideTitle = draftTitle,
-                    overrideBodyMarkdown = draftMd
-                )
+                showInsertToast("正在同步至 ${cfg.name}…")
+                val res = syncManager.syncNoteInRepo(noteMeta.id, isManual = true)
                 showInsertToast(res.message)
             }
         }
@@ -1365,15 +1406,30 @@ fun TyporaEditorScreen(
                                     if (noteMeta.cloudMissingOnLastSync) {
                                         Spacer(Modifier.width(8.dp))
                                         Surface(
-                                            onClick = { triggerManualSync() },
+                                            onClick = { showCloudMissingDialog = true },
                                             shape = CircleShape,
                                             color = MaterialTheme.colorScheme.error
                                         ) {
                                             Text(
-                                                text = "云端上不存在",
+                                                text = "未同步",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontWeight = FontWeight.Bold,
                                                 color = MaterialTheme.colorScheme.onError,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    } else if (noteMeta.hasSyncConflict) {
+                                        Spacer(Modifier.width(8.dp))
+                                        Surface(
+                                            onClick = { openConflictResolution() },
+                                            shape = CircleShape,
+                                            color = Color(0xFFE65100)
+                                        ) {
+                                            Text(
+                                                text = "存在冲突",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color.White,
                                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                                             )
                                         }
@@ -1634,12 +1690,13 @@ fun TyporaEditorScreen(
                                 Icon(
                                     imageVector = when (noteSyncUi.status) {
                                         SyncStatusKind.SYNCED -> MistIcons.CloudDone
-                                        SyncStatusKind.FAILED -> MistIcons.CloudError
+                                        SyncStatusKind.CONFLICT, SyncStatusKind.FAILED -> MistIcons.CloudError
                                         else -> MistIcons.CloudUpload
                                     },
                                     contentDescription = "手动同步 WebDAV",
                                     tint = when (noteSyncUi.status) {
                                         SyncStatusKind.SYNCED -> MaterialTheme.colorScheme.primary
+                                        SyncStatusKind.CONFLICT -> Color(0xFFE65100)
                                         SyncStatusKind.FAILED -> MaterialTheme.colorScheme.error
                                         else -> MaterialTheme.colorScheme.onSurface
                                     },
@@ -1835,12 +1892,12 @@ fun TyporaEditorScreen(
                                     }
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("同步设置") },
-                                    leadingIcon = { Icon(MistIcons.Cloud, null, modifier = Modifier.size(20.dp)) },
+                                    text = { Text("同步历史快照") },
+                                    leadingIcon = { Icon(MistIcons.History, null, modifier = Modifier.size(20.dp)) },
                                     onClick = {
                                         showTopMoreMenu = false
                                         dismissSoftKeyboardForOverlay()
-                                        showSyncSettingsDialog = true
+                                        showSyncHistoryDrawer = true
                                     }
                                 )
                                 DropdownMenuItem(
@@ -2663,40 +2720,70 @@ fun TyporaEditorScreen(
         )
     }
 
-    if (showSyncSettingsDialog) {
-        val nbName = notebooks.find { it.id == currentNotebookId }?.name ?: "默认分册"
-        val liveNote = noteMeta.copy(notebookId = currentNotebookId)
-        val resolution = WebDavSyncManager.resolveEffectiveSync(liveNote, notebooks, webDavConfigs)
-        NoteSyncSettingsDialog(
-            noteTitle = title,
-            notebookName = nbName,
-            resolution = resolution,
-            configs = webDavConfigs,
-            onSelectConfig = { cfgId ->
-                onUpdateNoteWebDavConfig(noteMeta.id, cfgId)
-                showInsertToast(if (cfgId == null) "已关闭笔记同步" else "已更新笔记同步设置")
+    SyncHistoryDrawer(
+        note = if (showSyncHistoryDrawer) noteMeta else null,
+        syncManager = syncManager,
+        onRestored = { restoredDoc ->
+            title = restoredDoc.meta.title
+            sourceFieldValue = TextFieldValue(restoredDoc.markdownBody)
+            replaceBlocksFromMarkdown(restoredDoc.markdownBody)
+            baselineSnapshot = NoteSnapshot(
+                title = restoredDoc.meta.title,
+                markdownBody = restoredDoc.markdownBody,
+                notebookId = restoredDoc.meta.notebookId,
+                tagIds = restoredDoc.meta.tagIds
+            )
+            undoStack.clear()
+            redoStack.clear()
+            showInsertToast("已恢复到所选历史快照")
+        },
+        onDismiss = { showSyncHistoryDrawer = false }
+    )
+
+    if (showCloudMissingDialog) {
+        CloudMissingActionDialog(
+            note = noteMeta,
+            onReuploadRestore = {
+                scope.launch {
+                    showInsertToast("正在重新上传恢复…")
+                    val res = syncManager.restoreMissingNoteToCloud(noteMeta.id)
+                    showInsertToast(res.message)
+                }
             },
-            onOpenWebDavSettings = onOpenWebDavSettings,
-            onDismiss = { showSyncSettingsDialog = false }
+            onConfirmDeleteLocal = {
+                onDeleteNote()
+            },
+            onDismiss = { showCloudMissingDialog = false }
+        )
+    }
+
+    if (showSimpleConflictDialog) {
+        SimpleConflictResolutionDialog(
+            note = noteMeta,
+            onResolve = { choice ->
+                scope.launch {
+                    showInsertToast("正在处理冲突并同步…")
+                    val res = syncManager.resolveConflictSimple(noteMeta.id, choice)
+                    showInsertToast(res.message)
+                }
+            },
+            onDismiss = { showSimpleConflictDialog = false }
         )
     }
 
     if (showManualSyncTargetDialog) {
+        val nbName = notebooks.find { it.id == currentNotebookId }?.name ?: "默认分册"
         ManualSyncTargetDialog(
             noteTitle = title,
+            notebookName = nbName,
             configs = webDavConfigs,
-            onConfirmUpload = { cfgId, setAsDefault ->
+            onConfirmUpload = { cfgId, bindNotebook ->
                 scope.launch {
-                    val draftTitle = title
-                    val draftMd = currentSerializedMarkdown()
                     showInsertToast("正在上传至 WebDAV…")
-                    val res = syncManager.syncNoteNow(
+                    val res = syncManager.uploadOneOffManual(
                         noteId = noteMeta.id,
-                        overrideConfigId = cfgId,
-                        setAsNoteDefault = setAsDefault,
-                        isManual = true,
-                        overrideTitle = draftTitle,
-                        overrideBodyMarkdown = draftMd
+                        configId = cfgId,
+                        bindNotebook = bindNotebook
                     )
                     showInsertToast(res.message)
                 }
@@ -2707,10 +2794,23 @@ fun TyporaEditorScreen(
     }
 
     if (showDeleteConfirm) {
+        val isSyncedNote = WebDavSyncManager.resolveNoteConfig(
+            noteMeta.copy(notebookId = currentNotebookId),
+            notebooks,
+            webDavConfigs
+        ) != null
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
             title = { Text("删除这篇笔记？") },
-            text = { Text("删除后对应的本地 .md 文件也会一并移除，此操作无法恢复。") },
+            text = {
+                Text(
+                    if (isSyncedNote) {
+                        "删除后，云端对应的文件也会一并删除，此操作无法恢复。若只想删除本地文件，请先关闭该分册的同步设置。"
+                    } else {
+                        "删除后此操作无法恢复，确定要删除这篇笔记吗？"
+                    }
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
                     showDeleteConfirm = false

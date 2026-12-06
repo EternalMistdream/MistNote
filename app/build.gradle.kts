@@ -26,6 +26,22 @@ val hasReleaseSigning = releaseKeystoreFile?.exists() == true &&
     !releaseStorePassword.isNullOrBlank() &&
     !releaseKeyPassword.isNullOrBlank()
 
+val betaStorePath = localProps.getProperty("BETA_STORE_FILE")
+    ?: System.getenv("MISTNOTE_BETA_STORE_FILE")
+val betaKeystoreFile = betaStorePath
+    ?.takeIf { it.isNotBlank() }
+    ?.let { file(it) }
+val betaStorePassword = localProps.getProperty("BETA_STORE_PASSWORD")
+    ?: System.getenv("MISTNOTE_BETA_STORE_PASSWORD")
+val betaKeyAlias = localProps.getProperty("BETA_KEY_ALIAS")
+    ?: System.getenv("MISTNOTE_BETA_KEY_ALIAS")
+    ?: "mistnote-beta"
+val betaKeyPassword = localProps.getProperty("BETA_KEY_PASSWORD")
+    ?: System.getenv("MISTNOTE_BETA_KEY_PASSWORD")
+val hasBetaSigning = betaKeystoreFile?.exists() == true &&
+    !betaStorePassword.isNullOrBlank() &&
+    !betaKeyPassword.isNullOrBlank()
+
 android {
     namespace = "com.mistdream.mistnote"
     compileSdk {
@@ -36,8 +52,9 @@ android {
         applicationId = "com.mistdream.mistnote"
         minSdk = 26
         targetSdk = 36
-        versionCode = 6
-        versionName = "1.1.0"
+        versionCode = 7
+        versionName = "1.1.1-beta.1"
+        manifestPlaceholders["appName"] = "MistNote"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -53,9 +70,26 @@ android {
                 enableV2Signing = true
             }
         }
+        if (hasBetaSigning) {
+            create("beta") {
+                storeFile = betaKeystoreFile
+                storePassword = betaStorePassword
+                keyAlias = betaKeyAlias
+                keyPassword = betaKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+            }
+        }
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix = ".debug"
+            manifestPlaceholders["appName"] = "MistNote Debug"
+            if (hasBetaSigning) {
+                signingConfig = signingConfigs.getByName("beta")
+            }
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -65,6 +99,15 @@ android {
             )
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
+            }
+        }
+        create("beta") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".beta"
+            manifestPlaceholders["appName"] = "MistNote Beta"
+            matchingFallbacks += listOf("release")
+            if (hasBetaSigning) {
+                signingConfig = signingConfigs.getByName("beta")
             }
         }
     }
@@ -80,11 +123,13 @@ android {
 }
 
 androidComponents {
-    onVariants(selector().withBuildType("release")) { variant ->
-        variant.outputs.forEach { output ->
-            val vName = output.versionName.orNull ?: android.defaultConfig.versionName
-            if (output is com.android.build.api.variant.impl.VariantOutputImpl && !vName.isNullOrBlank()) {
-                output.outputFileName.set("MistNote-v$vName.apk")
+    onVariants(selector().all()) { variant ->
+        if (variant.buildType == "release" || variant.buildType == "beta") {
+            variant.outputs.forEach { output ->
+                val vName = output.versionName.orNull ?: android.defaultConfig.versionName
+                if (output is com.android.build.api.variant.impl.VariantOutputImpl && !vName.isNullOrBlank()) {
+                    output.outputFileName.set("MistNote-v$vName.apk")
+                }
             }
         }
     }

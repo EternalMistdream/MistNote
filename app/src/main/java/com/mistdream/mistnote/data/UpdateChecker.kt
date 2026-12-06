@@ -92,22 +92,49 @@ object UpdateChecker {
         }
 
     /**
-     * Compares two semantic version strings (e.g. "1.0.4" vs "v1.1.0").
+     * Compares two semantic version strings per SemVer 2.0.0 (e.g. "1.1.1-beta.1" < "v1.1.1").
      * Returns negative if [v1] < [v2], 0 if equal, positive if [v1] > [v2].
      */
     fun compareSemanticVersions(v1: String, v2: String): Int {
-        fun parseParts(raw: String): List<Int> {
-            val clean = raw.trim().removePrefix("v").removePrefix("V").substringBefore('-').substringBefore('+')
-            return clean.split('.').map { seg -> seg.filter { it.isDigit() }.toIntOrNull() ?: 0 }
+        data class ParsedSemVer(val core: List<Int>, val pre: List<String>)
+
+        fun parse(raw: String): ParsedSemVer {
+            val noPrefix = raw.trim().removePrefix("v").removePrefix("V").substringBefore('+')
+            val coreStr = noPrefix.substringBefore('-')
+            val preStr = if ('-' in noPrefix) noPrefix.substringAfter('-') else ""
+            val coreParts = coreStr.split('.').map { seg -> seg.filter { it.isDigit() }.toIntOrNull() ?: 0 }
+            val preParts = if (preStr.isBlank()) emptyList() else preStr.split('.').filter { it.isNotEmpty() }
+            return ParsedSemVer(coreParts, preParts)
         }
-        val p1 = parseParts(v1)
-        val p2 = parseParts(v2)
-        val maxLen = maxOf(p1.size, p2.size)
-        for (i in 0 until maxLen) {
-            val a = p1.getOrElse(i) { 0 }
-            val b = p2.getOrElse(i) { 0 }
+
+        val p1 = parse(v1)
+        val p2 = parse(v2)
+        val maxCore = maxOf(p1.core.size, p2.core.size)
+        for (i in 0 until maxCore) {
+            val a = p1.core.getOrElse(i) { 0 }
+            val b = p2.core.getOrElse(i) { 0 }
             if (a != b) return a.compareTo(b)
         }
-        return 0
+
+        // Core versions match: a version with a pre-release tag is strictly < a normal release
+        if (p1.pre.isEmpty() && p2.pre.isEmpty()) return 0
+        if (p1.pre.isEmpty()) return 1
+        if (p2.pre.isEmpty()) return -1
+
+        val minPre = minOf(p1.pre.size, p2.pre.size)
+        for (i in 0 until minPre) {
+            val a = p1.pre[i]
+            val b = p2.pre[i]
+            if (a == b) continue
+            val aNum = a.toIntOrNull()
+            val bNum = b.toIntOrNull()
+            return when {
+                aNum != null && bNum != null -> aNum.compareTo(bNum)
+                aNum != null -> -1 // Numeric identifiers have lower precedence than non-numeric
+                bNum != null -> 1
+                else -> a.compareTo(b)
+            }
+        }
+        return p1.pre.size.compareTo(p2.pre.size)
     }
 }

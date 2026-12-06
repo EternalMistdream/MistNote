@@ -71,6 +71,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -119,12 +122,19 @@ import com.mistdream.mistnote.data.NoteTag
 import com.mistdream.mistnote.data.Notebook
 import com.mistdream.mistnote.data.SyncStatusKind
 import com.mistdream.mistnote.data.WebDavConfig
+import com.mistdream.mistnote.data.WebDavGlobalSettings
+import com.mistdream.mistnote.data.webdav.PendingImportCandidate
+import com.mistdream.mistnote.data.webdav.SimpleConflictChoice
 import com.mistdream.mistnote.data.webdav.WebDavSyncManager
+import com.mistdream.mistnote.ui.components.CloudMissingActionDialog
+import com.mistdream.mistnote.ui.components.DuplicateImportAction
+import com.mistdream.mistnote.ui.components.DuplicateImportConflictDialog
 import com.mistdream.mistnote.ui.components.FloatingToastEvent
 import com.mistdream.mistnote.ui.components.ManualSyncTargetDialog
-import com.mistdream.mistnote.ui.components.NoteSyncSettingsDialog
 import com.mistdream.mistnote.ui.components.NotebookSyncSettingsDialog
 import com.mistdream.mistnote.ui.components.PhysicsBottomDrawer
+import com.mistdream.mistnote.ui.components.SimpleConflictResolutionDialog
+import com.mistdream.mistnote.ui.components.SyncHistoryDrawer
 import com.mistdream.mistnote.ui.components.SyncStatusBadge
 import com.mistdream.mistnote.ui.components.TopFloatingPillToast
 import com.mistdream.mistnote.ui.components.WebDavImportBrowserDialog
@@ -150,6 +160,7 @@ fun NotebookShelfScreen(
     selectedNotebookId: String?,
     noteSortOrder: NoteSortOrder,
     webDavConfigs: List<WebDavConfig>,
+    webDavSettings: WebDavGlobalSettings,
     hasGlobalBackground: Boolean,
     repository: MistNoteRepository,
     syncManager: WebDavSyncManager,
@@ -162,7 +173,7 @@ fun NotebookShelfScreen(
     onReorderNotebooks: (List<String>) -> Unit,
     onDeleteNotebook: (Notebook) -> Unit,
     onUpdateNotebookWebDavConfig: (notebookId: String, configId: String?) -> Unit,
-    onUpdateNoteWebDavConfig: (noteId: String, configId: String?) -> Unit,
+    onOpenConflictMerge: (noteId: String) -> Unit,
     onRequestCropNotebookCover: (sourceUri: Uri, onCroppedReady: (String) -> Unit) -> Unit,
     onTogglePinNote: (NoteMeta) -> Unit,
     onUpdateNoteTags: (noteId: String, orderedTagIds: List<String>) -> Unit,
@@ -170,8 +181,9 @@ fun NotebookShelfScreen(
     onRecordTagUsed: (tagId: String) -> Unit,
     onMoveNote: (NoteMeta, String) -> Unit,
     onDeleteNote: (NoteMeta) -> Unit,
-    onImportMdUri: (Uri, String) -> Unit,
-    onWebDavNoteImported: (NoteDocument) -> Unit,
+    onCreateImportedNote: (title: String, bodyMarkdown: String, targetNotebookId: String) -> NoteDocument,
+    onImportNotebookBundle: (MistNoteRepository.ImportedNotebookBundle) -> Notebook,
+    onOverwriteNoteFromImport: (noteId: String, title: String, bodyMarkdown: String) -> NoteDocument?,
     onOpenSettings: () -> Unit,
     onOpenWebDavSettings: () -> Unit
 ) {
@@ -198,8 +210,12 @@ fun NotebookShelfScreen(
     var deletingNotebookTarget by remember { mutableStateOf<Notebook?>(null) }
     var deletingNoteTarget by remember { mutableStateOf<NoteMeta?>(null) }
     var syncSettingNotebook by remember { mutableStateOf<Notebook?>(null) }
-    var syncSettingNote by remember { mutableStateOf<NoteMeta?>(null) }
     var manualUploadPromptNote by remember { mutableStateOf<NoteMeta?>(null) }
+    var cloudMissingActionNote by remember { mutableStateOf<NoteMeta?>(null) }
+    var simpleConflictNote by remember { mutableStateOf<NoteMeta?>(null) }
+    var historyDrawerNote by remember { mutableStateOf<NoteMeta?>(null) }
+    var pendingDuplicateImport by remember { mutableStateOf<PendingImportCandidate?>(null) }
+    var isPullRefreshing by remember { mutableStateOf(false) }
     var creatingNotebook by remember { mutableStateOf(false) }
     var pendingScrollNotebookId by remember { mutableStateOf<String?>(null) }
     var movingNoteTarget by remember { mutableStateOf<NoteMeta?>(null) }
@@ -248,11 +264,47 @@ fun NotebookShelfScreen(
     val targetNbIdForNew = selectedNotebookId ?: notebooks.firstOrNull()?.id ?: "nb_default"
     val targetNbNameForImport = notebooks.find { it.id == targetNbIdForNew }?.name ?: "默认分册"
 
+    fun handleImportCandidate(
+        title: String,
+        bodyMarkdown: String,
+        targetNotebookId: String,
+        sourceLabel: String
+    ) {
+        val cleanTitle = title.trim().ifBlank { "导入笔记" }
+        val duplicate = notes.firstOrNull {
+            it.notebookId == targetNotebookId && it.title.trim().equals(cleanTitle, ignoreCase = false)
+        }
+        if (duplicate != null) {
+            pendingDuplicateImport = PendingImportCandidate(
+                title = cleanTitle,
+                bodyMarkdown = bodyMarkdown,
+                targetNotebookId = targetNotebookId,
+                existingNote = duplicate,
+                sourceLabel = sourceLabel
+            )
+        } else {
+            val doc = onCreateImportedNote(cleanTitle, bodyMarkdown, targetNotebookId)
+            onOpenNote(doc.meta)
+        }
+    }
+
     val importMdLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            onImportMdUri(uri, targetNbIdForNew)
+            scope.launch {
+                when (val parsed = repository.parseImportFromUri(uri)) {
+                    null -> showShelfToast("无法解析所选文件")
+                    is MistNoteRepository.ParsedImportResult.SingleNote -> {
+                        handleImportCandidate(parsed.title, parsed.bodyMarkdown, targetNbIdForNew, "本地导入")
+                    }
+                    is MistNoteRepository.ParsedImportResult.NotebookBundle -> {
+                        val importedNb = onImportNotebookBundle(parsed.bundle)
+                        onSelectNotebook(importedNb.id)
+                        showShelfToast("已导入分册「${importedNb.name}」（含封面与 ${parsed.bundle.notes.size} 篇笔记）")
+                    }
+                }
+            }
         }
     }
 
@@ -280,26 +332,31 @@ fun NotebookShelfScreen(
     fun List<NoteMeta>.applySort(order: NoteSortOrder): List<NoteMeta> = when (order) {
         NoteSortOrder.LAST_OPENED_DESC -> sortedWith(
             compareByDescending<NoteMeta> { it.cloudMissingOnLastSync }
+                .thenByDescending { it.hasSyncConflict }
                 .thenByDescending { it.isPinned }
                 .thenByDescending { it.lastOpenedAt }
         )
         NoteSortOrder.UPDATED_DESC -> sortedWith(
             compareByDescending<NoteMeta> { it.cloudMissingOnLastSync }
+                .thenByDescending { it.hasSyncConflict }
                 .thenByDescending { it.isPinned }
                 .thenByDescending { it.updatedAt }
         )
         NoteSortOrder.CREATED_DESC -> sortedWith(
             compareByDescending<NoteMeta> { it.cloudMissingOnLastSync }
+                .thenByDescending { it.hasSyncConflict }
                 .thenByDescending { it.isPinned }
                 .thenByDescending { it.createdAt }
         )
         NoteSortOrder.TITLE_ASC -> sortedWith(
             compareByDescending<NoteMeta> { it.cloudMissingOnLastSync }
+                .thenByDescending { it.hasSyncConflict }
                 .thenByDescending { it.isPinned }
                 .thenBy { it.title.lowercase() }
         )
         NoteSortOrder.WORD_COUNT_DESC -> sortedWith(
             compareByDescending<NoteMeta> { it.cloudMissingOnLastSync }
+                .thenByDescending { it.hasSyncConflict }
                 .thenByDescending { it.isPinned }
                 .thenByDescending { it.wordCount }
         )
@@ -328,13 +385,29 @@ fun NotebookShelfScreen(
         }
     }
 
+    fun openConflictResolution(note: NoteMeta) {
+        if (webDavSettings.advancedBlockMergeEnabled) {
+            onOpenConflictMerge(note.id)
+        } else {
+            simpleConflictNote = note
+        }
+    }
+
     fun triggerManualNoteSync(note: NoteMeta) {
-        val res = WebDavSyncManager.resolveEffectiveSync(note, notebooks, webDavConfigs)
-        if (res.effectiveConfig == null) {
+        if (note.cloudMissingOnLastSync) {
+            cloudMissingActionNote = note
+            return
+        }
+        if (note.hasSyncConflict) {
+            openConflictResolution(note)
+            return
+        }
+        val cfg = WebDavSyncManager.resolveNoteConfig(note, notebooks, webDavConfigs)
+        if (cfg == null) {
             manualUploadPromptNote = note
         } else {
             scope.launch {
-                val result = syncManager.syncNoteNow(note.id, isManual = true)
+                val result = syncManager.syncNoteInRepo(note.id, isManual = true)
                 showShelfToast(result.message)
             }
         }
@@ -342,20 +415,21 @@ fun NotebookShelfScreen(
 
     fun triggerManualNotebookSync(nb: Notebook) {
         scope.launch {
-            val nbNotes = notes.filter { it.notebookId == nb.id }
-            val hasAnyTarget = nbNotes.any { n ->
-                WebDavSyncManager.resolveEffectiveSync(n, notebooks, webDavConfigs).effectiveConfig != null
-            }
-            if (!hasAnyTarget) {
-                showShelfToast("请先为该分册或笔记配置 WebDAV 目标")
+            val cfg = WebDavSyncManager.resolveNotebookConfig(nb.id, notebooks, webDavConfigs)
+            if (cfg == null) {
+                showShelfToast("请先为该分册配置 WebDAV 同步账号")
                 syncSettingNotebook = nb
                 return@launch
             }
+            val nbNotes = notes.filter { it.notebookId == nb.id }
+            val hasMissing = nbNotes.any { it.cloudMissingOnLastSync }
             showShelfToast("正在同步分册「${nb.name}」…")
-            val (ok, fail) = syncManager.syncNotebook(nb.id)
-            showShelfToast(
-                if (fail == 0) "分册「${nb.name}」已同步 $ok 篇笔记" else "同步完成：成功 $ok 篇，失败 $fail 篇"
+            val summary = syncManager.syncNotebookRepo(
+                notebookId = nb.id,
+                isManual = true,
+                forceRebuildIfMissingDir = hasMissing
             )
+            showShelfToast(summary.toUserSummary("分册「${nb.name}」暂无笔记"))
         }
     }
 
@@ -463,7 +537,31 @@ fun NotebookShelfScreen(
                 )
             }
         ) { innerPadding ->
-            Box(modifier = Modifier.fillMaxSize()) {
+            val pullRefreshState = rememberPullToRefreshState()
+            PullToRefreshBox(
+                isRefreshing = isPullRefreshing,
+                onRefresh = {
+                    if (!isPullRefreshing) {
+                        isPullRefreshing = true
+                        scope.launch {
+                            val summary = syncManager.syncAllConfiguredNotebooks(isManual = true)
+                            isPullRefreshing = false
+                            showShelfToast(summary.toUserSummary())
+                        }
+                    }
+                },
+                state = pullRefreshState,
+                indicator = {
+                    PullToRefreshDefaults.Indicator(
+                        state = pullRefreshState,
+                        isRefreshing = isPullRefreshing,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = innerPadding.calculateTopPadding())
+                    )
+                },
+                modifier = Modifier.fillMaxSize()
+            ) {
                 LazyColumn(
                     state = listState,
                     userScrollEnabled = !isShelfHorizontalGesture,
@@ -588,6 +686,12 @@ fun NotebookShelfScreen(
                                                         onSyncNow = {
                                                             nbMenuExpanded = false
                                                             triggerManualNotebookSync(nb)
+                                                        },
+                                                        onExportNotebookZip = {
+                                                            nbMenuExpanded = false
+                                                            val nbNotes = notes.filter { it.notebookId == nb.id }
+                                                                .map { it to repository.readNoteMarkdown(it) }
+                                                            ExportHelper.shareNotebookZip(context, nb, nbNotes, globalTags)
                                                         }
                                                     )
                                                 }
@@ -724,6 +828,12 @@ fun NotebookShelfScreen(
                                                     onSyncNow = {
                                                         nbMenuExpanded = false
                                                         triggerManualNotebookSync(nb)
+                                                    },
+                                                    onExportNotebookZip = {
+                                                        nbMenuExpanded = false
+                                                        val nbNotes = notes.filter { it.notebookId == nb.id }
+                                                            .map { it to repository.readNoteMarkdown(it) }
+                                                        ExportHelper.shareNotebookZip(context, nb, nbNotes, globalTags)
                                                     }
                                                 )
                                             }
@@ -948,11 +1058,17 @@ fun NotebookShelfScreen(
                         onManageTags = { tagEditingNoteId = note.id },
                         onTogglePin = { onTogglePinNote(note) },
                         onMove = { movingNoteTarget = note },
-                        onSyncSettings = { syncSettingNote = note },
+                        onShowSyncHistory = { historyDrawerNote = note },
                         onSyncNow = { triggerManualNoteSync(note) },
                         onClickSyncStatus = {
-                            val msg = noteSyncUi.message
-                            if (!msg.isNullOrBlank()) showShelfToast(msg)
+                            when {
+                                note.cloudMissingOnLastSync -> cloudMissingActionNote = note
+                                note.hasSyncConflict -> openConflictResolution(note)
+                                else -> {
+                                    val msg = noteSyncUi.message
+                                    if (!msg.isNullOrBlank()) showShelfToast(msg)
+                                }
+                            }
                         },
                         onShare = {
                             val md = repository.readNoteMarkdown(note)
@@ -1106,6 +1222,17 @@ fun NotebookShelfScreen(
             }
         )
 
+        // Sync History Drawer (Most recent 10 snapshots)
+        SyncHistoryDrawer(
+            note = historyDrawerNote,
+            syncManager = syncManager,
+            onRestored = { restoredDoc ->
+                showShelfToast("已恢复到所选历史快照")
+                onOpenNote(restoredDoc.meta)
+            },
+            onDismiss = { historyDrawerNote = null }
+        )
+
         // Shelf MD3 Floating Pill Toast
         TopFloatingPillToast(
             event = toastEvent,
@@ -1129,38 +1256,20 @@ fun NotebookShelfScreen(
         )
     }
 
-    // Note WebDAV Sync Settings Dialog (greyed out when parent Notebook overrides!)
-    syncSettingNote?.let { targetNote ->
-        val liveNote = notes.find { it.id == targetNote.id } ?: targetNote
-        val nbName = notebooks.find { it.id == liveNote.notebookId }?.name ?: "默认分册"
-        val resolution = WebDavSyncManager.resolveEffectiveSync(liveNote, notebooks, webDavConfigs)
-        NoteSyncSettingsDialog(
-            noteTitle = liveNote.title,
-            notebookName = nbName,
-            resolution = resolution,
-            configs = webDavConfigs,
-            onSelectConfig = { cfgId ->
-                onUpdateNoteWebDavConfig(liveNote.id, cfgId)
-                showShelfToast(if (cfgId == null) "已关闭笔记同步" else "已更新笔记同步设置")
-            },
-            onOpenWebDavSettings = onOpenWebDavSettings,
-            onDismiss = { syncSettingNote = null }
-        )
-    }
-
-    // Manual Sync Target Picker Dialog (for notes without a default sync target)
+    // Manual Sync Target Picker Dialog (for notes in an unbound notebook)
     manualUploadPromptNote?.let { targetNote ->
+        val nbName = notebooks.find { it.id == targetNote.notebookId }?.name ?: "默认分册"
         ManualSyncTargetDialog(
             noteTitle = targetNote.title,
+            notebookName = nbName,
             configs = webDavConfigs,
-            onConfirmUpload = { cfgId, setAsDefault ->
+            onConfirmUpload = { cfgId, bindNotebook ->
                 scope.launch {
                     showShelfToast("正在上传「${targetNote.title.ifBlank { "未命名笔记" }}」…")
-                    val res = syncManager.syncNoteNow(
+                    val res = syncManager.uploadOneOffManual(
                         noteId = targetNote.id,
-                        overrideConfigId = cfgId,
-                        setAsNoteDefault = setAsDefault,
-                        isManual = true
+                        configId = cfgId,
+                        bindNotebook = bindNotebook
                     )
                     showShelfToast(res.message)
                 }
@@ -1170,15 +1279,97 @@ fun NotebookShelfScreen(
         )
     }
 
+    // S8: Cloud Missing Action Dialog (Re-upload restore / Confirm delete local)
+    cloudMissingActionNote?.let { missingNote ->
+        CloudMissingActionDialog(
+            note = missingNote,
+            onReuploadRestore = {
+                scope.launch {
+                    showShelfToast("正在重新上传恢复「${missingNote.title}」…")
+                    val res = syncManager.restoreMissingNoteToCloud(missingNote.id)
+                    showShelfToast(res.message)
+                }
+            },
+            onConfirmDeleteLocal = {
+                onDeleteNote(missingNote)
+                showShelfToast("已删除本地笔记「${missingNote.title}」")
+            },
+            onDismiss = { cloudMissingActionNote = null }
+        )
+    }
+
+    // S6: Simple 3-choice Conflict Resolution Dialog
+    simpleConflictNote?.let { conflictNote ->
+        SimpleConflictResolutionDialog(
+            note = conflictNote,
+            onResolve = { choice ->
+                scope.launch {
+                    showShelfToast("正在处理冲突并同步…")
+                    val res = syncManager.resolveConflictSimple(conflictNote.id, choice)
+                    showShelfToast(res.message)
+                }
+            },
+            onDismiss = { simpleConflictNote = null }
+        )
+    }
+
+    // S12: Duplicate Title Import 3-choice Dialog
+    pendingDuplicateImport?.let { candidate ->
+        val nbName = notebooks.find { it.id == candidate.targetNotebookId }?.name ?: "默认分册"
+        DuplicateImportConflictDialog(
+            incomingTitle = candidate.title,
+            notebookName = nbName,
+            onAction = { action ->
+                when (action) {
+                    DuplicateImportAction.IMPORT_AS_NEW -> {
+                        val doc = onCreateImportedNote(candidate.title, candidate.bodyMarkdown, candidate.targetNotebookId)
+                        showShelfToast("已作为独立新笔记导入")
+                        onOpenNote(doc.meta)
+                    }
+                    DuplicateImportAction.VCS_MERGE_WITH_EXISTING -> {
+                        val ok = syncManager.prepareDuplicateImportMerge(
+                            existingNoteId = candidate.existingNote.id,
+                            incomingTitle = candidate.title,
+                            incomingBodyMarkdown = candidate.bodyMarkdown
+                        )
+                        if (ok) {
+                            if (webDavSettings.advancedBlockMergeEnabled) {
+                                onOpenConflictMerge(candidate.existingNote.id)
+                            } else {
+                                simpleConflictNote = candidate.existingNote.copy(hasSyncConflict = true)
+                            }
+                        }
+                    }
+                    DuplicateImportAction.BACKUP_AND_OVERWRITE -> {
+                        syncManager.backupSnapshotBeforeImportOverwrite(candidate.existingNote.id)
+                        val overwritten = onOverwriteNoteFromImport(
+                            candidate.existingNote.id,
+                            candidate.title,
+                            candidate.bodyMarkdown
+                        )
+                        if (overwritten != null) {
+                            showShelfToast("已备份原版至历史快照并覆盖")
+                            onOpenNote(overwritten.meta)
+                        }
+                    }
+                }
+            },
+            onDismiss = { pendingDuplicateImport = null }
+        )
+    }
+
     // WebDAV Remote Browser & Download/Import Dialog
     if (showWebDavImportDialog) {
         WebDavImportBrowserDialog(
             configs = webDavConfigs,
-            targetNotebookId = targetNbIdForNew,
             targetNotebookName = targetNbNameForImport,
             syncManager = syncManager,
-            onImported = { doc ->
-                onWebDavNoteImported(doc)
+            onDownloadedCandidate = { title, body ->
+                handleImportCandidate(title, body, targetNbIdForNew, "WebDAV 导入")
+            },
+            onImportedNotebook = { importedNb ->
+                onSelectNotebook(importedNb.id)
+                showShelfToast("已导入分册「${importedNb.name}」")
             },
             onOpenWebDavSettings = onOpenWebDavSettings,
             onDismiss = { showWebDavImportDialog = false }
@@ -1218,10 +1409,19 @@ fun NotebookShelfScreen(
 
     // Confirm Delete Note Dialog
     deletingNoteTarget?.let { targetNote ->
+        val isSyncedNote = WebDavSyncManager.resolveNoteConfig(targetNote, notebooks, webDavConfigs) != null
         AlertDialog(
             onDismissRequest = { deletingNoteTarget = null },
             title = { Text("删除笔记「${targetNote.title.ifBlank { "未命名笔记" }}」？") },
-            text = { Text("删除后对应的本地 .md 文件也会一并移除，此操作无法恢复。") },
+            text = {
+                Text(
+                    if (isSyncedNote) {
+                        "删除后，云端对应的文件也会一并删除，此操作无法恢复。若只想删除本地文件，请先关闭该分册的同步设置。"
+                    } else {
+                        "删除后此操作无法恢复，确定要删除这篇笔记吗？"
+                    }
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
                     val note = targetNote
@@ -1283,7 +1483,8 @@ private fun NotebookLongPressMenu(
     onDeleteNotebook: () -> Unit,
     onEditCoverAndInfo: () -> Unit,
     onSyncSettings: () -> Unit,
-    onSyncNow: () -> Unit
+    onSyncNow: () -> Unit,
+    onExportNotebookZip: () -> Unit
 ) {
     DropdownMenu(
         expanded = expanded,
@@ -1346,6 +1547,17 @@ private fun NotebookLongPressMenu(
             },
             leadingIcon = { Icon(MistIcons.CloudUpload, null, modifier = Modifier.size(19.dp)) },
             onClick = onSyncNow
+        )
+        DropdownMenuItem(
+            text = {
+                Text(
+                    text = "导出分册 (.zip)",
+                    style = MaterialTheme.typography.bodyLarge,
+                    modifier = Modifier.padding(vertical = 4.dp, horizontal = 4.dp)
+                )
+            },
+            leadingIcon = { Icon(MistIcons.Share, null, modifier = Modifier.size(19.dp)) },
+            onClick = onExportNotebookZip
         )
     }
 }
@@ -1525,7 +1737,7 @@ private fun NoteListCard(
     onManageTags: () -> Unit,
     onTogglePin: () -> Unit,
     onMove: () -> Unit,
-    onSyncSettings: () -> Unit,
+    onShowSyncHistory: () -> Unit,
     onSyncNow: () -> Unit,
     onClickSyncStatus: () -> Unit,
     onShare: () -> Unit,
@@ -1565,8 +1777,8 @@ private fun NoteListCard(
             onClick = { onClose(); onMove() }
         )
         DropdownMenuItem(
-            text = { Text("同步设置") },
-            onClick = { onClose(); onSyncSettings() }
+            text = { Text("同步历史快照") },
+            onClick = { onClose(); onShowSyncHistory() }
         )
         DropdownMenuItem(
             text = { Text("立即同步") },
@@ -1618,10 +1830,26 @@ private fun NoteListCard(
                                 .clickable(onClick = onClickSyncStatus)
                         ) {
                             Text(
-                                text = "云端上不存在",
+                                text = "未同步",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onError,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
+                    } else if (note.hasSyncConflict) {
+                        Surface(
+                            shape = CircleShape,
+                            color = Color(0xFFE65100),
+                            modifier = Modifier
+                                .padding(end = 6.dp)
+                                .clickable(onClick = onClickSyncStatus)
+                        ) {
+                            Text(
+                                text = "存在冲突",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                             )
                         }
