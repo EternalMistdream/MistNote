@@ -27,6 +27,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -36,6 +37,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.preferredFrameRate
 import com.mistdream.mistnote.data.CropTargetCategory
 import com.mistdream.mistnote.data.MistNoteRepository
 import com.mistdream.mistnote.data.NoteDocument
@@ -50,6 +52,7 @@ import com.mistdream.mistnote.ui.components.VersionUpdateDialog
 import com.mistdream.mistnote.ui.editor.ConflictMergeScreen
 import com.mistdream.mistnote.ui.editor.TyporaEditorScreen
 import com.mistdream.mistnote.ui.home.NotebookShelfScreen
+import com.mistdream.mistnote.ui.perf.HighRefreshRateController
 import com.mistdream.mistnote.ui.settings.SettingsScreen
 import com.mistdream.mistnote.ui.settings.TagManagementScreen
 import com.mistdream.mistnote.ui.settings.WebDavSettingsScreen
@@ -71,12 +74,14 @@ private sealed interface AppRoute {
 
 class MainActivity : ComponentActivity() {
 
+    private var targetRefreshHz by mutableFloatStateOf(120f)
     private lateinit var stateHolder: WorkspaceStateHolder
     private lateinit var syncManager: WebDavSyncManager
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        targetRefreshHz = HighRefreshRateController.applyHighRefreshRate(this)
         val repository = MistNoteRepository(applicationContext)
         stateHolder = WorkspaceStateHolder(repository)
         syncManager = WebDavSyncManager(applicationContext, stateHolder)
@@ -89,8 +94,21 @@ class MainActivity : ComponentActivity() {
         setContent {
             MistNoteRoot(
                 stateHolder = stateHolder,
-                syncManager = syncManager
+                syncManager = syncManager,
+                targetRefreshHz = targetRefreshHz
             )
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        targetRefreshHz = HighRefreshRateController.applyHighRefreshRate(this)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            targetRefreshHz = HighRefreshRateController.applyHighRefreshRate(this)
         }
     }
 
@@ -105,7 +123,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun MistNoteRoot(
     stateHolder: WorkspaceStateHolder,
-    syncManager: WebDavSyncManager
+    syncManager: WebDavSyncManager,
+    targetRefreshHz: Float
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -167,6 +186,7 @@ private fun MistNoteRoot(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .preferredFrameRate(targetRefreshHz)
                     .background(MaterialTheme.colorScheme.background)
             ) {
                 // Global Custom Background Wallpaper + Readability Scrim Layer

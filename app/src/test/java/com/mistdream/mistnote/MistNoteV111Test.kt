@@ -17,6 +17,8 @@ import com.mistdream.mistnote.math.MathNode
 import com.mistdream.mistnote.math.SlotHitTarget
 import com.mistdream.mistnote.math.resolveTapCursor
 import com.mistdream.mistnote.ui.editor.isMermaidLanguage
+import com.mistdream.mistnote.ui.perf.DisplayModeCandidate
+import com.mistdream.mistnote.ui.perf.selectOptimalHighRefreshMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -194,5 +196,38 @@ class MistNoteV111Test {
         val html = ExportHelper.buildStyledHtml("流程图测试", md)
         assertTrue(html.contains("<div class=\"mermaid\">"))
         assertTrue(html.contains("mermaid.initialize"))
+    }
+
+    @Test
+    fun highRefreshRate_selectsHighestRefreshAtCurrentResolution() {
+        assertNull(selectOptimalHighRefreshMode(emptyList(), 1080, 2400))
+
+        val modes = listOf(
+            DisplayModeCandidate(modeId = 1, width = 1080, height = 2400, refreshRate = 60f),
+            DisplayModeCandidate(modeId = 2, width = 1080, height = 2400, refreshRate = 90f),
+            DisplayModeCandidate(modeId = 3, width = 1080, height = 2400, refreshRate = 120f),
+            DisplayModeCandidate(modeId = 4, width = 1440, height = 3200, refreshRate = 60f)
+        )
+        val picked = selectOptimalHighRefreshMode(modes, 1080, 2400)
+        assertNotNull(picked)
+        assertEquals(3, picked!!.modeId)
+        assertEquals(120f, picked.refreshRate)
+
+        val modesWith144 = modes + DisplayModeCandidate(modeId = 5, width = 1080, height = 2400, refreshRate = 144f)
+        val picked144 = selectOptimalHighRefreshMode(modesWith144, 1080, 2400)
+        assertEquals(5, picked144!!.modeId)
+        assertEquals(144f, picked144.refreshRate)
+
+        // Fallback to max resolution when current resolution is absent
+        val fallback = selectOptimalHighRefreshMode(
+            listOf(
+                DisplayModeCandidate(modeId = 10, width = 720, height = 1600, refreshRate = 120f),
+                DisplayModeCandidate(modeId = 11, width = 1080, height = 2400, refreshRate = 90f),
+                DisplayModeCandidate(modeId = 12, width = 1080, height = 2400, refreshRate = 120f)
+            ),
+            currentWidth = 1440,
+            currentHeight = 3200
+        )
+        assertEquals(12, fallback!!.modeId)
     }
 }
