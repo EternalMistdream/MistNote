@@ -22,6 +22,8 @@
 *.jks
 *.keystore
 /promo_video/
+/promo_video_v111/
 *.mp4
 *.wav
 /PROJECT_ARCHITECTURE.md
+/PROMO_VIDEO_V111_ARCHITECTURE.md

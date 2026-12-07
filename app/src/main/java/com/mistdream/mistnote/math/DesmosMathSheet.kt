@@ -11,6 +11,8 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,6 +20,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -43,14 +46,18 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -116,6 +123,7 @@ fun DesmosMathBottomSheet(
 ) {
     val haptic = LocalHapticFeedback.current
     val context = LocalContext.current
+    val density = LocalDensity.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
 
@@ -139,6 +147,7 @@ fun DesmosMathBottomSheet(
 
     val previewHScroll = rememberScrollState()
     val tabHScroll = rememberScrollState()
+    val currentSnapshotState = rememberUpdatedState(snapshot)
 
     fun applyEdit(next: MathEditorSnapshot) {
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -176,36 +185,42 @@ fun DesmosMathBottomSheet(
                 .fillMaxWidth()
                 .padding(bottom = 8.dp)
         ) {
-            // 1. Clean Spacious Header Bar (NEVER wraps "确认插入"!)
+            // 1. Clean Spacious Header Bar (unified 34.dp pill height, zero 48dp minimumInteractiveComponentSize bloat)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Surface(
-                    onClick = {
-                        focusManager.clearFocus(force = true)
-                        keyboardController?.hide()
-                        requestAnimatedClose()
-                    },
                     shape = CircleShape,
                     color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                    modifier = Modifier.size(36.dp)
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                            focusManager.clearFocus(force = true)
+                            keyboardController?.hide()
+                            requestAnimatedClose()
+                        }
                 ) {
                     Box(contentAlignment = Alignment.Center) {
-                        Icon(MistIcons.Close, contentDescription = "关闭公式面板", modifier = Modifier.size(18.dp))
+                        Icon(MistIcons.Close, contentDescription = "关闭公式面板", modifier = Modifier.size(17.dp))
                     }
                 }
 
-                Spacer(Modifier.width(10.dp))
+                Spacer(Modifier.width(8.dp))
 
                 if (allowModeSwitch) {
                     Surface(
                         shape = CircleShape,
-                        color = MaterialTheme.colorScheme.surfaceContainerHighest
+                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        modifier = Modifier.height(34.dp)
                     ) {
-                        Row(modifier = Modifier.padding(2.dp)) {
+                        Row(
+                            modifier = Modifier.padding(3.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             ModeTogglePill(label = "行内 \$", selected = !isBlock) { isBlock = false }
                             ModeTogglePill(label = "独立块 \$\$", selected = isBlock) { isBlock = true }
                         }
@@ -220,49 +235,81 @@ fun DesmosMathBottomSheet(
                     )
                 }
 
+                Spacer(Modifier.width(8.dp))
                 Spacer(Modifier.weight(1f))
 
                 Surface(
-                    onClick = { showRawLatex = !showRawLatex },
                     shape = CircleShape,
-                    color = if (showRawLatex) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHighest
+                    color = if (showRawLatex) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHighest,
+                    modifier = Modifier
+                        .height(34.dp)
+                        .clip(CircleShape)
+                        .clickable { showRawLatex = !showRawLatex }
                 ) {
-                    Text(
-                        text = "LaTeX",
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (showRawLatex) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
-                    )
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.padding(horizontal = 9.dp)
+                    ) {
+                        Text(
+                            text = "LaTeX",
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (showRawLatex) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 }
 
                 Spacer(Modifier.width(8.dp))
 
-                Button(
-                    onClick = {
-                        focusManager.clearFocus(force = true)
-                        keyboardController?.hide()
-                        val finalLatex = LatexCodec.toLatex(snapshot.root).trim()
-                        if (finalLatex.isNotEmpty()) {
-                            onConfirm(finalLatex, isBlock)
-                        }
+                val canConfirm = snapshot.root.nodes.isNotEmpty()
+                val confirmContentColor = if (canConfirm) {
+                    MaterialTheme.colorScheme.onPrimary
+                } else {
+                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                }
+                Surface(
+                    shape = CircleShape,
+                    color = if (canConfirm) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f)
                     },
-                    enabled = snapshot.root.nodes.isNotEmpty(),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                    shape = CircleShape
+                    modifier = Modifier
+                        .height(34.dp)
+                        .clip(CircleShape)
+                        .clickable(enabled = canConfirm) {
+                            focusManager.clearFocus(force = true)
+                            keyboardController?.hide()
+                            val finalLatex = LatexCodec.toLatex(snapshot.root).trim()
+                            if (finalLatex.isNotEmpty()) {
+                                onConfirm(finalLatex, isBlock)
+                            }
+                        }
                 ) {
-                    Icon(MistIcons.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = "确认插入",
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 11.dp)
+                    ) {
+                        Icon(
+                            MistIcons.Check,
+                            contentDescription = null,
+                            tint = confirmContentColor,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(3.dp))
+                        Text(
+                            text = "确认插入",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = confirmContentColor,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
 
@@ -295,6 +342,22 @@ fun DesmosMathBottomSheet(
                                 }
                             }
                             .horizontalEdgeFade(previewHScroll, fadeWidth = 22.dp)
+                            .pointerInput(Unit) {
+                                val leftPadPx = with(density) { 18.dp.toPx() }
+                                detectTapGestures { tapOffset ->
+                                    val cur = currentSnapshotState.value
+                                    val targetIdx = if (tapOffset.x < leftPadPx && previewHScroll.value == 0) {
+                                        0
+                                    } else {
+                                        cur.root.nodes.size
+                                    }
+                                    val targetCursor = MathCursor(cur.root.id, targetIdx)
+                                    if (cur.cursor != targetCursor) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        snapshot = cur.copy(cursor = targetCursor)
+                                    }
+                                }
+                            }
                             .horizontalScroll(previewHScroll)
                             .verticalScroll(rememberScrollState())
                             .padding(horizontal = 18.dp, vertical = 14.dp),
@@ -568,20 +631,23 @@ fun DesmosMathBottomSheet(
 
 @Composable
 private fun ModeTogglePill(label: String, selected: Boolean, onClick: () -> Unit) {
-    Surface(
-        onClick = onClick,
-        shape = CircleShape,
-        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .fillMaxHeight()
+            .clip(CircleShape)
+            .background(if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp)
     ) {
         Text(
             text = label,
-            fontSize = 11.5.sp,
+            fontSize = 11.sp,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.SemiBold,
             color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
-            softWrap = false,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+            softWrap = false
         )
     }
 }

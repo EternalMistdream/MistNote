@@ -118,9 +118,9 @@ fun SettingsScreen(
     val appVersionName = remember(context) {
         try {
             val info = context.packageManager.getPackageInfo(context.packageName, 0)
-            info.versionName ?: "1.1.0"
+            info.versionName ?: "1.1.2"
         } catch (_: Exception) {
-            "1.1.0"
+            "1.1.2"
         }
     }
     var checkingUpdate by remember { mutableStateOf(false) }

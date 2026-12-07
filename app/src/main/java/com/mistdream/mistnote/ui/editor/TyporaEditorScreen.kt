@@ -12,6 +12,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -37,6 +39,7 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -105,14 +108,18 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -163,6 +170,7 @@ import com.mistdream.mistnote.markdown.BlockEnterController
 import com.mistdream.mistnote.markdown.CodeSyntaxHighlighter
 import com.mistdream.mistnote.markdown.CrossBlockSelection
 import com.mistdream.mistnote.markdown.CrossBlockSelectionHelper
+import com.mistdream.mistnote.markdown.VisibleListItemBounds
 import com.mistdream.mistnote.markdown.EditorBlock
 import com.mistdream.mistnote.markdown.ListKind
 import com.mistdream.mistnote.markdown.LivePasteController
@@ -219,6 +227,25 @@ private class ActiveFieldValueHolder {
     var value: TextFieldValue = TextFieldValue("")
 }
 
+private const val TITLE_CURSOR_BLOCK_ID = "__doc_title_cursor__"
+
+internal fun computeCursorSafeScrollDelta(
+    cursorTopInWindow: Float,
+    cursorBottomInWindow: Float,
+    safeTopInWindow: Float,
+    safeBottomInWindow: Float,
+    nudgeExtraPx: Float
+): Float {
+    if (cursorTopInWindow.isNaN() || cursorBottomInWindow.isNaN()) return 0f
+    if (safeBottomInWindow <= safeTopInWindow) return 0f
+    val delta = when {
+        cursorTopInWindow < safeTopInWindow -> cursorTopInWindow - safeTopInWindow - nudgeExtraPx
+        cursorBottomInWindow > safeBottomInWindow -> cursorBottomInWindow - safeBottomInWindow + nudgeExtraPx
+        else -> 0f
+    }
+    return if (abs(delta) > 4f) delta else 0f
+}
+
 private class CursorWindowTracker {
     var blockId: String? = null
     var topInWindow: Float = Float.NaN
@@ -249,6 +276,7 @@ private class EditorBlockCallbacks(
     val onOpenDisplayMathEditor: (blockId: String, currentLatex: String) -> Unit,
     val onOpenInlineMathEditor: (blockId: String, range: IntRange, latex: String) -> Unit,
     val onSelectTable: (blockId: String) -> Unit,
+    val onSelectCodeBlock: (blockId: String) -> Unit,
     val onJumpToHeading: (targetBlockId: String) -> Unit,
     val onPreviewImage: (path: String) -> Unit,
     val onPreviewMermaid: (code: String) -> Unit,
@@ -349,6 +377,10 @@ fun TyporaEditorScreen(
 
     var isSourceMode by remember { mutableStateOf(false) }
     var sourceFieldValue by remember(noteMeta.id) { mutableStateOf(TextFieldValue(initialMarkdown)) }
+    val sourceScrollState = rememberScrollState()
+    var sourceTextLayout by remember(noteMeta.id) { mutableStateOf<TextLayoutResult?>(null) }
+    var sourceFieldCoords by remember(noteMeta.id) { mutableStateOf<LayoutCoordinates?>(null) }
+    var sourceViewportTopY by remember { mutableFloatStateOf(0f) }
     var liveSelectionLength by remember { mutableIntStateOf(0) }
 
     val syncStatesMap by syncManager.syncStates.collectAsState()
@@ -368,13 +400,32 @@ fun TyporaEditorScreen(
     var pendingCursorPosition by remember { mutableStateOf<Int?>(null) }
     var focusRequestNonce by remember { mutableLongStateOf(0L) }
     var activeTableBlockId by remember { mutableStateOf<String?>(null) }
+    var activeCodeBlockId by remember { mutableStateOf<String?>(null) }
     var pendingCenterCursorOnEnterEdit by remember(noteMeta.id) { mutableStateOf(false) }
     var topIslandBottomY by remember { mutableFloatStateOf(0f) }
     var bottomIslandTopY by remember { mutableFloatStateOf(0f) }
     var lazyColumnTopY by remember { mutableFloatStateOf(0f) }
     var rootBoxTopY by remember { mutableFloatStateOf(0f) }
+    var isTitleFocused by remember(noteMeta.id) { mutableStateOf(false) }
+    val titleFocusRequester = remember { FocusRequester() }
+    var titleTextLayout by remember(noteMeta.id) { mutableStateOf<TextLayoutResult?>(null) }
+    var titleFieldCoords by remember(noteMeta.id) { mutableStateOf<LayoutCoordinates?>(null) }
+    var titleTopInWindow by remember { mutableFloatStateOf(0f) }
+    var titleBottomInWindow by remember { mutableFloatStateOf(0f) }
+    var lazyContainerCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var titleBoxCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var titleFieldValue by remember(noteMeta.id) {
+        mutableStateOf(TextFieldValue(noteMeta.title, TextRange(noteMeta.title.length)))
+    }
+    if (titleFieldValue.text != title && titleFieldValue.composition == null) {
+        val safeCursor = titleFieldValue.selection.end.coerceIn(0, title.length)
+        titleFieldValue = TextFieldValue(title, TextRange(safeCursor))
+    }
 
     fun requestBlockFocus(blockId: String, cursorPos: Int) {
+        isTitleFocused = false
+        activeTableBlockId = null
+        activeCodeBlockId = null
         val txt = blocks.find { it.id == blockId }?.editableTextOrNull().orEmpty()
         val safeCursor = cursorPos.coerceIn(0, txt.length)
         activeFieldHolder.value = TextFieldValue(txt, TextRange(safeCursor))
@@ -412,11 +463,32 @@ fun TyporaEditorScreen(
     var previewImagePath by remember { mutableStateOf<String?>(null) }
     var previewMermaidCode by remember { mutableStateOf<String?>(null) }
     var crossBlockSelection by remember(noteMeta.id) { mutableStateOf<CrossBlockSelection?>(null) }
+    var crossDragBaseIndices by remember(noteMeta.id) { mutableStateOf<Set<Int>>(emptySet()) }
     var crossDragAutoScrollSpeed by remember { mutableFloatStateOf(0f) }
     var crossDragLatestListY by remember { mutableFloatStateOf(Float.NaN) }
     var lazyListHeightPx by remember { mutableFloatStateOf(0f) }
 
     val imeInsets = WindowInsets.ime
+    val isListDragged by listState.interactionSource.collectIsDraggedAsState()
+    val isSourceDragged by sourceScrollState.interactionSource.collectIsDraggedAsState()
+
+    fun enterCrossBlockSelectionFromCurrentContext() {
+        if (!isEditMode || isSourceMode) return
+        val initialSet: Set<Int> = when {
+            isTitleFocused && title.isNotBlank() -> setOf(CrossBlockSelectionHelper.TITLE_INDEX)
+            focusedBlockId != null -> blocks.indexOfFirst { it.id == focusedBlockId }.takeIf { it >= 0 }?.let { setOf(it) } ?: emptySet()
+            activeTableBlockId != null -> blocks.indexOfFirst { it.id == activeTableBlockId }.takeIf { it >= 0 }?.let { setOf(it) } ?: emptySet()
+            activeCodeBlockId != null -> blocks.indexOfFirst { it.id == activeCodeBlockId }.takeIf { it >= 0 }?.let { setOf(it) } ?: emptySet()
+            else -> emptySet()
+        }
+        dismissSoftKeyboardForOverlay()
+        focusedBlockId = null
+        isTitleFocused = false
+        activeTableBlockId = null
+        activeCodeBlockId = null
+        liveSelectionLength = 0
+        crossBlockSelection = CrossBlockSelection(selectedIndices = initialSet)
+    }
 
     // Enforce pure Read-Only cleanup & smooth cursor centering both on entering EDIT mode and returning to READ_ONLY mode
     LaunchedEffect(viewMode) {
@@ -428,11 +500,14 @@ fun TyporaEditorScreen(
             val anchorFallbackIdx = lastEditedBlockIndex
             val anchorCursorFrac = lastEditedCursorFraction
             focusedBlockId = null
+            isTitleFocused = false
             lastMathEditedBlockId = null
             pendingFocusBlockId = null
             pendingCursorPosition = null
             activeTableBlockId = null
+            activeCodeBlockId = null
             crossBlockSelection = null
+            crossDragBaseIndices = emptySet()
             crossDragAutoScrollSpeed = 0f
             showHeadingBar = false
             showFormatBar = false
@@ -491,7 +566,7 @@ fun TyporaEditorScreen(
                 }
                 withFrameNanos { }
 
-                val targetId = focusedBlockId
+                val targetId = focusedBlockId ?: activeTableBlockId ?: activeCodeBlockId
                 val blkIdx = targetId?.let { id -> blocks.indexOfFirst { it.id == id } } ?: -1
                 if (blkIdx >= 0) {
                     val targetItemIndex = blkIdx + 1
@@ -536,14 +611,60 @@ fun TyporaEditorScreen(
         }
     }
 
+    // Automatically keep the Source Mode cursor strictly between Top and Bottom Floating Control Islands
+    suspend fun ensureSourceCursorSafeInViewport() {
+        if (!isEditMode || !isSourceMode) return
+        if (mathEditRequest != null || showInsertSheet || showTagPickerDrawer || showOutlineSheet) return
+        val layout = sourceTextLayout ?: return
+        val coords = sourceFieldCoords?.takeIf { it.isAttached } ?: return
+        val maxIdx = layout.layoutInput.text.length
+        val safeOffset = sourceFieldValue.selection.end.coerceIn(0, maxIdx)
+        val cursorRect = layout.getCursorRect(safeOffset)
+        val curTop = coords.localToWindow(Offset(0f, cursorRect.top)).y
+        val curBot = coords.localToWindow(Offset(0f, cursorRect.bottom)).y
+
+        val safeTopMargin = with(density) { 18.dp.toPx() }
+        val safeBottomMargin = with(density) { 44.dp.toPx() }
+        val topIslandEdge = if (topIslandBottomY > 0f) topIslandBottomY else with(density) { 104.dp.toPx() }
+        val safeTop = maxOf(topIslandEdge, sourceViewportTopY) + safeTopMargin
+        val safeBottom = (if (bottomIslandTopY > 0f) {
+            bottomIslandTopY
+        } else {
+            (hostView.height - imeInsets.getBottom(density) - with(density) { 82.dp.toPx() }).toFloat()
+        }) - safeBottomMargin
+
+        val delta = computeCursorSafeScrollDelta(
+            cursorTopInWindow = curTop,
+            cursorBottomInWindow = curBot,
+            safeTopInWindow = safeTop,
+            safeBottomInWindow = safeBottom,
+            nudgeExtraPx = with(density) { 8.dp.toPx() }
+        )
+        if (delta != 0f) {
+            sourceScrollState.animateScrollBy(delta, animationSpec = MistMotion.smoothSpring())
+        }
+    }
+
     // Automatically keep the active cursor & its teardrop handle strictly between Top and Bottom Floating Control Islands
     suspend fun ensureFocusedCursorSafeInViewport(forceBringIntoView: Boolean = false) {
-        if (!isEditMode || isSourceMode || pendingCenterCursorOnEnterEdit) return
+        if (!isEditMode || pendingCenterCursorOnEnterEdit) return
         if (mathEditRequest != null || showInsertSheet || showTagPickerDrawer || showOutlineSheet) return
-        val curId = focusedBlockId ?: return
-        val blkIdx = blocks.indexOfFirst { it.id == curId }
-        if (blkIdx < 0) return
-        val targetItemIndex = blkIdx + 1
+        if (isSourceMode) {
+            ensureSourceCursorSafeInViewport()
+            return
+        }
+        val curId = focusedBlockId
+            ?: activeTableBlockId
+            ?: activeCodeBlockId
+            ?: if (isTitleFocused) TITLE_CURSOR_BLOCK_ID else null
+            ?: return
+        val targetItemIndex = if (curId == TITLE_CURSOR_BLOCK_ID) {
+            0
+        } else {
+            val blkIdx = blocks.indexOfFirst { it.id == curId }
+            if (blkIdx < 0) return
+            blkIdx + 1
+        }
 
         // 1. If the focused/inserted block was scrolled completely off-screen, bring it back into viewport first!
         val isVisible = listState.layoutInfo.visibleItemsInfo.any { it.index == targetItemIndex }
@@ -565,14 +686,14 @@ fun TyporaEditorScreen(
         if (safeBottom <= safeTop) return
 
         if (cursorTracker.isValidFor(curId)) {
-            val curTop = cursorTracker.topInWindow
-            val curBot = cursorTracker.bottomInWindow
-            val delta = when {
-                curTop < safeTop -> curTop - safeTop - with(density) { 8.dp.toPx() }
-                curBot > safeBottom -> curBot - safeBottom + with(density) { 8.dp.toPx() }
-                else -> 0f
-            }
-            if (abs(delta) > 4f) {
+            val delta = computeCursorSafeScrollDelta(
+                cursorTopInWindow = cursorTracker.topInWindow,
+                cursorBottomInWindow = cursorTracker.bottomInWindow,
+                safeTopInWindow = safeTop,
+                safeBottomInWindow = safeBottom,
+                nudgeExtraPx = with(density) { 8.dp.toPx() }
+            )
+            if (delta != 0f) {
                 listState.animateScrollBy(delta, animationSpec = MistMotion.smoothSpring())
             }
         } else if (forceBringIntoView) {
@@ -591,18 +712,33 @@ fun TyporaEditorScreen(
     LaunchedEffect(isEditMode) {
         if (!isEditMode) return@LaunchedEffect
         cursorNudgeSignal.collectLatest {
-            delay(54L)
-            if (!listState.isScrollInProgress) {
-                ensureFocusedCursorSafeInViewport(forceBringIntoView = false)
+            delay(64L)
+            withFrameNanos { }
+            if (isSourceMode) {
+                if (!isSourceDragged) {
+                    ensureSourceCursorSafeInViewport()
+                }
+            } else {
+                if (!isListDragged) {
+                    ensureFocusedCursorSafeInViewport(forceBringIntoView = false)
+                }
             }
         }
     }
 
-    // Bring off-screen focused/newly-inserted blocks into view reliably (e.g., scrolled far away then inserted an item!)
-    LaunchedEffect(isEditMode, focusedBlockId, focusRequestNonce) {
-        if (!isEditMode || isSourceMode || focusedBlockId == null || pendingCenterCursorOnEnterEdit) return@LaunchedEffect
+    // Keep Source Mode cursor strictly between top & bottom control islands on enter, navigation, search jump, or layout reflow
+    LaunchedEffect(isEditMode, isSourceMode, sourceFieldValue.text, sourceFieldValue.selection.end, sourceTextLayout) {
+        if (isEditMode && isSourceMode) {
+            cursorNudgeSignal.tryEmit(Unit)
+        }
+    }
+
+    // Bring off-screen focused/newly-inserted blocks (including tables & code blocks) into view reliably
+    LaunchedEffect(isEditMode, isSourceMode, focusedBlockId, activeTableBlockId, activeCodeBlockId, focusRequestNonce) {
+        if (!isEditMode || isSourceMode || pendingCenterCursorOnEnterEdit) return@LaunchedEffect
+        if (focusedBlockId == null && activeTableBlockId == null && activeCodeBlockId == null) return@LaunchedEffect
         withFrameNanos { }
-        delay(60L)
+        delay(64L)
         ensureFocusedCursorSafeInViewport(forceBringIntoView = true)
     }
 
@@ -675,17 +811,17 @@ fun TyporaEditorScreen(
     }
 
     fun captureCursorAnchorBeforeExit() {
-        val activeFocusId = focusedBlockId
+        val activeFocusId = focusedBlockId ?: activeTableBlockId ?: activeCodeBlockId
         val anchorId = activeFocusId ?: lastMathEditedBlockId
         lastEditedBlockId = anchorId
         lastEditedBlockIndex = anchorId?.let { id -> blocks.indexOfFirst { it.id == id } } ?: -1
         val txt = anchorId?.let { id -> blocks.find { it.id == id }?.editableTextOrNull() }.orEmpty()
-        val sel = if (activeFocusId != null) {
+        val sel = if (focusedBlockId != null) {
             activeFieldHolder.value.selection.end.coerceIn(0, txt.length)
         } else {
             txt.length / 2
         }
-        lastEditedCursorFraction = if (activeFocusId == null || txt.isEmpty()) 0.5f else (sel.toFloat() / txt.length.toFloat()).coerceIn(0f, 1f)
+        lastEditedCursorFraction = if (focusedBlockId == null || txt.isEmpty()) 0.5f else (sel.toFloat() / txt.length.toFloat()).coerceIn(0f, 1f)
     }
 
     fun commitDraftAndExitToReadMode() {
@@ -726,7 +862,25 @@ fun TyporaEditorScreen(
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         pendingCenterCursorOnEnterEdit = true
         viewMode = NoteViewMode.EDIT
-        val exact = targetBlockId?.let { id -> blocks.find { it.id == id && it.editableTextOrNull() != null } }
+        val directTarget = targetBlockId?.let { id -> blocks.find { it.id == id } }
+        when (directTarget) {
+            is EditorBlock.Table -> {
+                focusedBlockId = null
+                activeCodeBlockId = null
+                isTitleFocused = false
+                activeTableBlockId = directTarget.id
+                return
+            }
+            is EditorBlock.CodeFence -> {
+                focusedBlockId = null
+                activeTableBlockId = null
+                isTitleFocused = false
+                activeCodeBlockId = directTarget.id
+                return
+            }
+            else -> Unit
+        }
+        val exact = directTarget?.takeIf { it.editableTextOrNull() != null }
         val resolvedTarget = exact ?: run {
             val anchorIdx = targetBlockId?.let { id -> blocks.indexOfFirst { it.id == id } } ?: -1
             if (anchorIdx in blocks.indices) {
@@ -773,7 +927,8 @@ fun TyporaEditorScreen(
     // --- Media Launchers (ALL routed through UniversalImageCropperOverlay!) ---
     fun insertBlockAfterFocused(newBlock: EditorBlock, focusNextParagraph: Boolean = false) {
         pushUndoSnapshot()
-        val idx = blocks.indexOfFirst { it.id == focusedBlockId }.let { if (it >= 0) it else blocks.lastIndex }
+        val anchorId = focusedBlockId ?: activeTableBlockId ?: activeCodeBlockId
+        val idx = blocks.indexOfFirst { it.id == anchorId }.let { if (it >= 0) it else blocks.lastIndex }
         val insertPos = (idx + 1).coerceAtLeast(0)
         blocks.add(insertPos, newBlock)
         if (focusNextParagraph) {
@@ -1052,6 +1207,19 @@ fun TyporaEditorScreen(
             val updated = txt.substring(0, minSel) + txt.substring(maxSel)
             sourceFieldValue = TextFieldValue(updated, TextRange(minSel))
             showInsertToast("已删除所选 ${maxSel - minSel} 字")
+        } else if (isTitleFocused) {
+            val sel = titleFieldValue.selection
+            if (sel.collapsed) return
+            val txt = titleFieldValue.text
+            val minSel = minOf(sel.start, sel.end).coerceIn(0, txt.length)
+            val maxSel = maxOf(sel.start, sel.end).coerceIn(minSel, txt.length)
+            if (maxSel <= minSel) return
+            pushUndoSnapshot()
+            val updated = txt.substring(0, minSel) + txt.substring(maxSel)
+            title = updated
+            titleFieldValue = TextFieldValue(updated, TextRange(minSel))
+            liveSelectionLength = 0
+            showInsertToast("已删除所选 ${maxSel - minSel} 字")
         } else {
             val targetId = focusedBlockId ?: return
             val idx = blocks.indexOfFirst { it.id == targetId }
@@ -1105,6 +1273,7 @@ fun TyporaEditorScreen(
             onFocusBlockAt = { blockId, cursorIndex ->
                 if (viewMode == NoteViewMode.EDIT) {
                     activeTableBlockId = null
+                    activeCodeBlockId = null
                     requestBlockFocus(blockId, cursorIndex)
                 }
             },
@@ -1225,7 +1394,22 @@ fun TyporaEditorScreen(
                 }
             },
             onSelectTable = { blockId ->
-                if (viewMode == NoteViewMode.EDIT) activeTableBlockId = blockId
+                if (viewMode == NoteViewMode.EDIT) {
+                    focusedBlockId = null
+                    activeCodeBlockId = null
+                    isTitleFocused = false
+                    liveSelectionLength = 0
+                    activeTableBlockId = blockId
+                }
+            },
+            onSelectCodeBlock = { blockId ->
+                if (viewMode == NoteViewMode.EDIT) {
+                    focusedBlockId = null
+                    activeTableBlockId = null
+                    isTitleFocused = false
+                    liveSelectionLength = 0
+                    activeCodeBlockId = blockId
+                }
             },
             onJumpToHeading = { targetBlockId ->
                 if (targetBlockId == OutlineBuilder.DOC_TITLE_OUTLINE_ID) {
@@ -1348,8 +1532,13 @@ fun TyporaEditorScreen(
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .verticalScroll(rememberScrollState())
-                                .padding(bottom = 140.dp)
+                                .onGloballyPositioned { coords ->
+                                    if (coords.isAttached) {
+                                        sourceViewportTopY = coords.boundsInWindow().top
+                                    }
+                                }
+                                .verticalScroll(sourceScrollState)
+                                .padding(top = 6.dp, bottom = 240.dp)
                         ) {
                             BasicTextField(
                                 value = sourceFieldValue,
@@ -1362,43 +1551,40 @@ fun TyporaEditorScreen(
                                 ),
                                 cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                                 visualTransformation = remember(isDark) { CodeSyntaxHighlighter.visualTransformation(isDark) },
+                                onTextLayout = { layout ->
+                                    sourceTextLayout = layout
+                                },
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .heightIn(min = 360.dp)
+                                    .onGloballyPositioned { coords ->
+                                        sourceFieldCoords = if (coords.isAttached) coords else null
+                                    }
                             )
                         }
                     }
                 } else {
-                    fun findExactBlockIndexAtListY(yInList: Float): Int? {
-                        val items = listState.layoutInfo.visibleItemsInfo
-                        val hit = items.firstOrNull { item ->
-                            val top = item.offset.toFloat()
-                            val bot = (item.offset + item.size).toFloat()
-                            yInList in top..bot
-                        } ?: return null
-                        val blkIdx = hit.index - 1
-                        return blkIdx.takeIf { it in blocks.indices }
-                    }
-
-                    fun findNearestBlockIndexAtListY(yInList: Float): Int? {
-                        if (blocks.isEmpty()) return null
-                        val items = listState.layoutInfo.visibleItemsInfo
-                        if (items.isEmpty()) return null
-                        val exact = items.firstOrNull { item ->
-                            val top = item.offset.toFloat()
-                            val bot = (item.offset + item.size).toFloat()
-                            yInList in top..bot
+                    fun resolveCrossTarget(yInBox: Float, clampToNearest: Boolean): Int? {
+                        val layoutInfo = listState.layoutInfo
+                        val visible = layoutInfo.visibleItemsInfo.map { item ->
+                            VisibleListItemBounds(index = item.index, offsetPx = item.offset, sizePx = item.size)
                         }
-                        if (exact != null) {
-                            return (exact.index - 1).coerceIn(0, blocks.lastIndex)
-                        }
-                        val firstBlock = items.firstOrNull { it.index in 1..blocks.size }
-                        val lastBlock = items.lastOrNull { it.index in 1..blocks.size }
-                        return when {
-                            firstBlock != null && yInList < firstBlock.offset -> (firstBlock.index - 1).coerceIn(0, blocks.lastIndex)
-                            lastBlock != null -> (lastBlock.index - 1).coerceIn(0, blocks.lastIndex)
-                            else -> null
-                        }
+                        val liveContainer = lazyContainerCoords?.takeIf { it.isAttached }
+                        val pointerYInWindow = liveContainer?.localToWindow(Offset(0f, yInBox))?.y ?: (lazyColumnTopY + yInBox)
+                        val liveTitleBounds = titleBoxCoords?.takeIf { it.isAttached }?.boundsInWindow()
+                        val liveTitleTop = liveTitleBounds?.top ?: titleTopInWindow
+                        val liveTitleBottom = liveTitleBounds?.bottom ?: titleBottomInWindow
+                        return CrossBlockSelectionHelper.resolveBlockSelectionTargetAtY(
+                            pointerYInContainer = yInBox,
+                            pointerYInWindow = pointerYInWindow,
+                            beforeContentPaddingPx = layoutInfo.beforeContentPadding,
+                            visibleItems = visible,
+                            bodyBlockCount = blocks.size,
+                            hasTitle = title.isNotBlank(),
+                            titleTopInWindow = liveTitleTop,
+                            titleBottomInWindow = liveTitleBottom,
+                            clampToNearest = clampToNearest
+                        )
                     }
 
                     LaunchedEffect(crossDragAutoScrollSpeed != 0f) {
@@ -1410,17 +1596,18 @@ fun TyporaEditorScreen(
                                 listState.scrollBy(speed)
                                 val y = crossDragLatestListY
                                 if (!y.isNaN()) {
-                                    val hit = findNearestBlockIndexAtListY(y)
+                                    val hit = resolveCrossTarget(y, clampToNearest = true)
                                     val cur = crossBlockSelection
-                                    if (hit != null && cur != null && hit != cur.focusIndex) {
-                                        crossBlockSelection = cur.copy(focusIndex = hit)
+                                    val anchor = cur?.dragAnchorIndex
+                                    if (hit != null && cur != null && anchor != null && hit != cur.dragFocusIndex) {
+                                        crossBlockSelection = CrossBlockSelectionHelper.withDragSweep(crossDragBaseIndices, anchor, hit)
                                     }
                                 }
                             }
                         }
                     }
 
-                    val currentFocusedIdState = rememberUpdatedState(focusedBlockId)
+                    val isCrossSelectActive = isEditMode && !isSourceMode && crossBlockSelection != null
                     val currentCrossSelectionState = rememberUpdatedState(crossBlockSelection)
 
                     Box(
@@ -1428,24 +1615,21 @@ fun TyporaEditorScreen(
                             .fillMaxSize()
                             .imePadding()
                             .onGloballyPositioned { coords ->
+                                lazyContainerCoords = if (coords.isAttached) coords else null
                                 if (coords.isAttached) {
                                     lazyColumnTopY = coords.boundsInWindow().top
                                     lazyListHeightPx = coords.size.height.toFloat()
                                 }
                             }
-                            .pointerInput(isEditMode, isSourceMode) {
-                                if (!isEditMode || isSourceMode) return@pointerInput
-                                val edgeThresholdPx = with(density) { 72.dp.toPx() }
-                                val maxScrollSpeedPx = with(density) { 14.dp.toPx() }
+                            .pointerInput(isCrossSelectActive) {
+                                // Zero pointer interception in normal edit mode:
+                                // Only listen for hold-and-drag multi-block sweep AFTER explicit cross-block mode is active!
+                                if (!isCrossSelectActive) return@pointerInput
+                                val edgeThresholdPx = with(density) { 64.dp.toPx() }
+                                val maxScrollSpeedPx = with(density) { 10.dp.toPx() }
                                 awaitEachGesture {
                                     val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                                    val hitIdx = findExactBlockIndexAtListY(down.position.y) ?: return@awaitEachGesture
-                                    if (currentCrossSelectionState.value == null &&
-                                        blocks.getOrNull(hitIdx)?.id == currentFocusedIdState.value
-                                    ) {
-                                        return@awaitEachGesture
-                                    }
-
+                                    val hitIdx = resolveCrossTarget(down.position.y, clampToNearest = false) ?: return@awaitEachGesture
                                     val touchSlop = viewConfiguration.touchSlop
                                     val downPos = down.position
                                     val cancelledBeforeLongPress = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
@@ -1462,14 +1646,14 @@ fun TyporaEditorScreen(
                                         @Suppress("UNREACHABLE_CODE")
                                         false
                                     }
-                                    if (cancelledBeforeLongPress == true) return@awaitEachGesture
+                                    if (cancelledBeforeLongPress == true) {
+                                        return@awaitEachGesture
+                                    }
 
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    dismissSoftKeyboardForOverlay()
-                                    focusedBlockId = null
-                                    activeTableBlockId = null
-                                    liveSelectionLength = 0
-                                    crossBlockSelection = CrossBlockSelection(anchorIndex = hitIdx, focusIndex = hitIdx)
+                                    val base = currentCrossSelectionState.value?.selectedIndices ?: emptySet()
+                                    crossDragBaseIndices = base
+                                    crossBlockSelection = CrossBlockSelectionHelper.withDragSweep(base, hitIdx, hitIdx)
                                     crossDragLatestListY = down.position.y
 
                                     try {
@@ -1481,20 +1665,29 @@ fun TyporaEditorScreen(
 
                                             val posY = change.position.y
                                             crossDragLatestListY = posY
-                                            val nextHit = findNearestBlockIndexAtListY(posY)
+                                            val nextHit = resolveCrossTarget(posY, clampToNearest = true)
                                             val curSel = crossBlockSelection
-                                            if (nextHit != null && curSel != null && nextHit != curSel.focusIndex) {
-                                                crossBlockSelection = curSel.copy(focusIndex = nextHit)
+                                            val anchor = curSel?.dragAnchorIndex
+                                            if (nextHit != null && curSel != null && anchor != null && nextHit != curSel.dragFocusIndex) {
+                                                crossBlockSelection = CrossBlockSelectionHelper.withDragSweep(crossDragBaseIndices, anchor, nextHit)
                                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             }
 
+                                            val topScrollZoneEnd = maxOf(
+                                                edgeThresholdPx,
+                                                listState.layoutInfo.beforeContentPadding.toFloat()
+                                            )
+                                            val bottomScrollZoneStart = (lazyListHeightPx - edgeThresholdPx).coerceAtMost(
+                                                if (bottomIslandTopY > lazyColumnTopY) bottomIslandTopY - lazyColumnTopY else lazyListHeightPx
+                                            )
                                             crossDragAutoScrollSpeed = when {
-                                                posY < edgeThresholdPx && lazyListHeightPx > 0f -> {
-                                                    val ratio = ((edgeThresholdPx - posY) / edgeThresholdPx).coerceIn(0.2f, 1f)
+                                                posY < topScrollZoneEnd && lazyListHeightPx > 0f && topScrollZoneEnd > 0f -> {
+                                                    val ratio = ((topScrollZoneEnd - posY) / topScrollZoneEnd).coerceIn(0.15f, 1f)
                                                     -maxScrollSpeedPx * ratio
                                                 }
-                                                lazyListHeightPx > 0f && posY > lazyListHeightPx - edgeThresholdPx -> {
-                                                    val ratio = ((posY - (lazyListHeightPx - edgeThresholdPx)) / edgeThresholdPx).coerceIn(0.2f, 1f)
+                                                lazyListHeightPx > 0f && posY > bottomScrollZoneStart && (lazyListHeightPx - bottomScrollZoneStart) > 0f -> {
+                                                    val denom = (lazyListHeightPx - bottomScrollZoneStart).coerceAtLeast(1f)
+                                                    val ratio = ((posY - bottomScrollZoneStart) / denom).coerceIn(0.15f, 1f)
                                                     maxScrollSpeedPx * ratio
                                                 }
                                                 else -> 0f
@@ -1503,6 +1696,8 @@ fun TyporaEditorScreen(
                                     } finally {
                                         crossDragAutoScrollSpeed = 0f
                                         crossDragLatestListY = Float.NaN
+                                        crossDragBaseIndices = emptySet()
+                                        crossBlockSelection = crossBlockSelection?.copy(dragAnchorIndex = null, dragFocusIndex = null)
                                     }
                                 }
                             }
@@ -1613,67 +1808,173 @@ fun TyporaEditorScreen(
                                     modifier = Modifier.padding(bottom = 10.dp)
                                 )
 
-                                // Title: Pure Text in Read-Only (double-tap or long-press enters Edit mode!), BasicTextField in Edit mode
-                                if (!isEditMode) {
-                                    Text(
-                                        text = title.ifBlank { "未命名笔记" },
-                                        style = MaterialTheme.typography.headlineMedium.copy(
-                                            color = if (title.isBlank()) {
-                                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
-                                            } else {
-                                                MaterialTheme.colorScheme.onSurface
-                                            },
-                                            fontWeight = FontWeight.Bold
-                                        ),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(bottom = 8.dp)
-                                            .pointerInput(Unit) {
-                                                detectTapGestures(
-                                                    onDoubleTap = { enterEditModeAtBlock(null) },
-                                                    onLongPress = { enterEditModeAtBlock(null) }
+                                // Title: Pure Text in Read-Only (double-tap or long-press enters Edit mode!) and in unfocused Edit mode (tap to focus, long-press to cross-select)
+                                val isTitleInCrossSelection = isEditMode && !isSourceMode && crossBlockSelection?.includesTitle == true
+                                val titleCrossSelAlpha by animateFloatAsState(
+                                    targetValue = if (isTitleInCrossSelection) 1f else 0f,
+                                    animationSpec = MistMotion.snappySpring(),
+                                    label = "TitleCrossSelAlpha"
+                                )
+                                val titleSelBgColor = MaterialTheme.colorScheme.primaryContainer
+                                val titleSelBorderColor = MaterialTheme.colorScheme.primary
+
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .onGloballyPositioned { coords ->
+                                            titleBoxCoords = if (coords.isAttached) coords else null
+                                            if (coords.isAttached) {
+                                                val b = coords.boundsInWindow()
+                                                titleTopInWindow = b.top
+                                                titleBottomInWindow = b.bottom
+                                            }
+                                        }
+                                        .padding(bottom = 8.dp)
+                                        .drawBehind {
+                                            if (titleCrossSelAlpha > 0.01f) {
+                                                val expandX = 8.dp.toPx()
+                                                val expandY = 4.dp.toPx()
+                                                val radius = CornerRadius(10.dp.toPx(), 10.dp.toPx())
+                                                drawRoundRect(
+                                                    color = titleSelBgColor.copy(alpha = 0.40f * titleCrossSelAlpha),
+                                                    topLeft = Offset(-expandX, -expandY),
+                                                    size = Size(size.width + expandX * 2f, size.height + expandY * 2f),
+                                                    cornerRadius = radius
+                                                )
+                                                drawRoundRect(
+                                                    color = titleSelBorderColor.copy(alpha = 0.72f * titleCrossSelAlpha),
+                                                    topLeft = Offset(-expandX, -expandY),
+                                                    size = Size(size.width + expandX * 2f, size.height + expandY * 2f),
+                                                    cornerRadius = radius,
+                                                    style = Stroke(width = 1.2.dp.toPx())
                                                 )
                                             }
-                                    )
-                                } else {
-                                    BasicTextField(
-                                        value = title,
-                                        onValueChange = { newVal ->
-                                            if (newVal.contains('\n')) {
-                                                title = newVal.replace("\n", "")
-                                                val firstEditable = blocks.firstOrNull { it.editableTextOrNull() != null }
-                                                if (firstEditable != null) {
-                                                    focusedBlockId = firstEditable.id
-                                                    pendingFocusBlockId = firstEditable.id
-                                                    pendingCursorPosition = 0
-                                                }
-                                            } else {
-                                                title = newVal
-                                            }
-                                        },
-                                        textStyle = MaterialTheme.typography.headlineMedium.copy(
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            fontWeight = FontWeight.Bold
-                                        ),
-                                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                        decorationBox = { inner ->
-                                            Box {
-                                                if (title.isEmpty()) {
-                                                    Text(
-                                                        text = "标题",
-                                                        style = MaterialTheme.typography.headlineMedium.copy(
-                                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.40f),
-                                                            fontWeight = FontWeight.Bold
-                                                        )
+                                        }
+                                ) {
+                                    if (!isEditMode) {
+                                        Text(
+                                            text = title.ifBlank { "未命名笔记" },
+                                            style = MaterialTheme.typography.headlineMedium.copy(
+                                                color = if (title.isBlank()) {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                },
+                                                fontWeight = FontWeight.Bold
+                                            ),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .pointerInput(Unit) {
+                                                    detectTapGestures(
+                                                        onDoubleTap = { enterEditModeAtBlock(null) },
+                                                        onLongPress = { enterEditModeAtBlock(null) }
                                                     )
                                                 }
-                                                inner()
+                                        )
+                                    } else {
+                                        fun pushTitleCursorBounds(shouldNudge: Boolean) {
+                                            if (!isTitleFocused) return
+                                            val layout = titleTextLayout ?: return
+                                            val coords = titleFieldCoords?.takeIf { it.isAttached } ?: return
+                                            val maxIdx = layout.layoutInput.text.length
+                                            val safeOffset = titleFieldValue.selection.end.coerceIn(0, maxIdx)
+                                            val cursorRect = layout.getCursorRect(safeOffset)
+                                            val topY = coords.localToWindow(Offset(0f, cursorRect.top)).y
+                                            val botY = coords.localToWindow(Offset(0f, cursorRect.bottom)).y
+                                            cursorTracker.update(TITLE_CURSOR_BLOCK_ID, topY, botY)
+                                            if (shouldNudge) {
+                                                cursorNudgeSignal.tryEmit(Unit)
                                             }
-                                        },
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(bottom = 8.dp)
-                                    )
+                                        }
+                                        LaunchedEffect(isTitleFocused, titleFieldValue.text, titleFieldValue.selection.end, titleTextLayout) {
+                                            if (isTitleFocused) {
+                                                pushTitleCursorBounds(shouldNudge = true)
+                                            }
+                                        }
+                                        BasicTextField(
+                                            value = titleFieldValue,
+                                            onValueChange = { newVal ->
+                                                if (newVal.text.contains('\n')) {
+                                                    val cleaned = newVal.text.replace("\n", "")
+                                                    title = cleaned
+                                                    titleFieldValue = TextFieldValue(cleaned, TextRange(cleaned.length))
+                                                    isTitleFocused = false
+                                                    liveSelectionLength = 0
+                                                    val firstEditable = blocks.firstOrNull { it.editableTextOrNull() != null }
+                                                    if (firstEditable != null) {
+                                                        requestBlockFocus(firstEditable.id, 0)
+                                                    }
+                                                } else {
+                                                    titleFieldValue = newVal
+                                                    title = newVal.text
+                                                    liveSelectionLength = abs(newVal.selection.end - newVal.selection.start)
+                                                }
+                                            },
+                                            textStyle = MaterialTheme.typography.headlineMedium.copy(
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                fontWeight = FontWeight.Bold
+                                            ),
+                                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                            onTextLayout = { result ->
+                                                titleTextLayout = result
+                                                pushTitleCursorBounds(shouldNudge = false)
+                                            },
+                                            decorationBox = { inner ->
+                                                Box {
+                                                    if (title.isEmpty()) {
+                                                        Text(
+                                                            text = "标题",
+                                                            style = MaterialTheme.typography.headlineMedium.copy(
+                                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.40f),
+                                                                fontWeight = FontWeight.Bold
+                                                            )
+                                                        )
+                                                    }
+                                                    inner()
+                                                }
+                                            },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .focusRequester(titleFocusRequester)
+                                                .onGloballyPositioned { coords ->
+                                                    titleFieldCoords = if (coords.isAttached) coords else null
+                                                    pushTitleCursorBounds(shouldNudge = false)
+                                                }
+                                                .onFocusChanged { st ->
+                                                    isTitleFocused = st.isFocused
+                                                    if (st.isFocused) {
+                                                        focusedBlockId = null
+                                                        activeTableBlockId = null
+                                                        activeCodeBlockId = null
+                                                        liveSelectionLength = abs(titleFieldValue.selection.end - titleFieldValue.selection.start)
+                                                        pushTitleCursorBounds(shouldNudge = true)
+                                                    } else {
+                                                        liveSelectionLength = 0
+                                                    }
+                                                }
+                                        )
+                                    }
+
+                                    if (isEditMode && !isSourceMode && crossBlockSelection != null && title.isNotBlank()) {
+                                        Box(
+                                            modifier = Modifier
+                                                .matchParentSize()
+                                                .clickable(
+                                                    interactionSource = remember { MutableInteractionSource() },
+                                                    indication = null
+                                                ) {
+                                                    crossBlockSelection?.let { sel ->
+                                                        crossBlockSelection = CrossBlockSelectionHelper.adjustSelectionOnTap(
+                                                            current = sel,
+                                                            tappedIndex = CrossBlockSelectionHelper.TITLE_INDEX,
+                                                            blockCount = blocks.size,
+                                                            minSelectableIndex = CrossBlockSelectionHelper.TITLE_INDEX
+                                                        )
+                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    }
+                                                }
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1692,7 +1993,14 @@ fun TyporaEditorScreen(
                             val rowTocHeadings = if (block is EditorBlock.Toc) tocHeadings else emptyList()
                             val rowIsSingleBlock = if (block is EditorBlock.Paragraph) isSingleBlock else false
                             val isActiveSearchHit = showFindReplaceBar && activeSearchMatch?.blockId == block.id
-                            val isInCrossSelection = isEditMode && !isSourceMode && crossBlockSelection?.let { blkIdx in it.range } == true
+                            val isInCrossSelection = isEditMode && !isSourceMode && crossBlockSelection?.let { blkIdx in it } == true
+                            val crossSelProgress by animateFloatAsState(
+                                targetValue = if (isInCrossSelection) 1f else 0f,
+                                animationSpec = MistMotion.snappySpring(),
+                                label = "BlockCrossSelAlpha"
+                            )
+                            val crossSelBgColor = MaterialTheme.colorScheme.primaryContainer
+                            val crossSelBorderColor = MaterialTheme.colorScheme.primary
 
                             Box(
                                 modifier = Modifier
@@ -1701,19 +2009,35 @@ fun TyporaEditorScreen(
                                         fadeOutSpec = null,
                                         placementSpec = MistMotion.smoothSpring()
                                     )
+                                    .drawBehind {
+                                        if (crossSelProgress > 0.01f) {
+                                            val expandX = 8.dp.toPx()
+                                            val expandY = 4.dp.toPx()
+                                            val radius = CornerRadius(10.dp.toPx(), 10.dp.toPx())
+                                            drawRoundRect(
+                                                color = crossSelBgColor.copy(alpha = 0.40f * crossSelProgress),
+                                                topLeft = Offset(-expandX, -expandY),
+                                                size = Size(size.width + expandX * 2f, size.height + expandY * 2f),
+                                                cornerRadius = radius
+                                            )
+                                            drawRoundRect(
+                                                color = crossSelBorderColor.copy(alpha = 0.72f * crossSelProgress),
+                                                topLeft = Offset(-expandX, -expandY),
+                                                size = Size(size.width + expandX * 2f, size.height + expandY * 2f),
+                                                cornerRadius = radius,
+                                                style = Stroke(width = 1.2.dp.toPx())
+                                            )
+                                        }
+                                    }
                                     .then(
-                                        when {
-                                            isInCrossSelection -> Modifier
-                                                .clip(RoundedCornerShape(10.dp))
-                                                .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.40f))
-                                                .border(1.2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.72f), RoundedCornerShape(10.dp))
-                                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                                            isActiveSearchHit -> Modifier
+                                        if (isActiveSearchHit && !isInCrossSelection) {
+                                            Modifier
                                                 .clip(RoundedCornerShape(10.dp))
                                                 .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f))
                                                 .border(1.2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
                                                 .padding(horizontal = 6.dp, vertical = 3.dp)
-                                            else -> Modifier
+                                        } else {
+                                            Modifier
                                         }
                                     )
                             ) {
@@ -1730,6 +2054,7 @@ fun TyporaEditorScreen(
                                     callbacks = blockCallbacks
                                 )
                                 if (isEditMode && !isSourceMode && crossBlockSelection != null) {
+                                    val minSelIdx = if (title.isNotBlank()) CrossBlockSelectionHelper.TITLE_INDEX else 0
                                     Box(
                                         modifier = Modifier
                                             .matchParentSize()
@@ -1741,7 +2066,8 @@ fun TyporaEditorScreen(
                                                     crossBlockSelection = CrossBlockSelectionHelper.adjustSelectionOnTap(
                                                         current = sel,
                                                         tappedIndex = blkIdx,
-                                                        blockCount = blocks.size
+                                                        blockCount = blocks.size,
+                                                        minSelectableIndex = minSelIdx
                                                     )
                                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                 }
@@ -1994,6 +2320,9 @@ fun TyporaEditorScreen(
                                     replaceBlocksFromMarkdown(prev.markdown)
                                 }
                                 focusedBlockId = null
+                                isTitleFocused = false
+                                activeTableBlockId = null
+                                activeCodeBlockId = null
                                 crossBlockSelection = null
                                 liveSelectionLength = 0
                             }
@@ -2017,6 +2346,9 @@ fun TyporaEditorScreen(
                                     replaceBlocksFromMarkdown(nxt.markdown)
                                 }
                                 focusedBlockId = null
+                                isTitleFocused = false
+                                activeTableBlockId = null
+                                activeCodeBlockId = null
                                 crossBlockSelection = null
                                 liveSelectionLength = 0
                             }
@@ -2061,6 +2393,20 @@ fun TyporaEditorScreen(
                                         showFindReplaceBar = true
                                     }
                                 )
+                                if (!isSourceMode) {
+                                    DropdownMenuItem(
+                                        text = { Text(if (crossBlockSelection != null) "退出跨段多选" else "跨段多选段落") },
+                                        leadingIcon = { Icon(MistIcons.CheckCircle, null, modifier = Modifier.size(20.dp)) },
+                                        onClick = {
+                                            showTopMoreMenu = false
+                                            if (crossBlockSelection != null) {
+                                                crossBlockSelection = null
+                                            } else {
+                                                enterCrossBlockSelectionFromCurrentContext()
+                                            }
+                                        }
+                                    )
+                                }
                                 DropdownMenuItem(
                                     text = { Text("立即同步 (WebDAV)") },
                                     leadingIcon = { Icon(MistIcons.CloudUpload, null, modifier = Modifier.size(20.dp)) },
@@ -2098,6 +2444,9 @@ fun TyporaEditorScreen(
                                             val serialized = MarkdownCodec.serialize(blocks)
                                             sourceFieldValue = TextFieldValue(serialized, TextRange(serialized.length))
                                             focusedBlockId = null
+                                            isTitleFocused = false
+                                            activeTableBlockId = null
+                                            activeCodeBlockId = null
                                             crossBlockSelection = null
                                             liveSelectionLength = 0
                                             isSourceMode = true
@@ -2288,64 +2637,142 @@ fun TyporaEditorScreen(
                     .imePadding()
                     .navigationBarsPadding()
             ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    val activeCrossSel = if (!isSourceMode) crossBlockSelection else null
-                    if (activeCrossSel != null) {
-                        val selCount = activeCrossSel.blockCount
-                        val selCharCount = remember(activeCrossSel, blocks.toList()) {
-                            CrossBlockSelectionHelper.countSelectedCharacters(blocks, activeCrossSel.range)
-                        }
+                val activeCrossSel = if (!isSourceMode) crossBlockSelection else null
+                var lastRenderedCrossSel by remember { mutableStateOf<CrossBlockSelection?>(null) }
+                if (activeCrossSel != null) {
+                    lastRenderedCrossSel = activeCrossSel
+                }
+                AnimatedContent(
+                    targetState = activeCrossSel != null,
+                    transitionSpec = {
+                        if (targetState) {
+                            (slideInVertically(
+                                initialOffsetY = { it / 2 },
+                                animationSpec = MistMotion.smoothSpring()
+                            ) + fadeIn(tween(220, easing = MistMotion.EmphasizedDecelerate)) +
+                                scaleIn(initialScale = 0.94f, animationSpec = MistMotion.smoothSpring()))
+                                .togetherWith(
+                                    slideOutVertically(
+                                        targetOffsetY = { it / 3 },
+                                        animationSpec = MistMotion.gentleNoBounceSpring()
+                                    ) + fadeOut(tween(150, easing = MistMotion.EmphasizedAccelerate)) +
+                                        scaleOut(targetScale = 0.96f, animationSpec = MistMotion.gentleNoBounceSpring())
+                                )
+                        } else {
+                            (slideInVertically(
+                                initialOffsetY = { it / 2 },
+                                animationSpec = MistMotion.smoothSpring()
+                            ) + fadeIn(tween(220, easing = MistMotion.EmphasizedDecelerate)) +
+                                scaleIn(initialScale = 0.95f, animationSpec = MistMotion.smoothSpring()))
+                                .togetherWith(
+                                    slideOutVertically(
+                                        targetOffsetY = { it / 2 },
+                                        animationSpec = MistMotion.gentleNoBounceSpring()
+                                    ) + fadeOut(tween(160, easing = MistMotion.EmphasizedAccelerate)) +
+                                        scaleOut(targetScale = 0.94f, animationSpec = MistMotion.gentleNoBounceSpring())
+                                )
+                        }.using(
+                            SizeTransform(
+                                clip = false,
+                                sizeAnimationSpec = { _, _ -> MistMotion.smoothSpring() }
+                            )
+                        )
+                    },
+                    label = "BottomIslandCrossSelectionTransition",
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .animateContentSize(animationSpec = MistMotion.smoothSpring())
+                ) { inCrossSelection ->
+                    if (inCrossSelection) {
+                        val renderedSel = activeCrossSel ?: lastRenderedCrossSel ?: CrossBlockSelection(emptySet())
+                        val selCount = renderedSel.blockCount
+                        val selCharCount = CrossBlockSelectionHelper.countSelectedCharacters(title, blocks, renderedSel)
                         CrossBlockSelectionBar(
                             selectedBlockCount = selCount,
                             selectedCharCount = selCharCount,
                             onSelectAll = {
-                                if (blocks.isNotEmpty()) {
-                                    crossBlockSelection = CrossBlockSelection(0, blocks.lastIndex)
+                                val minIdx = if (title.isNotBlank()) CrossBlockSelectionHelper.TITLE_INDEX else 0
+                                if (blocks.isNotEmpty() || title.isNotBlank()) {
+                                    val maxIdx = blocks.lastIndex.coerceAtLeast(minIdx)
+                                    crossBlockSelection = CrossBlockSelection(selectedIndices = (minIdx..maxIdx).toSet())
                                 }
                             },
                             onCopy = {
-                                val md = CrossBlockSelectionHelper.serializeSelectedBlocks(blocks, activeCrossSel.range)
+                                val sel = activeCrossSel ?: renderedSel
+                                val md = CrossBlockSelectionHelper.serializeSelectedContent(title, blocks, sel)
                                 context.getSystemService(ClipboardManager::class.java)
                                     ?.setPrimaryClip(ClipData.newPlainText("Markdown", md))
-                                showInsertToast("已复制所选 $selCount 段")
+                                showInsertToast("已复制所选 ${sel.blockCount} 段")
                             },
                             onCut = {
-                                val md = CrossBlockSelectionHelper.serializeSelectedBlocks(blocks, activeCrossSel.range)
+                                val sel = activeCrossSel ?: renderedSel
+                                val md = CrossBlockSelectionHelper.serializeSelectedContent(title, blocks, sel)
                                 context.getSystemService(ClipboardManager::class.java)
                                     ?.setPrimaryClip(ClipData.newPlainText("Markdown", md))
                                 pushUndoSnapshot()
-                                val remaining = CrossBlockSelectionHelper.deleteSelectedBlocks(blocks, activeCrossSel.range)
+                                val deleted = CrossBlockSelectionHelper.deleteSelectedContent(title, blocks, sel)
+                                if (deleted.newTitle != null) title = deleted.newTitle
                                 blocks.clear()
-                                blocks.addAll(remaining)
+                                blocks.addAll(deleted.remainingBlocks)
                                 crossBlockSelection = null
-                                showInsertToast("已剪切所选 $selCount 段")
+                                showInsertToast("已剪切所选 ${sel.blockCount} 段")
                             },
                             onPrecisionTrimInSource = {
-                                val snapshotBlocks = blocks.toList()
-                                val serialized = MarkdownCodec.serialize(snapshotBlocks)
-                                val charRange = CrossBlockSelectionHelper.computeCharacterRangeInSerializedMarkdown(
-                                    snapshotBlocks,
-                                    activeCrossSel.range
-                                )
-                                val safeStart = charRange.first.coerceIn(0, serialized.length)
-                                val safeEnd = (charRange.last + 1).coerceIn(safeStart, serialized.length)
-                                sourceFieldValue = TextFieldValue(serialized, TextRange(safeStart, safeEnd))
-                                focusedBlockId = null
-                                crossBlockSelection = null
-                                liveSelectionLength = 0
-                                isSourceMode = true
-                                showInsertToast("已定位至源码片段，可精细删改")
+                                val sel = activeCrossSel ?: renderedSel
+                                val bodyIndices = sel.selectedBodyIndices(blocks.size)
+                                if (bodyIndices.isEmpty()) {
+                                    crossBlockSelection = null
+                                    focusedBlockId = null
+                                    activeTableBlockId = null
+                                    activeCodeBlockId = null
+                                    liveSelectionLength = 0
+                                    try {
+                                        titleFocusRequester.requestFocus()
+                                    } catch (_: Exception) {
+                                    }
+                                    keyboardController?.show()
+                                    showInsertToast("已进入标题编辑，可精细删改")
+                                } else {
+                                    val isContiguous = sel.isContiguousBodySelection(blocks.size)
+                                    val sourceRange = if (isContiguous) {
+                                        bodyIndices.first()..bodyIndices.last()
+                                    } else {
+                                        bodyIndices.first()..bodyIndices.first()
+                                    }
+                                    val snapshotBlocks = blocks.toList()
+                                    val serialized = MarkdownCodec.serialize(snapshotBlocks)
+                                    val charRange = CrossBlockSelectionHelper.computeCharacterRangeInSerializedMarkdown(
+                                        snapshotBlocks,
+                                        sourceRange
+                                    )
+                                    val safeStart = charRange.first.coerceIn(0, serialized.length)
+                                    val safeEnd = (charRange.last + 1).coerceIn(safeStart, serialized.length)
+                                    sourceFieldValue = TextFieldValue(serialized, TextRange(safeStart, safeEnd))
+                                    focusedBlockId = null
+                                    isTitleFocused = false
+                                    activeTableBlockId = null
+                                    activeCodeBlockId = null
+                                    crossBlockSelection = null
+                                    liveSelectionLength = 0
+                                    isSourceMode = true
+                                    showInsertToast(
+                                        when {
+                                            !isContiguous -> "非连续多段已定位至首段源码，可精细删改"
+                                            sel.includesTitle -> "已定位正文源码片段（标题需单独编辑）"
+                                            else -> "已定位至源码片段，可精细删改"
+                                        }
+                                    )
+                                }
                             },
                             onDeleteSelected = {
+                                val sel = activeCrossSel ?: renderedSel
                                 pushUndoSnapshot()
-                                val remaining = CrossBlockSelectionHelper.deleteSelectedBlocks(blocks, activeCrossSel.range)
+                                val deleted = CrossBlockSelectionHelper.deleteSelectedContent(title, blocks, sel)
+                                if (deleted.newTitle != null) title = deleted.newTitle
                                 blocks.clear()
-                                blocks.addAll(remaining)
+                                blocks.addAll(deleted.remainingBlocks)
                                 crossBlockSelection = null
-                                showInsertToast("已删除 $selCount 段（可撤销）")
+                                showInsertToast("已删除 ${sel.blockCount} 段（可撤销）")
                             },
                             onCancel = { crossBlockSelection = null },
                             modifier = Modifier.onGloballyPositioned { coords ->
@@ -2355,6 +2782,10 @@ fun TyporaEditorScreen(
                             }
                         )
                     } else {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
                         // Quick MD3 Delete Selected Text Pill + Cross-Block Promotion Pill
                         AnimatedVisibility(
                             visible = activeSelectedCount > 0,
@@ -2393,17 +2824,9 @@ fun TyporaEditorScreen(
                                     }
                                 }
 
-                                if (!isSourceMode && focusedBlockId != null) {
+                                if (!isSourceMode && (focusedBlockId != null || (isTitleFocused && title.isNotBlank()))) {
                                     Surface(
-                                        onClick = {
-                                            val idx = blocks.indexOfFirst { it.id == focusedBlockId }
-                                            if (idx >= 0) {
-                                                dismissSoftKeyboardForOverlay()
-                                                focusedBlockId = null
-                                                liveSelectionLength = 0
-                                                crossBlockSelection = CrossBlockSelection(idx, idx)
-                                            }
-                                        },
+                                        onClick = ::enterCrossBlockSelectionFromCurrentContext,
                                         shape = CircleShape,
                                         color = MaterialTheme.colorScheme.secondaryContainer,
                                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
@@ -2565,6 +2988,7 @@ fun TyporaEditorScreen(
                                 }
                             }
                         )
+                        }
                     }
                 }
             }
@@ -3766,30 +4190,16 @@ private fun RenderTyporaBlockItem(
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                             } else {
-                                BasicTextField(
-                                    value = block.code,
-                                    onValueChange = { callbacks.onUpdateBlockDirect(block.id, block.copy(code = it)) },
-                                    textStyle = TextStyle(
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 13.5.sp,
-                                        lineHeight = 20.sp,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    ),
-                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                    visualTransformation = remember(isDark) { CodeSyntaxHighlighter.visualTransformation(isDark) },
-                                    decorationBox = { inner ->
-                                        Box(modifier = Modifier.widthIn(min = 240.dp)) {
-                                            if (block.code.isEmpty()) {
-                                                Text(
-                                                    if (isMermaid) "// 在此输入 Mermaid 语法…" else "// 在此输入代码…",
-                                                    fontFamily = FontFamily.Monospace,
-                                                    fontSize = 13.5.sp,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
-                                                )
-                                            }
-                                            inner()
-                                        }
-                                    }
+                                EditableCodeFenceField(
+                                    blockId = block.id,
+                                    code = block.code,
+                                    isMermaid = isMermaid,
+                                    isDark = isDark,
+                                    onCodeChange = { updatedCode ->
+                                        callbacks.onUpdateBlockDirect(block.id, block.copy(code = updatedCode))
+                                    },
+                                    onCodeFocused = { callbacks.onSelectCodeBlock(block.id) },
+                                    onReportCursorBounds = callbacks.onReportCursorBounds
                                 )
                             }
                         }
@@ -3929,6 +4339,7 @@ private fun RenderTyporaBlockItem(
             val tableHScroll = rememberScrollState()
             val dividerColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.48f)
             val colCount = block.headers.size.coerceAtLeast(1)
+            var pendingFocusCell by remember(block.id) { mutableStateOf<Pair<Int, Int>?>(null) }
             Column(modifier = Modifier.fillMaxWidth()) {
                 BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
                     val colWidth = if (colCount <= 3) {
@@ -3947,17 +4358,18 @@ private fun RenderTyporaBlockItem(
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .pointerInput(isEditMode, block.id) {
-                                detectTapGestures(
-                                    onDoubleTap = if (!isEditMode) {
-                                        { callbacks.onEnterEditFromReadOnly(block.id) }
-                                    } else null,
-                                    onLongPress = if (!isEditMode) {
-                                        { callbacks.onEnterEditFromReadOnly(block.id) }
-                                    } else null,
-                                    onTap = { if (isEditMode) callbacks.onSelectTable(block.id) }
-                                )
-                            }
+                            .then(
+                                if (!isEditMode) {
+                                    Modifier.pointerInput(block.id) {
+                                        detectTapGestures(
+                                            onDoubleTap = { callbacks.onEnterEditFromReadOnly(block.id) },
+                                            onLongPress = { callbacks.onEnterEditFromReadOnly(block.id) }
+                                        )
+                                    }
+                                } else {
+                                    Modifier
+                                }
+                            )
                     ) {
                         Column(
                             modifier = Modifier
@@ -3975,10 +4387,27 @@ private fun RenderTyporaBlockItem(
                                 ) {
                                     block.headers.forEachIndexed { colIdx, hText ->
                                         val align = block.alignments.getOrNull(colIdx) ?: TableAlign.LEFT
+                                        val headerFocusRequester = remember(block.id, colIdx) { FocusRequester() }
                                         Box(
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .fillMaxHeight()
+                                                .then(
+                                                    if (isEditMode) {
+                                                        Modifier.clickable(
+                                                            interactionSource = remember { MutableInteractionSource() },
+                                                            indication = null
+                                                        ) {
+                                                            callbacks.onSelectTable(block.id)
+                                                            try {
+                                                                headerFocusRequester.requestFocus()
+                                                            } catch (_: Exception) {
+                                                            }
+                                                        }
+                                                    } else {
+                                                        Modifier
+                                                    }
+                                                )
                                                 .padding(horizontal = 10.dp, vertical = 9.dp),
                                             contentAlignment = Alignment.CenterStart
                                         ) {
@@ -3995,14 +4424,11 @@ private fun RenderTyporaBlockItem(
                                                     modifier = Modifier.fillMaxWidth()
                                                 )
                                             } else {
-                                                BasicTextField(
-                                                    value = hText,
-                                                    onValueChange = { updatedCell ->
-                                                        callbacks.onSelectTable(block.id)
-                                                        val newHeaders = block.headers.toMutableList()
-                                                        newHeaders[colIdx] = updatedCell
-                                                        callbacks.onUpdateBlockDirect(block.id, block.copy(headers = newHeaders))
-                                                    },
+                                                EditableTableCellField(
+                                                    blockId = block.id,
+                                                    cellKey = "h_$colIdx",
+                                                    text = hText,
+                                                    placeholder = "",
                                                     textStyle = MaterialTheme.typography.labelLarge.copy(
                                                         fontSize = 13.5.sp,
                                                         lineHeight = 19.sp,
@@ -4010,8 +4436,17 @@ private fun RenderTyporaBlockItem(
                                                         color = MaterialTheme.colorScheme.onSurface,
                                                         textAlign = align.toComposeAlign()
                                                     ),
-                                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                                    modifier = Modifier.fillMaxWidth()
+                                                    focusRequester = headerFocusRequester,
+                                                    shouldRequestFocus = false,
+                                                    onConsumeFocusRequest = {},
+                                                    onCellFocused = { callbacks.onSelectTable(block.id) },
+                                                    onTextChange = { updatedCell ->
+                                                        callbacks.onSelectTable(block.id)
+                                                        val newHeaders = block.headers.toMutableList()
+                                                        newHeaders[colIdx] = updatedCell
+                                                        callbacks.onUpdateBlockDirect(block.id, block.copy(headers = newHeaders))
+                                                    },
+                                                    onReportCursorBounds = callbacks.onReportCursorBounds
                                                 )
                                             }
                                         }
@@ -4044,10 +4479,27 @@ private fun RenderTyporaBlockItem(
                                         for (colIdx in block.headers.indices) {
                                             val cellVal = rowCells.getOrNull(colIdx).orEmpty()
                                             val align = block.alignments.getOrNull(colIdx) ?: TableAlign.LEFT
+                                            val cellFocusRequester = remember(block.id, rowIdx, colIdx) { FocusRequester() }
                                             Box(
                                                 modifier = Modifier
                                                     .weight(1f)
                                                     .fillMaxHeight()
+                                                    .then(
+                                                        if (isEditMode) {
+                                                            Modifier.clickable(
+                                                                interactionSource = remember { MutableInteractionSource() },
+                                                                indication = null
+                                                            ) {
+                                                                callbacks.onSelectTable(block.id)
+                                                                try {
+                                                                    cellFocusRequester.requestFocus()
+                                                                } catch (_: Exception) {
+                                                                }
+                                                            }
+                                                        } else {
+                                                            Modifier
+                                                        }
+                                                    )
                                                     .padding(horizontal = 10.dp, vertical = 9.dp),
                                                 contentAlignment = Alignment.CenterStart
                                             ) {
@@ -4063,9 +4515,27 @@ private fun RenderTyporaBlockItem(
                                                         modifier = Modifier.fillMaxWidth()
                                                     )
                                                 } else {
-                                                    BasicTextField(
-                                                        value = cellVal,
-                                                        onValueChange = { updatedVal ->
+                                                    val shouldFocusThisCell = pendingFocusCell == (rowIdx to colIdx)
+                                                    EditableTableCellField(
+                                                        blockId = block.id,
+                                                        cellKey = "r_${rowIdx}_c_${colIdx}",
+                                                        text = cellVal,
+                                                        placeholder = "—",
+                                                        textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                                            fontSize = 13.5.sp,
+                                                            lineHeight = 19.sp,
+                                                            color = MaterialTheme.colorScheme.onSurface,
+                                                            textAlign = align.toComposeAlign()
+                                                        ),
+                                                        focusRequester = cellFocusRequester,
+                                                        shouldRequestFocus = shouldFocusThisCell,
+                                                        onConsumeFocusRequest = {
+                                                            if (pendingFocusCell == (rowIdx to colIdx)) {
+                                                                pendingFocusCell = null
+                                                            }
+                                                        },
+                                                        onCellFocused = { callbacks.onSelectTable(block.id) },
+                                                        onTextChange = { updatedVal ->
                                                             callbacks.onSelectTable(block.id)
                                                             val newRows = block.rows.mapIndexed { rI, rList ->
                                                                 if (rI == rowIdx) {
@@ -4076,22 +4546,7 @@ private fun RenderTyporaBlockItem(
                                                             }
                                                             callbacks.onUpdateBlockDirect(block.id, block.copy(rows = newRows))
                                                         },
-                                                        textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                                            fontSize = 13.5.sp,
-                                                            lineHeight = 19.sp,
-                                                            color = MaterialTheme.colorScheme.onSurface,
-                                                            textAlign = align.toComposeAlign()
-                                                        ),
-                                                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                                        decorationBox = { inner ->
-                                                            Box {
-                                                                if (cellVal.isEmpty()) {
-                                                                    Text("—", color = MaterialTheme.colorScheme.outlineVariant, fontSize = 12.sp)
-                                                                }
-                                                                inner()
-                                                            }
-                                                        },
-                                                        modifier = Modifier.fillMaxWidth()
+                                                        onReportCursorBounds = callbacks.onReportCursorBounds
                                                     )
                                                 }
                                             }
@@ -4123,7 +4578,9 @@ private fun RenderTyporaBlockItem(
                     ) {
                         TableActionChip("+ 行") {
                             val newRow = List(block.headers.size) { "" }
+                            val newRowIndex = block.rows.size
                             callbacks.onUpdateBlockDirect(block.id, block.copy(rows = block.rows + listOf(newRow)))
+                            pendingFocusCell = newRowIndex to 0
                         }
                         TableActionChip("- 行") {
                             if (block.rows.size > 1) {
@@ -4531,6 +4988,188 @@ private fun EditableTyporaRichLine(
 }
 
 @Composable
+private fun EditableTableCellField(
+    blockId: String,
+    cellKey: String,
+    text: String,
+    placeholder: String,
+    textStyle: TextStyle,
+    focusRequester: FocusRequester,
+    shouldRequestFocus: Boolean,
+    onConsumeFocusRequest: () -> Unit,
+    onCellFocused: () -> Unit,
+    onTextChange: (String) -> Unit,
+    onReportCursorBounds: (blockId: String, topY: Float, bottomY: Float, shouldNudge: Boolean) -> Unit
+) {
+    var tfv by remember(blockId, cellKey) {
+        mutableStateOf(TextFieldValue(text, TextRange(text.length)))
+    }
+    if (tfv.text != text && tfv.composition == null) {
+        val safeCursor = tfv.selection.end.coerceIn(0, text.length)
+        tfv = TextFieldValue(text, TextRange(safeCursor))
+    }
+    var isCellFocused by remember(blockId, cellKey) { mutableStateOf(false) }
+    var latestTextLayout by remember(blockId, cellKey) { mutableStateOf<TextLayoutResult?>(null) }
+    var fieldCoords by remember(blockId, cellKey) { mutableStateOf<LayoutCoordinates?>(null) }
+
+    fun pushCursorBounds(shouldNudge: Boolean) {
+        if (!isCellFocused) return
+        val layout = latestTextLayout ?: return
+        val coords = fieldCoords?.takeIf { it.isAttached } ?: return
+        val maxIdx = layout.layoutInput.text.length
+        val safeOffset = tfv.selection.end.coerceIn(0, maxIdx)
+        val cursorRect = layout.getCursorRect(safeOffset)
+        val topY = coords.localToWindow(Offset(0f, cursorRect.top)).y
+        val botY = coords.localToWindow(Offset(0f, cursorRect.bottom)).y
+        onReportCursorBounds(blockId, topY, botY, shouldNudge)
+    }
+
+    LaunchedEffect(shouldRequestFocus) {
+        if (shouldRequestFocus) {
+            withFrameNanos { }
+            try {
+                focusRequester.requestFocus()
+            } catch (_: Exception) {
+            }
+            onConsumeFocusRequest()
+        }
+    }
+
+    LaunchedEffect(isCellFocused, tfv.text, tfv.selection.end, latestTextLayout) {
+        if (isCellFocused) {
+            pushCursorBounds(shouldNudge = true)
+        }
+    }
+
+    BasicTextField(
+        value = tfv,
+        onValueChange = { updated ->
+            tfv = updated
+            if (updated.text != text) {
+                onTextChange(updated.text)
+            }
+        },
+        textStyle = textStyle,
+        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+        onTextLayout = { result ->
+            latestTextLayout = result
+            pushCursorBounds(shouldNudge = false)
+        },
+        decorationBox = { inner ->
+            Box(modifier = Modifier.fillMaxWidth()) {
+                if (tfv.text.isEmpty() && placeholder.isNotEmpty()) {
+                    Text(placeholder, color = MaterialTheme.colorScheme.outlineVariant, fontSize = 12.sp)
+                }
+                inner()
+            }
+        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .focusRequester(focusRequester)
+            .onGloballyPositioned { coords ->
+                fieldCoords = if (coords.isAttached) coords else null
+                pushCursorBounds(shouldNudge = false)
+            }
+            .onFocusChanged { st ->
+                val gained = st.isFocused && !isCellFocused
+                isCellFocused = st.isFocused
+                if (gained) {
+                    onCellFocused()
+                    pushCursorBounds(shouldNudge = true)
+                }
+            }
+    )
+}
+
+@Composable
+private fun EditableCodeFenceField(
+    blockId: String,
+    code: String,
+    isMermaid: Boolean,
+    isDark: Boolean,
+    onCodeChange: (String) -> Unit,
+    onCodeFocused: () -> Unit,
+    onReportCursorBounds: (blockId: String, topY: Float, bottomY: Float, shouldNudge: Boolean) -> Unit
+) {
+    var tfv by remember(blockId) {
+        mutableStateOf(TextFieldValue(code, TextRange(code.length)))
+    }
+    if (tfv.text != code && tfv.composition == null) {
+        val safeCursor = tfv.selection.end.coerceIn(0, code.length)
+        tfv = TextFieldValue(code, TextRange(safeCursor))
+    }
+    var isCodeFocused by remember(blockId) { mutableStateOf(false) }
+    var latestTextLayout by remember(blockId) { mutableStateOf<TextLayoutResult?>(null) }
+    var fieldCoords by remember(blockId) { mutableStateOf<LayoutCoordinates?>(null) }
+
+    fun pushCursorBounds(shouldNudge: Boolean) {
+        if (!isCodeFocused) return
+        val layout = latestTextLayout ?: return
+        val coords = fieldCoords?.takeIf { it.isAttached } ?: return
+        val maxIdx = layout.layoutInput.text.length
+        val safeOffset = tfv.selection.end.coerceIn(0, maxIdx)
+        val cursorRect = layout.getCursorRect(safeOffset)
+        val topY = coords.localToWindow(Offset(0f, cursorRect.top)).y
+        val botY = coords.localToWindow(Offset(0f, cursorRect.bottom)).y
+        onReportCursorBounds(blockId, topY, botY, shouldNudge)
+    }
+
+    LaunchedEffect(isCodeFocused, tfv.text, tfv.selection.end, latestTextLayout) {
+        if (isCodeFocused) {
+            pushCursorBounds(shouldNudge = true)
+        }
+    }
+
+    BasicTextField(
+        value = tfv,
+        onValueChange = { updated ->
+            tfv = updated
+            if (updated.text != code) {
+                onCodeChange(updated.text)
+            }
+        },
+        textStyle = TextStyle(
+            fontFamily = FontFamily.Monospace,
+            fontSize = 13.5.sp,
+            lineHeight = 20.sp,
+            color = MaterialTheme.colorScheme.onSurface
+        ),
+        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+        visualTransformation = remember(isDark) { CodeSyntaxHighlighter.visualTransformation(isDark) },
+        onTextLayout = { result ->
+            latestTextLayout = result
+            pushCursorBounds(shouldNudge = false)
+        },
+        decorationBox = { inner ->
+            Box(modifier = Modifier.widthIn(min = 240.dp)) {
+                if (tfv.text.isEmpty()) {
+                    Text(
+                        if (isMermaid) "// 在此输入 Mermaid 语法…" else "// 在此输入代码…",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 13.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                    )
+                }
+                inner()
+            }
+        },
+        modifier = Modifier
+            .onGloballyPositioned { coords ->
+                fieldCoords = if (coords.isAttached) coords else null
+                pushCursorBounds(shouldNudge = false)
+            }
+            .onFocusChanged { st ->
+                val gained = st.isFocused && !isCodeFocused
+                isCodeFocused = st.isFocused
+                if (gained) {
+                    onCodeFocused()
+                    pushCursorBounds(shouldNudge = true)
+                }
+            }
+    )
+}
+
+@Composable
 private fun TableActionChip(label: String, isDanger: Boolean = false, onClick: () -> Unit) {
     Surface(
         onClick = onClick,
@@ -4734,7 +5373,11 @@ private fun CrossBlockSelectionBar(
                     color = MaterialTheme.colorScheme.primaryContainer
                 ) {
                     Text(
-                        text = "已选 $selectedBlockCount 段 · $selectedCharCount 字",
+                        text = if (selectedBlockCount > 0) {
+                            "已选 $selectedBlockCount 段 · $selectedCharCount 字"
+                        } else {
+                            "点选或长按拖动多选段落"
+                        },
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -4747,6 +5390,7 @@ private fun CrossBlockSelectionBar(
                 }
             }
 
+            val hasSelection = selectedBlockCount > 0
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -4754,15 +5398,16 @@ private fun CrossBlockSelectionBar(
                 horizontalArrangement = Arrangement.spacedBy(7.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                CrossSelActionChip(label = "全选", onClick = onSelectAll)
-                CrossSelActionChip(label = "复制", onClick = onCopy)
-                CrossSelActionChip(label = "剪切", onClick = onCut)
-                CrossSelActionChip(label = "精剪", onClick = onPrecisionTrimInSource)
+                CrossSelActionChip(label = "全选", enabled = true, onClick = onSelectAll)
+                CrossSelActionChip(label = "复制", enabled = hasSelection, onClick = onCopy)
+                CrossSelActionChip(label = "剪切", enabled = hasSelection, onClick = onCut)
+                CrossSelActionChip(label = "精剪", enabled = hasSelection, onClick = onPrecisionTrimInSource)
                 Surface(
                     onClick = onDeleteSelected,
+                    enabled = hasSelection,
                     shape = CircleShape,
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f))
+                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = if (hasSelection) 1f else 0.45f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = if (hasSelection) 0.45f else 0.18f))
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
@@ -4772,14 +5417,14 @@ private fun CrossBlockSelectionBar(
                         Icon(
                             MistIcons.Delete,
                             contentDescription = "删除所选片段",
-                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                            tint = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = if (hasSelection) 1f else 0.45f),
                             modifier = Modifier.size(15.dp)
                         )
                         Text(
                             text = "删除",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onErrorContainer
+                            color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = if (hasSelection) 1f else 0.45f)
                         )
                     }
                 }
@@ -4791,18 +5436,20 @@ private fun CrossBlockSelectionBar(
 @Composable
 private fun CrossSelActionChip(
     label: String,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
     Surface(
         onClick = onClick,
+        enabled = enabled,
         shape = CircleShape,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh
+        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = if (enabled) 1f else 0.45f)
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.Medium,
-            color = MaterialTheme.colorScheme.onSurface,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else 0.40f),
             maxLines = 1,
             softWrap = false,
             modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp)
