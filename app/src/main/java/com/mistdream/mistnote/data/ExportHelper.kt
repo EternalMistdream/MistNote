@@ -40,7 +40,11 @@ object ExportHelper {
         return cleaned.ifBlank { "未命名笔记" }
     }
 
-    fun prepareBundleExport(title: String, markdownBody: String): PreparedBundleExport {
+    fun prepareBundleExport(
+        title: String,
+        markdownBody: String,
+        includeTitleHeading: Boolean = true
+    ): PreparedBundleExport {
         val cleanTitle = title.ifBlank { "未命名笔记" }
         val safeTitle = sanitizeFileName(cleanTitle)
         val linkRegex = Regex("""(!?)\[([^]]*)]\(([^)\r\n]+)\)""")
@@ -106,7 +110,7 @@ object ExportHelper {
             "$bang[$altOrLabel]($relZipPath$titleSuffix)"
         }
 
-        val fullContent = "# $cleanTitle\n\n$rewrittenBody"
+        val fullContent = if (includeTitleHeading) "# $cleanTitle\n\n$rewrittenBody" else rewrittenBody
         return PreparedBundleExport(
             safeTitle = safeTitle,
             markdownContent = fullContent,
@@ -134,10 +138,11 @@ object ExportHelper {
         context: Context,
         uri: Uri,
         title: String,
-        markdownBody: String
+        markdownBody: String,
+        includeTitleHeading: Boolean = true
     ): Boolean = withContext(Dispatchers.IO) {
         try {
-            val bundle = prepareBundleExport(title, markdownBody)
+            val bundle = prepareBundleExport(title, markdownBody, includeTitleHeading)
             val stream = context.contentResolver.openOutputStream(uri) ?: return@withContext false
             stream.use { out ->
                 writeZipBundleToStream(out, bundle)
@@ -152,10 +157,11 @@ object ExportHelper {
         context: Context,
         uri: Uri,
         title: String,
-        markdownBody: String
+        markdownBody: String,
+        includeTitleHeading: Boolean = true
     ): Boolean = withContext(Dispatchers.IO) {
         try {
-            val content = "# ${title.ifBlank { "未命名笔记" }}\n\n$markdownBody"
+            val content = if (includeTitleHeading) "# ${title.ifBlank { "未命名笔记" }}\n\n$markdownBody" else markdownBody
             context.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use {
                 it.write(content)
             }
@@ -169,10 +175,11 @@ object ExportHelper {
         context: Context,
         uri: Uri,
         title: String,
-        markdownBody: String
+        markdownBody: String,
+        includeTitleHeading: Boolean = true
     ): Boolean = withContext(Dispatchers.IO) {
         try {
-            val html = buildStyledHtml(title, markdownBody)
+            val html = buildStyledHtml(title, markdownBody, includeTitleHeading)
             context.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use {
                 it.write(html)
             }
@@ -182,8 +189,13 @@ object ExportHelper {
         }
     }
 
-    fun shareNote(context: Context, title: String, markdownBody: String) {
-        val bundle = prepareBundleExport(title, markdownBody)
+    fun shareNote(
+        context: Context,
+        title: String,
+        markdownBody: String,
+        includeTitleHeading: Boolean = true
+    ) {
+        val bundle = prepareBundleExport(title, markdownBody, includeTitleHeading)
         val shareDir = File(context.cacheDir, "share_exports").apply { mkdirs() }
         val (exportFile, mimeType, chooserTitle) = if (bundle.resources.isNotEmpty()) {
             val zipFile = File(shareDir, "${bundle.safeTitle}.zip")
@@ -343,8 +355,13 @@ object ExportHelper {
         context.startActivity(Intent.createChooser(shareIntent, "导出分册压缩包"))
     }
 
-    fun printNoteAsPdf(context: Context, title: String, markdownBody: String) {
-        val html = buildStyledHtml(title, markdownBody)
+    fun printNoteAsPdf(
+        context: Context,
+        title: String,
+        markdownBody: String,
+        includeTitleHeading: Boolean = true
+    ) {
+        val html = buildStyledHtml(title, markdownBody, includeTitleHeading)
         val webView = WebView(context)
         webView.settings.javaScriptEnabled = false
         webView.webViewClient = object : WebViewClient() {
@@ -364,8 +381,13 @@ object ExportHelper {
         webView.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
     }
 
-    fun buildStyledHtml(title: String, markdownBody: String): String {
+    fun buildStyledHtml(
+        title: String,
+        markdownBody: String,
+        includeTitleHeading: Boolean = true
+    ): String {
         val escapedTitle = escapeHtml(title.ifBlank { "未命名笔记" })
+        val titleHeadingHtml = if (includeTitleHeading) "<h1>$escapedTitle</h1>\n" else ""
         val bodyHtml = convertMarkdownToCleanHtml(markdownBody)
         val mermaidScript = if (bodyHtml.contains("class=\"mermaid\"")) {
             "\n<script src=\"https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js\"></script>\n<script>mermaid.initialize({startOnLoad:true});</script>"
@@ -437,8 +459,7 @@ object ExportHelper {
 </style>
 </head>
 <body>
-<h1>$escapedTitle</h1>
-$bodyHtml$mermaidScript
+$titleHeadingHtml$bodyHtml$mermaidScript
 </body>
 </html>
         """.trimIndent()

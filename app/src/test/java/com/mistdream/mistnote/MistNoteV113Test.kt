@@ -1,5 +1,8 @@
 package com.mistdream.mistnote
 
+import android.content.Intent
+import android.provider.DocumentsContract
+import com.mistdream.mistnote.data.ExternalMarkdownHelper
 import com.mistdream.mistnote.markdown.CrossBlockSelection
 import com.mistdream.mistnote.markdown.CrossBlockSelectionHelper
 import com.mistdream.mistnote.markdown.EditorBlock
@@ -120,5 +123,66 @@ class MistNoteV113Test {
         assertEquals(3, CrossBlockSelectionHelper.resolveDragInsertSlotAtY(pointerYInContainer = 1600f, beforePad, visible, bodyBlockCount = 3))
         // Empty body -> null
         assertNull(CrossBlockSelectionHelper.resolveDragInsertSlotAtY(pointerYInContainer = 200f, beforePad, visible, bodyBlockCount = 0))
+    }
+
+    // --- Task 3: External Markdown helper ---
+
+    @Test
+    fun externalMarkdownHelper_extractsNameStripsExtensionAndNormalizesText() {
+        assertEquals("笔记.md", ExternalMarkdownHelper.extractDisplayName("  笔记.md  ", "primary:Docs/fallback.md"))
+        assertEquals("fallback.md", ExternalMarkdownHelper.extractDisplayName(null, "primary:Docs/fallback.md"))
+        assertEquals("外部文档.md", ExternalMarkdownHelper.extractDisplayName("", null))
+
+        assertEquals("设计稿", ExternalMarkdownHelper.stripMarkdownExtension("设计稿.md"))
+        assertEquals("README", ExternalMarkdownHelper.stripMarkdownExtension("README.MARKDOWN"))
+        assertEquals("notes", ExternalMarkdownHelper.stripMarkdownExtension("notes.txt"))
+
+        val bomCrLf = "\uFEFF# 标题\r\n第一行\r第二行\n".toByteArray(Charsets.UTF_8)
+        assertEquals("# 标题\n第一行\n第二行\n", ExternalMarkdownHelper.normalizeLoadedText(bomCrLf).getOrThrow())
+
+        val binary = byteArrayOf(0x50, 0x4B, 0x00, 0x04)
+        assertTrue(ExternalMarkdownHelper.normalizeLoadedText(binary).isFailure)
+    }
+
+    @Test
+    fun externalMarkdownHelper_preparesImportTitleAndDetectsWritability() {
+        val (h1Title, h1Body) = ExternalMarkdownHelper.prepareImportTitleAndBody("# 真实标题\n\n正文内容", "文件名.md")
+        assertEquals("真实标题", h1Title)
+        assertEquals("正文内容", h1Body)
+
+        val (fbTitle, fbBody) = ExternalMarkdownHelper.prepareImportTitleAndBody("无标题正文", "我的记录.markdown")
+        assertEquals("我的记录", fbTitle)
+        assertEquals("无标题正文", fbBody)
+
+        // file:// scheme
+        assertTrue(ExternalMarkdownHelper.detectWritableFromFlags(0, "file", fileCanWrite = true))
+        assertFalse(ExternalMarkdownHelper.detectWritableFromFlags(0, "file", fileCanWrite = false))
+
+        // content:// scheme
+        assertFalse(ExternalMarkdownHelper.detectWritableFromFlags(0, "content", fileCanWrite = null))
+        assertTrue(
+            ExternalMarkdownHelper.detectWritableFromFlags(
+                intentFlags = Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                uriScheme = "content",
+                fileCanWrite = null,
+                documentFlags = null
+            )
+        )
+        assertTrue(
+            ExternalMarkdownHelper.detectWritableFromFlags(
+                intentFlags = Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                uriScheme = "content",
+                fileCanWrite = null,
+                documentFlags = DocumentsContract.Document.FLAG_SUPPORTS_WRITE
+            )
+        )
+        assertFalse(
+            ExternalMarkdownHelper.detectWritableFromFlags(
+                intentFlags = Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                uriScheme = "content",
+                fileCanWrite = null,
+                documentFlags = 0
+            )
+        )
     }
 }

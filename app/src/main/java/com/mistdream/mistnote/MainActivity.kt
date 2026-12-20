@@ -20,14 +20,18 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -39,8 +43,12 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.preferredFrameRate
 import com.mistdream.mistnote.data.CropTargetCategory
+import com.mistdream.mistnote.data.ExternalLoadResult
+import com.mistdream.mistnote.data.ExternalMarkdownHelper
+import com.mistdream.mistnote.data.ExternalMarkdownSession
 import com.mistdream.mistnote.data.MistNoteRepository
 import com.mistdream.mistnote.data.NoteDocument
+import com.mistdream.mistnote.data.NoteMeta
 import com.mistdream.mistnote.data.ReleaseInfo
 import com.mistdream.mistnote.data.UpdateCheckResult
 import com.mistdream.mistnote.data.UpdateChecker
@@ -66,6 +74,7 @@ import java.io.File
 private sealed interface AppRoute {
     data object Shelf : AppRoute
     data class NoteDetail(val doc: NoteDocument) : AppRoute
+    data class ExternalMarkdown(val session: ExternalMarkdownSession) : AppRoute
     data class ConflictMerge(val noteId: String, val returnToNoteId: String? = null) : AppRoute
     data object Settings : AppRoute
     data object TagManagement : AppRoute
@@ -75,6 +84,8 @@ private sealed interface AppRoute {
 class MainActivity : ComponentActivity() {
 
     private var targetRefreshHz by mutableFloatStateOf(120f)
+    private var pendingExternalIntent by mutableStateOf<Intent?>(null)
+    private var externalIntentNonce by mutableLongStateOf(0L)
     private lateinit var stateHolder: WorkspaceStateHolder
     private lateinit var syncManager: WebDavSyncManager
 
@@ -91,12 +102,30 @@ class MainActivity : ComponentActivity() {
         // Lightweight background repository sync check on startup (honors Wi-Fi only policy)
         syncManager.syncAllConfiguredNotebooksAsync(isManual = false)
 
+        if (ExternalMarkdownHelper.isExternalMarkdownIntent(intent)) {
+            pendingExternalIntent = intent
+            externalIntentNonce++
+        }
+
         setContent {
             MistNoteRoot(
                 stateHolder = stateHolder,
                 syncManager = syncManager,
-                targetRefreshHz = targetRefreshHz
+                targetRefreshHz = targetRefreshHz,
+                pendingExternalIntent = pendingExternalIntent,
+                externalIntentNonce = externalIntentNonce,
+                onExternalIntentConsumed = { pendingExternalIntent = null },
+                onFinishActivity = { finish() }
             )
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (ExternalMarkdownHelper.isExternalMarkdownIntent(intent)) {
+            pendingExternalIntent = intent
+            externalIntentNonce++
         }
     }
 
@@ -124,7 +153,11 @@ class MainActivity : ComponentActivity() {
 private fun MistNoteRoot(
     stateHolder: WorkspaceStateHolder,
     syncManager: WebDavSyncManager,
-    targetRefreshHz: Float
+    targetRefreshHz: Float,
+    pendingExternalIntent: Intent?,
+    externalIntentNonce: Long,
+    onExternalIntentConsumed: () -> Unit,
+    onFinishActivity: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -134,6 +167,7 @@ private fun MistNoteRoot(
     var currentRoute by remember { mutableStateOf<AppRoute>(AppRoute.Shelf) }
     var pendingCropRequest by remember { mutableStateOf<PendingCropRequest?>(null) }
     var startupUpdateRelease by remember { mutableStateOf<ReleaseInfo?>(null) }
+    var externalLoadError by remember { mutableStateOf<String?>(null) }
 
     val appVersionName = remember(context) {
         try {
@@ -144,10 +178,27 @@ private fun MistNoteRoot(
         }
     }
 
+    LaunchedEffect(externalIntentNonce) {
+        val extIntent = pendingExternalIntent ?: return@LaunchedEffect
+        onExternalIntentConsumed()
+        when (val loaded = ExternalMarkdownHelper.loadFromIntent(context, extIntent)) {
+            is ExternalLoadResult.Success -> {
+                externalLoadError = null
+                currentRoute = AppRoute.ExternalMarkdown(loaded.session)
+            }
+            is ExternalLoadResult.Error -> {
+                externalLoadError = loaded.message
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
-        if (!stateHolder.uiState.value.suppressStartupUpdatePrompt) {
+        if (pendingExternalIntent == null &&
+            currentRoute !is AppRoute.ExternalMarkdown &&
+            !stateHolder.uiState.value.suppressStartupUpdatePrompt
+        ) {
             val res = UpdateChecker.checkLatestRelease(appVersionName)
-            if (res is UpdateCheckResult.UpdateAvailable) {
+            if (res is UpdateCheckResult.UpdateAvailable && currentRoute !is AppRoute.ExternalMarkdown) {
                 startupUpdateRelease = res.release
             }
         }
@@ -235,6 +286,7 @@ private fun MistNoteRoot(
                         when (route) {
                             AppRoute.Shelf -> "shelf"
                             is AppRoute.NoteDetail -> "note_${route.doc.meta.id}"
+                            is AppRoute.ExternalMarkdown -> "external_${route.session.sessionId}"
                             is AppRoute.ConflictMerge -> "conflict_${route.noteId}"
                             AppRoute.Settings -> "settings"
                             AppRoute.TagManagement -> "tag_mgmt"
@@ -401,6 +453,56 @@ private fun MistNoteRoot(
                             )
                         }
 
+                        is AppRoute.ExternalMarkdown -> {
+                            val extMeta = remember(route.session.sessionId, route.session.displayName) {
+                                NoteMeta(
+                                    id = "ext_${route.session.sessionId}",
+                                    notebookId = "",
+                                    title = ExternalMarkdownHelper.stripMarkdownExtension(route.session.displayName)
+                                )
+                            }
+                            TyporaEditorScreen(
+                                noteMeta = extMeta,
+                                initialMarkdown = route.session.content,
+                                notebooks = uiState.notebooks,
+                                globalTags = uiState.globalTags,
+                                recentTagIds = uiState.recentTagIds,
+                                webDavConfigs = uiState.webDavConfigs,
+                                webDavSettings = uiState.webDavSettings,
+                                hasGlobalBackground = bgBitmap != null,
+                                autoContinueListOnEnter = uiState.autoContinueListOnEnter,
+                                repository = stateHolder.repository,
+                                syncManager = syncManager,
+                                onRequestCropInlineImage = { srcUri, onReady, onCleanup ->
+                                    pendingCropRequest = PendingCropRequest(
+                                        sourceUri = srcUri,
+                                        category = CropTargetCategory.NOTE_INLINE_IMAGE,
+                                        startInCropMode = false,
+                                        onCroppedSaved = onReady,
+                                        onCleanup = onCleanup
+                                    )
+                                },
+                                onCreateGlobalTag = { name, color ->
+                                    stateHolder.createOrGetGlobalTag(name, color)
+                                },
+                                onRecordTagUsed = { tagId -> stateHolder.recordTagUsed(tagId) },
+                                onOpenConflictMerge = {},
+                                onOpenWebDavSettings = {},
+                                onCommitSaveSnapshot = {},
+                                onDeleteNote = {},
+                                onExitReadModeToShelf = { currentRoute = AppRoute.Shelf },
+                                externalSession = route.session,
+                                onExternalSessionUpdated = { updated ->
+                                    currentRoute = AppRoute.ExternalMarkdown(updated)
+                                },
+                                onImportExternalToShelf = { impTitle, impBody, targetNbId ->
+                                    stateHolder.createImportedNoteWithNewUuid(impTitle, impBody, targetNbId)
+                                },
+                                onOpenShelfFromExternal = { currentRoute = AppRoute.Shelf },
+                                onExitExternalToCaller = onFinishActivity
+                            )
+                        }
+
                         is AppRoute.ConflictMerge -> {
                             ConflictMergeScreen(
                                 noteId = route.noteId,
@@ -501,6 +603,30 @@ private fun MistNoteRoot(
                     repository = stateHolder.repository,
                     onDismiss = { pendingCropRequest = null }
                 )
+
+                externalLoadError?.let { errMsg ->
+                    AlertDialog(
+                        onDismissRequest = { externalLoadError = null },
+                        title = { Text("无法打开外部文件") },
+                        text = { Text(errMsg) },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                externalLoadError = null
+                                currentRoute = AppRoute.Shelf
+                            }) {
+                                Text("进入主书架")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = {
+                                externalLoadError = null
+                                onFinishActivity()
+                            }) {
+                                Text("返回")
+                            }
+                        }
+                    )
+                }
 
                 startupUpdateRelease?.let { rel ->
                     VersionUpdateDialog(

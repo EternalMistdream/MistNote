@@ -159,7 +159,11 @@ import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.mistdream.mistnote.data.ExportHelper
+import com.mistdream.mistnote.data.ExternalMarkdownHelper
+import com.mistdream.mistnote.data.ExternalMarkdownSession
+import com.mistdream.mistnote.data.ExternalSaveResult
 import com.mistdream.mistnote.data.MistNoteRepository
+import com.mistdream.mistnote.data.NoteDocument
 import com.mistdream.mistnote.data.NoteMeta
 import com.mistdream.mistnote.data.NoteSnapshot
 import com.mistdream.mistnote.data.NoteTag
@@ -325,8 +329,22 @@ fun TyporaEditorScreen(
     onOpenWebDavSettings: () -> Unit,
     onCommitSaveSnapshot: (NoteSnapshot) -> Unit,
     onDeleteNote: () -> Unit,
-    onExitReadModeToShelf: () -> Unit
+    onExitReadModeToShelf: () -> Unit,
+    externalSession: ExternalMarkdownSession? = null,
+    onExternalSessionUpdated: ((ExternalMarkdownSession) -> Unit)? = null,
+    onImportExternalToShelf: ((title: String, bodyMarkdown: String, targetNotebookId: String) -> NoteDocument)? = null,
+    onOpenShelfFromExternal: (() -> Unit)? = null,
+    onExitExternalToCaller: (() -> Unit)? = null
 ) {
+    val isExternalMode = externalSession != null
+    var activeExternalSession by remember(externalSession?.sessionId) {
+        mutableStateOf(externalSession)
+    }
+    LaunchedEffect(externalSession?.uri, externalSession?.isWritable, externalSession?.displayName) {
+        if (externalSession != null && activeExternalSession?.sessionId == externalSession.sessionId) {
+            activeExternalSession = externalSession
+        }
+    }
     val context = LocalContext.current
     val hostView = LocalView.current
     val density = LocalDensity.current
@@ -447,6 +465,9 @@ fun TyporaEditorScreen(
     var showInsertSheet by remember { mutableStateOf(false) }
     var showTagPickerDrawer by remember { mutableStateOf(false) }
     var showTopMoreMenu by remember { mutableStateOf(false) }
+    var showReadExternalMenu by remember { mutableStateOf(false) }
+    var showReadOnlyExternalSaveDialog by remember { mutableStateOf(false) }
+    var showExternalImportNotebookDialog by remember { mutableStateOf(false) }
     var showOutlineSheet by remember { mutableStateOf(false) }
     var showNotebookSwitchDialog by remember { mutableStateOf(false) }
     var showTableWizardDialog by remember { mutableStateOf(false) }
@@ -483,7 +504,7 @@ fun TyporaEditorScreen(
     fun enterCrossBlockSelectionFromCurrentContext() {
         if (!isEditMode || isSourceMode) return
         val initialSet: Set<Int> = when {
-            isTitleFocused && title.isNotBlank() -> setOf(CrossBlockSelectionHelper.TITLE_INDEX)
+            !isExternalMode && isTitleFocused && title.isNotBlank() -> setOf(CrossBlockSelectionHelper.TITLE_INDEX)
             focusedBlockId != null -> blocks.indexOfFirst { it.id == focusedBlockId }.takeIf { it >= 0 }?.let { setOf(it) } ?: emptySet()
             activeTableBlockId != null -> blocks.indexOfFirst { it.id == activeTableBlockId }.takeIf { it >= 0 }?.let { setOf(it) } ?: emptySet()
             activeCodeBlockId != null -> blocks.indexOfFirst { it.id == activeCodeBlockId }.takeIf { it >= 0 }?.let { setOf(it) } ?: emptySet()
@@ -843,6 +864,39 @@ fun TyporaEditorScreen(
             isSourceMode = false
         }
         val committed = buildCurrentDraftSnapshot()
+        if (isExternalMode) {
+            val session = activeExternalSession ?: return
+            if (!session.isWritable) {
+                if (committed != baselineSnapshot) {
+                    showReadOnlyExternalSaveDialog = true
+                } else {
+                    viewMode = NoteViewMode.READ_ONLY
+                }
+                return
+            }
+            scope.launch {
+                when (val saveRes = ExternalMarkdownHelper.saveInPlace(context, session.uri, committed.markdownBody)) {
+                    ExternalSaveResult.Success -> {
+                        baselineSnapshot = committed
+                        undoStack.clear()
+                        redoStack.clear()
+                        liveSelectionLength = 0
+                        viewMode = NoteViewMode.READ_ONLY
+                        showInsertToast("已保存到原文件")
+                    }
+                    is ExternalSaveResult.ReadOnlyFallback -> {
+                        val downgraded = session.copy(isWritable = false, readOnlyReason = saveRes.message)
+                        activeExternalSession = downgraded
+                        onExternalSessionUpdated?.invoke(downgraded)
+                        showReadOnlyExternalSaveDialog = true
+                    }
+                    is ExternalSaveResult.Error -> {
+                        showInsertToast(saveRes.message)
+                    }
+                }
+            }
+            return
+        }
         onCommitSaveSnapshot(committed)
         baselineSnapshot = committed
         undoStack.clear()
@@ -908,9 +962,13 @@ fun TyporaEditorScreen(
     }
 
     // --- System Back Interception Rules ---
-    // Rule A: In READ_ONLY mode, system back exits note to shelf.
+    // Rule A: In READ_ONLY mode, system back exits note to shelf (or caller app in external mode).
     BackHandler(enabled = viewMode == NoteViewMode.READ_ONLY) {
-        onExitReadModeToShelf()
+        if (isExternalMode) {
+            onExitExternalToCaller?.invoke() ?: onExitReadModeToShelf()
+        } else {
+            onExitReadModeToShelf()
+        }
     }
 
     // Rule B: In EDIT mode, NEVER exit note directly! Switch to READ_ONLY or ask to save if dirty.
@@ -926,7 +984,11 @@ fun TyporaEditorScreen(
             else -> {
                 val draft = buildCurrentDraftSnapshot()
                 if (draft != baselineSnapshot) {
-                    showUnsavedExitDialog = true
+                    if (isExternalMode && activeExternalSession?.isWritable == false) {
+                        showReadOnlyExternalSaveDialog = true
+                    } else {
+                        showUnsavedExitDialog = true
+                    }
                 } else {
                     captureCursorAnchorBeforeExit()
                     viewMode = NoteViewMode.READ_ONLY
@@ -1005,8 +1067,52 @@ fun TyporaEditorScreen(
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                val ok = ExportHelper.writeMarkdownToUri(context, uri, title, currentSerializedMarkdown())
+                val ok = ExportHelper.writeMarkdownToUri(
+                    context = context,
+                    uri = uri,
+                    title = title,
+                    markdownBody = currentSerializedMarkdown(),
+                    includeTitleHeading = !isExternalMode
+                )
                 showInsertToast(if (ok) "已导出 .md 文件" else "导出失败")
+            }
+        }
+    }
+
+    val saveAsExternalMdLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/markdown")
+    ) { uri ->
+        val curSession = activeExternalSession ?: return@rememberLauncherForActivityResult
+        if (uri != null) {
+            scope.launch {
+                val md = currentSerializedMarkdown()
+                val ok = ExternalMarkdownHelper.saveAsNewDocument(context, uri, md)
+                if (ok) {
+                    val newName = ExternalMarkdownHelper.extractDisplayName(
+                        queriedName = ExternalMarkdownHelper.queryDisplayName(context, uri),
+                        uriLastSegment = uri.lastPathSegment
+                    )
+                    val updatedSession = curSession.copy(
+                        uri = uri,
+                        displayName = newName,
+                        content = md,
+                        isWritable = true,
+                        readOnlyReason = null
+                    )
+                    activeExternalSession = updatedSession
+                    onExternalSessionUpdated?.invoke(updatedSession)
+                    val nextBaseline = buildCurrentDraftSnapshot().copy(markdownBody = md)
+                    baselineSnapshot = nextBaseline
+                    undoStack.clear()
+                    redoStack.clear()
+                    liveSelectionLength = 0
+                    if (viewMode == NoteViewMode.EDIT) {
+                        viewMode = NoteViewMode.READ_ONLY
+                    }
+                    showInsertToast("已另存为「$newName」")
+                } else {
+                    showInsertToast("另存为失败，请重试")
+                }
             }
         }
     }
@@ -1016,7 +1122,13 @@ fun TyporaEditorScreen(
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                val ok = ExportHelper.writeMarkdownZipToUri(context, uri, title, currentSerializedMarkdown())
+                val ok = ExportHelper.writeMarkdownZipToUri(
+                    context = context,
+                    uri = uri,
+                    title = title,
+                    markdownBody = currentSerializedMarkdown(),
+                    includeTitleHeading = !isExternalMode
+                )
                 showInsertToast(if (ok) "已导出笔记压缩包" else "导出失败")
             }
         }
@@ -1027,7 +1139,13 @@ fun TyporaEditorScreen(
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                val ok = ExportHelper.writeHtmlToUri(context, uri, title, currentSerializedMarkdown())
+                val ok = ExportHelper.writeHtmlToUri(
+                    context = context,
+                    uri = uri,
+                    title = title,
+                    markdownBody = currentSerializedMarkdown(),
+                    includeTitleHeading = !isExternalMode
+                )
                 showInsertToast(if (ok) "已导出 HTML 文档" else "导出失败")
             }
         }
@@ -1101,11 +1219,11 @@ fun TyporaEditorScreen(
     // Debounced word count via snapshotFlow: avoids synchronous full-document Markdown serialization
     // on every keystroke or focus change! (Drafts are NEVER auto-uploaded before clicking "完成".)
     var liveWordCount by remember(noteMeta.id) {
-        mutableIntStateOf(MistNoteRepository.computeWordCount(noteMeta.title, initialMarkdown))
+        mutableIntStateOf(MistNoteRepository.computeWordCount(if (isExternalMode) "" else noteMeta.title, initialMarkdown))
     }
     LaunchedEffect(noteMeta.id) {
         snapshotFlow {
-            Triple(title, isSourceMode, if (isSourceMode) sourceFieldValue.text else blocks.toList())
+            Triple(if (isExternalMode) "" else title, isSourceMode, if (isSourceMode) sourceFieldValue.text else blocks.toList())
         }.collectLatest { (t, srcMode, content) ->
             delay(220L)
             val md = if (srcMode) content as String else MarkdownCodec.serialize(blocks)
@@ -1173,6 +1291,7 @@ fun TyporaEditorScreen(
     }
 
     fun triggerManualSync() {
+        if (isExternalMode) return
         if (noteMeta.cloudMissingOnLastSync) {
             showCloudMissingDialog = true
             return
@@ -1257,7 +1376,7 @@ fun TyporaEditorScreen(
 
     // Derived lightweight snapshots so unfocused blocks NEVER subscribe to the entire SnapshotStateList
     val outlineItems by remember {
-        derivedStateOf { OutlineBuilder.buildDocumentOutline(title, blocks) }
+        derivedStateOf { OutlineBuilder.buildDocumentOutline(if (isExternalMode) "" else title, blocks) }
     }
     val tocHeadings by remember {
         derivedStateOf {
@@ -1373,11 +1492,42 @@ fun TyporaEditorScreen(
                         pushUndoSnapshot()
                         blocks[liveIdx] = li.copy(checked = checked)
                     } else {
-                        blocks[liveIdx] = li.copy(checked = checked)
-                        val committed = buildCurrentDraftSnapshot()
-                        onCommitSaveSnapshot(committed)
-                        baselineSnapshot = committed
-                        syncManager.scheduleDebouncedAutoSync(noteMeta.id)
+                        if (isExternalMode) {
+                            val session = activeExternalSession
+                            if (session == null || !session.isWritable) {
+                                showInsertToast("只读文件无法直接保存勾选，可进入编辑后另存为或导入书架")
+                            } else {
+                                val prev = li
+                                blocks[liveIdx] = li.copy(checked = checked)
+                                val committed = buildCurrentDraftSnapshot()
+                                scope.launch {
+                                    when (val res = ExternalMarkdownHelper.saveInPlace(context, session.uri, committed.markdownBody)) {
+                                        ExternalSaveResult.Success -> {
+                                            baselineSnapshot = committed
+                                        }
+                                        is ExternalSaveResult.ReadOnlyFallback -> {
+                                            val stillIdx = blocks.indexOfFirst { it.id == blockId }
+                                            if (stillIdx in blocks.indices) blocks[stillIdx] = prev
+                                            val downgraded = session.copy(isWritable = false, readOnlyReason = res.message)
+                                            activeExternalSession = downgraded
+                                            onExternalSessionUpdated?.invoke(downgraded)
+                                            showInsertToast("来源文件为只读，无法直接修改")
+                                        }
+                                        is ExternalSaveResult.Error -> {
+                                            val stillIdx = blocks.indexOfFirst { it.id == blockId }
+                                            if (stillIdx in blocks.indices) blocks[stillIdx] = prev
+                                            showInsertToast(res.message)
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            blocks[liveIdx] = li.copy(checked = checked)
+                            val committed = buildCurrentDraftSnapshot()
+                            onCommitSaveSnapshot(committed)
+                            baselineSnapshot = committed
+                            syncManager.scheduleDebouncedAutoSync(noteMeta.id)
+                        }
                     }
                 }
             },
@@ -1591,7 +1741,7 @@ fun TyporaEditorScreen(
                             beforeContentPaddingPx = layoutInfo.beforeContentPadding,
                             visibleItems = visible,
                             bodyBlockCount = blocks.size,
-                            hasTitle = title.isNotBlank(),
+                            hasTitle = !isExternalMode && title.isNotBlank(),
                             titleTopInWindow = liveTitleTop,
                             titleBottomInWindow = liveTitleBottom,
                             clampToNearest = clampToNearest
@@ -1819,8 +1969,79 @@ fun TyporaEditorScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        // Header Metadata + Multi-Tags + Note Title
+                        // Header Metadata + Multi-Tags + Note Title (or lightweight External File Header)
                         item(key = "header_meta_and_title") {
+                            if (isExternalMode) {
+                                val extSession = activeExternalSession
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.85f),
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                                        ) {
+                                            Text(
+                                                text = extSession?.displayName ?: "外部文档.md",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            Surface(
+                                                shape = CircleShape,
+                                                color = if (extSession?.isWritable == true) {
+                                                    MaterialTheme.colorScheme.primaryContainer
+                                                } else {
+                                                    MaterialTheme.colorScheme.secondaryContainer
+                                                }
+                                            ) {
+                                                Text(
+                                                    text = if (extSession?.isWritable == true) "可原位保存" else "只读",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = if (extSession?.isWritable == true) {
+                                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                                    } else {
+                                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                                    },
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                                )
+                                            }
+                                            Text(
+                                                text = "$liveWordCount 字",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = if (isEditMode) Modifier.clickable { showWordStatsDialog = true } else Modifier
+                                            )
+                                        }
+                                    }
+                                    if (extSession != null && !extSession.isWritable) {
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text(
+                                                text = extSession.readOnlyReason ?: "只读来源文件：编辑后可「另存为 .md」或「导入到书架」",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -2083,6 +2304,7 @@ fun TyporaEditorScreen(
                                     }
                                 }
                             }
+                            }
                         }
 
                         // Document Blocks (strictly isolated per-row inputs so switching focus from line i -> j
@@ -2176,7 +2398,7 @@ fun TyporaEditorScreen(
                                     callbacks = blockCallbacks
                                 )
                                 if (isEditMode && !isSourceMode && crossBlockSelection != null) {
-                                    val minSelIdx = if (title.isNotBlank()) CrossBlockSelectionHelper.TITLE_INDEX else 0
+                                    val minSelIdx = if (!isExternalMode && title.isNotBlank()) CrossBlockSelectionHelper.TITLE_INDEX else 0
                                     Box(
                                         modifier = Modifier
                                             .matchParentSize()
@@ -2340,7 +2562,13 @@ fun TyporaEditorScreen(
                     .padding(top = 10.dp, start = 16.dp)
             ) {
                 Surface(
-                    onClick = onExitReadModeToShelf,
+                    onClick = {
+                        if (isExternalMode) {
+                            onExitExternalToCaller?.invoke() ?: onExitReadModeToShelf()
+                        } else {
+                            onExitReadModeToShelf()
+                        }
+                    },
                     shape = CircleShape,
                     color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
                     shadowElevation = 6.dp,
@@ -2351,7 +2579,7 @@ fun TyporaEditorScreen(
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = MistIcons.ArrowBack,
-                            contentDescription = "返回书架",
+                            contentDescription = if (isExternalMode) "返回来源应用" else "返回书架",
                             tint = MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.size(22.dp)
                         )
@@ -2377,35 +2605,125 @@ fun TyporaEditorScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    // 1. WebDAV Manual Sync Button (same circular style as Outline)
-                    Surface(
-                        onClick = { triggerManualSync() },
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
-                        shadowElevation = 6.dp,
-                        tonalElevation = 3.dp,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.38f)),
-                        modifier = Modifier.size(44.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            if (noteSyncUi.status == SyncStatusKind.SYNCING) {
-                                SyncStatusBadge(syncState = noteSyncUi)
-                            } else {
-                                Icon(
-                                    imageVector = when (noteSyncUi.status) {
-                                        SyncStatusKind.SYNCED -> MistIcons.CloudDone
-                                        SyncStatusKind.CONFLICT, SyncStatusKind.FAILED -> MistIcons.CloudError
-                                        else -> MistIcons.CloudUpload
-                                    },
-                                    contentDescription = "手动同步 WebDAV",
-                                    tint = when (noteSyncUi.status) {
-                                        SyncStatusKind.SYNCED -> MaterialTheme.colorScheme.primary
-                                        SyncStatusKind.CONFLICT -> Color(0xFFE65100)
-                                        SyncStatusKind.FAILED -> MaterialTheme.colorScheme.error
-                                        else -> MaterialTheme.colorScheme.onSurface
-                                    },
-                                    modifier = Modifier.size(21.dp)
+                    // 1. WebDAV Manual Sync Button (normal mode) or External File Menu (external mode)
+                    if (isExternalMode) {
+                        Box {
+                            Surface(
+                                onClick = { showReadExternalMenu = true },
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
+                                shadowElevation = 6.dp,
+                                tonalElevation = 3.dp,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.38f)),
+                                modifier = Modifier.size(44.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = MistIcons.MoreVert,
+                                        contentDescription = "外部文件菜单",
+                                        tint = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = showReadExternalMenu,
+                                onDismissRequest = { showReadExternalMenu = false },
+                                shape = RoundedCornerShape(18.dp),
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("另存为 .md") },
+                                    onClick = {
+                                        showReadExternalMenu = false
+                                        val suggested = activeExternalSession?.displayName?.ifBlank { "外部文档.md" } ?: "外部文档.md"
+                                        saveAsExternalMdLauncher.launch(suggested)
+                                    }
                                 )
+                                DropdownMenuItem(
+                                    text = { Text("导入到书架…") },
+                                    leadingIcon = { Icon(MistIcons.ImportFile, null, modifier = Modifier.size(20.dp)) },
+                                    onClick = {
+                                        showReadExternalMenu = false
+                                        showExternalImportNotebookDialog = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("导出为 .html 网页") },
+                                    onClick = {
+                                        showReadExternalMenu = false
+                                        val safeName = ExportHelper.sanitizeFileName(
+                                            ExternalMarkdownHelper.stripMarkdownExtension(activeExternalSession?.displayName ?: title)
+                                        )
+                                        exportHtmlLauncher.launch("$safeName.html")
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("打印 / 导出 PDF") },
+                                    onClick = {
+                                        showReadExternalMenu = false
+                                        ExportHelper.printNoteAsPdf(
+                                            context = context,
+                                            title = ExternalMarkdownHelper.stripMarkdownExtension(activeExternalSession?.displayName ?: title),
+                                            markdownBody = currentSerializedMarkdown(),
+                                            includeTitleHeading = false
+                                        )
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("系统分享笔记") },
+                                    leadingIcon = { Icon(MistIcons.Share, null, modifier = Modifier.size(20.dp)) },
+                                    onClick = {
+                                        showReadExternalMenu = false
+                                        ExportHelper.shareNote(
+                                            context = context,
+                                            title = ExternalMarkdownHelper.stripMarkdownExtension(activeExternalSession?.displayName ?: title),
+                                            markdownBody = currentSerializedMarkdown(),
+                                            includeTitleHeading = false
+                                        )
+                                    }
+                                )
+                                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                                DropdownMenuItem(
+                                    text = { Text("进入 MistNote 主书架") },
+                                    leadingIcon = { Icon(MistIcons.Book, null, modifier = Modifier.size(20.dp)) },
+                                    onClick = {
+                                        showReadExternalMenu = false
+                                        onOpenShelfFromExternal?.invoke() ?: onExitReadModeToShelf()
+                                    }
+                                )
+                            }
+                        }
+                    } else {
+                        Surface(
+                            onClick = { triggerManualSync() },
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
+                            shadowElevation = 6.dp,
+                            tonalElevation = 3.dp,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.38f)),
+                            modifier = Modifier.size(44.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                if (noteSyncUi.status == SyncStatusKind.SYNCING) {
+                                    SyncStatusBadge(syncState = noteSyncUi)
+                                } else {
+                                    Icon(
+                                        imageVector = when (noteSyncUi.status) {
+                                            SyncStatusKind.SYNCED -> MistIcons.CloudDone
+                                            SyncStatusKind.CONFLICT, SyncStatusKind.FAILED -> MistIcons.CloudError
+                                            else -> MistIcons.CloudUpload
+                                        },
+                                        contentDescription = "手动同步 WebDAV",
+                                        tint = when (noteSyncUi.status) {
+                                            SyncStatusKind.SYNCED -> MaterialTheme.colorScheme.primary
+                                            SyncStatusKind.CONFLICT -> Color(0xFFE65100)
+                                            SyncStatusKind.FAILED -> MaterialTheme.colorScheme.error
+                                            else -> MaterialTheme.colorScheme.onSurface
+                                        },
+                                        modifier = Modifier.size(21.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -2578,15 +2896,17 @@ fun TyporaEditorScreen(
                                         showOutlineSheet = true
                                     }
                                 )
-                                DropdownMenuItem(
-                                    text = { Text("绑定与排序标签") },
-                                    leadingIcon = { Icon(MistIcons.Tag, null, modifier = Modifier.size(20.dp)) },
-                                    onClick = {
-                                        showTopMoreMenu = false
-                                        dismissSoftKeyboardForOverlay()
-                                        showTagPickerDrawer = true
-                                    }
-                                )
+                                if (!isExternalMode) {
+                                    DropdownMenuItem(
+                                        text = { Text("绑定与排序标签") },
+                                        leadingIcon = { Icon(MistIcons.Tag, null, modifier = Modifier.size(20.dp)) },
+                                        onClick = {
+                                            showTopMoreMenu = false
+                                            dismissSoftKeyboardForOverlay()
+                                            showTagPickerDrawer = true
+                                        }
+                                    )
+                                }
                                 DropdownMenuItem(
                                     text = { Text("页内查找与替换") },
                                     leadingIcon = { Icon(MistIcons.Search, null, modifier = Modifier.size(20.dp)) },
@@ -2609,23 +2929,25 @@ fun TyporaEditorScreen(
                                         }
                                     )
                                 }
-                                DropdownMenuItem(
-                                    text = { Text("立即同步 (WebDAV)") },
-                                    leadingIcon = { Icon(MistIcons.CloudUpload, null, modifier = Modifier.size(20.dp)) },
-                                    onClick = {
-                                        showTopMoreMenu = false
-                                        triggerManualSync()
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("同步历史快照") },
-                                    leadingIcon = { Icon(MistIcons.History, null, modifier = Modifier.size(20.dp)) },
-                                    onClick = {
-                                        showTopMoreMenu = false
-                                        dismissSoftKeyboardForOverlay()
-                                        showSyncHistoryDrawer = true
-                                    }
-                                )
+                                if (!isExternalMode) {
+                                    DropdownMenuItem(
+                                        text = { Text("立即同步 (WebDAV)") },
+                                        leadingIcon = { Icon(MistIcons.CloudUpload, null, modifier = Modifier.size(20.dp)) },
+                                        onClick = {
+                                            showTopMoreMenu = false
+                                            triggerManualSync()
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("同步历史快照") },
+                                        leadingIcon = { Icon(MistIcons.History, null, modifier = Modifier.size(20.dp)) },
+                                        onClick = {
+                                            showTopMoreMenu = false
+                                            dismissSoftKeyboardForOverlay()
+                                            showSyncHistoryDrawer = true
+                                        }
+                                    )
+                                }
                                 DropdownMenuItem(
                                     text = { Text("字数与阅读统计") },
                                     onClick = {
@@ -2655,21 +2977,53 @@ fun TyporaEditorScreen(
                                         }
                                     }
                                 )
-                                DropdownMenuItem(
-                                    text = { Text("移动到其他分册…") },
-                                    leadingIcon = { Icon(MistIcons.Book, null, modifier = Modifier.size(20.dp)) },
-                                    onClick = {
-                                        showTopMoreMenu = false
-                                        showNotebookSwitchDialog = true
-                                    }
-                                )
+                                if (isExternalMode) {
+                                    DropdownMenuItem(
+                                        text = { Text("另存为 .md") },
+                                        onClick = {
+                                            showTopMoreMenu = false
+                                            val suggested = activeExternalSession?.displayName?.ifBlank { "外部文档.md" } ?: "外部文档.md"
+                                            saveAsExternalMdLauncher.launch(suggested)
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("导入到书架…") },
+                                        leadingIcon = { Icon(MistIcons.ImportFile, null, modifier = Modifier.size(20.dp)) },
+                                        onClick = {
+                                            showTopMoreMenu = false
+                                            showExternalImportNotebookDialog = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("进入 MistNote 主书架") },
+                                        leadingIcon = { Icon(MistIcons.Book, null, modifier = Modifier.size(20.dp)) },
+                                        onClick = {
+                                            showTopMoreMenu = false
+                                            onOpenShelfFromExternal?.invoke() ?: onExitReadModeToShelf()
+                                        }
+                                    )
+                                } else {
+                                    DropdownMenuItem(
+                                        text = { Text("移动到其他分册…") },
+                                        leadingIcon = { Icon(MistIcons.Book, null, modifier = Modifier.size(20.dp)) },
+                                        onClick = {
+                                            showTopMoreMenu = false
+                                            showNotebookSwitchDialog = true
+                                        }
+                                    )
+                                }
                                 HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                                 DropdownMenuItem(
                                     text = { Text("导出笔记 (.md / 压缩包)") },
                                     onClick = {
                                         showTopMoreMenu = false
                                         val md = currentSerializedMarkdown()
-                                        val bundle = ExportHelper.prepareBundleExport(title, md)
+                                        val exportTitle = if (isExternalMode) {
+                                            ExternalMarkdownHelper.stripMarkdownExtension(activeExternalSession?.displayName ?: title)
+                                        } else {
+                                            title
+                                        }
+                                        val bundle = ExportHelper.prepareBundleExport(exportTitle, md, includeTitleHeading = !isExternalMode)
                                         if (bundle.resources.isNotEmpty()) {
                                             exportZipLauncher.launch("${bundle.safeTitle}.zip")
                                         } else {
@@ -2681,7 +3035,12 @@ fun TyporaEditorScreen(
                                     text = { Text("导出为 .html 网页") },
                                     onClick = {
                                         showTopMoreMenu = false
-                                        val safeName = ExportHelper.sanitizeFileName(title)
+                                        val exportTitle = if (isExternalMode) {
+                                            ExternalMarkdownHelper.stripMarkdownExtension(activeExternalSession?.displayName ?: title)
+                                        } else {
+                                            title
+                                        }
+                                        val safeName = ExportHelper.sanitizeFileName(exportTitle)
                                         exportHtmlLauncher.launch("$safeName.html")
                                     }
                                 )
@@ -2689,7 +3048,17 @@ fun TyporaEditorScreen(
                                     text = { Text("打印 / 导出 PDF") },
                                     onClick = {
                                         showTopMoreMenu = false
-                                        ExportHelper.printNoteAsPdf(context, title, currentSerializedMarkdown())
+                                        val exportTitle = if (isExternalMode) {
+                                            ExternalMarkdownHelper.stripMarkdownExtension(activeExternalSession?.displayName ?: title)
+                                        } else {
+                                            title
+                                        }
+                                        ExportHelper.printNoteAsPdf(
+                                            context = context,
+                                            title = exportTitle,
+                                            markdownBody = currentSerializedMarkdown(),
+                                            includeTitleHeading = !isExternalMode
+                                        )
                                     }
                                 )
                                 DropdownMenuItem(
@@ -2697,19 +3066,31 @@ fun TyporaEditorScreen(
                                     leadingIcon = { Icon(MistIcons.Share, null, modifier = Modifier.size(20.dp)) },
                                     onClick = {
                                         showTopMoreMenu = false
-                                        onCommitSaveSnapshot(buildCurrentDraftSnapshot())
-                                        ExportHelper.shareNote(context, title, currentSerializedMarkdown())
+                                        val exportTitle = if (isExternalMode) {
+                                            ExternalMarkdownHelper.stripMarkdownExtension(activeExternalSession?.displayName ?: title)
+                                        } else {
+                                            onCommitSaveSnapshot(buildCurrentDraftSnapshot())
+                                            title
+                                        }
+                                        ExportHelper.shareNote(
+                                            context = context,
+                                            title = exportTitle,
+                                            markdownBody = currentSerializedMarkdown(),
+                                            includeTitleHeading = !isExternalMode
+                                        )
                                     }
                                 )
-                                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-                                DropdownMenuItem(
-                                    text = { Text("删除笔记", color = MaterialTheme.colorScheme.error) },
-                                    leadingIcon = { Icon(MistIcons.Delete, null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(20.dp)) },
-                                    onClick = {
-                                        showTopMoreMenu = false
-                                        showDeleteConfirm = true
-                                    }
-                                )
+                                if (!isExternalMode) {
+                                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                                    DropdownMenuItem(
+                                        text = { Text("删除笔记", color = MaterialTheme.colorScheme.error) },
+                                        leadingIcon = { Icon(MistIcons.Delete, null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(20.dp)) },
+                                        onClick = {
+                                            showTopMoreMenu = false
+                                            showDeleteConfirm = true
+                                        }
+                                    )
+                                }
                             }
                         }
 
@@ -2893,8 +3274,8 @@ fun TyporaEditorScreen(
                             selectedBlockCount = selCount,
                             selectedCharCount = selCharCount,
                             onSelectAll = {
-                                val minIdx = if (title.isNotBlank()) CrossBlockSelectionHelper.TITLE_INDEX else 0
-                                if (blocks.isNotEmpty() || title.isNotBlank()) {
+                                val minIdx = if (!isExternalMode && title.isNotBlank()) CrossBlockSelectionHelper.TITLE_INDEX else 0
+                                if (blocks.isNotEmpty() || (!isExternalMode && title.isNotBlank())) {
                                     val maxIdx = blocks.lastIndex.coerceAtLeast(minIdx)
                                     crossBlockSelection = CrossBlockSelection(selectedIndices = (minIdx..maxIdx).toSet())
                                 }
@@ -3609,7 +3990,7 @@ fun TyporaEditorScreen(
 
     if (showWordStatsDialog) {
         val rawMd = currentSerializedMarkdown()
-        val charCountNoSpace = rawMd.count { !it.isWhitespace() } + title.count { !it.isWhitespace() }
+        val charCountNoSpace = rawMd.count { !it.isWhitespace() } + (if (isExternalMode) 0 else title.count { !it.isWhitespace() })
         val mathBlockCount = blocks.count { it is EditorBlock.MathDisplay }
         val inlineMathCount = Regex("(?<!\\$)\\$([^$\\n]+)\\$(?!\\$)").findAll(rawMd).count()
         val readMinutes = ((liveWordCount / 320.0).coerceAtLeast(0.5)).let {
@@ -3732,6 +4113,86 @@ fun TyporaEditorScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showDeleteConfirm = false }) { Text("取消") }
+            }
+        )
+    }
+
+    if (showReadOnlyExternalSaveDialog) {
+        AlertDialog(
+            onDismissRequest = { showReadOnlyExternalSaveDialog = false },
+            title = { Text("当前文件为只读模式") },
+            text = {
+                Text(
+                    activeExternalSession?.readOnlyReason
+                        ?: "该来源文件不支持原位写回。您可以将修改另存为新的 .md 文件，或直接导入到 MistNote 书架。"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showReadOnlyExternalSaveDialog = false
+                    val suggested = activeExternalSession?.displayName?.ifBlank { "外部文档.md" } ?: "外部文档.md"
+                    saveAsExternalMdLauncher.launch(suggested)
+                }) {
+                    Text("另存为 .md", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        showReadOnlyExternalSaveDialog = false
+                        showExternalImportNotebookDialog = true
+                    }) {
+                        Text("导入到书架")
+                    }
+                    TextButton(onClick = {
+                        showReadOnlyExternalSaveDialog = false
+                        discardDraftAndExitToReadMode()
+                    }) {
+                        Text("放弃更改", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            }
+        )
+    }
+
+    if (showExternalImportNotebookDialog && isExternalMode) {
+        AlertDialog(
+            onDismissRequest = { showExternalImportNotebookDialog = false },
+            title = { Text("导入到哪个分册？") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    notebooks.forEach { nb ->
+                        Surface(
+                            onClick = {
+                                showExternalImportNotebookDialog = false
+                                val md = currentSerializedMarkdown()
+                                val fileName = activeExternalSession?.displayName ?: "$title.md"
+                                val (impTitle, impBody) = ExternalMarkdownHelper.prepareImportTitleAndBody(md, fileName)
+                                val created = onImportExternalToShelf?.invoke(impTitle, impBody, nb.id)
+                                if (created != null) {
+                                    showInsertToast("已导入到分册「${nb.name}」")
+                                } else {
+                                    showInsertToast("导入失败")
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(MistIcons.Book, null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(10.dp))
+                                Text(nb.name)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showExternalImportNotebookDialog = false }) { Text("取消") }
             }
         )
     }
