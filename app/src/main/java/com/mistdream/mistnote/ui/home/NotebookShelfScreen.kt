@@ -218,6 +218,8 @@ fun NotebookShelfScreen(
     var creatingNotebook by remember { mutableStateOf(false) }
     var pendingScrollNotebookId by remember { mutableStateOf<String?>(null) }
     var movingNoteTarget by remember { mutableStateOf<NoteMeta?>(null) }
+    var sharingNoteTarget by remember { mutableStateOf<NoteMeta?>(null) }
+    var pendingLocalExportNote by remember { mutableStateOf<NoteMeta?>(null) }
     var tagEditingNoteId by remember { mutableStateOf<String?>(null) }
     var toastEvent by remember { mutableStateOf<FloatingToastEvent?>(null) }
     var toastSeq by remember { mutableLongStateOf(0L) }
@@ -288,6 +290,48 @@ fun NotebookShelfScreen(
                         showShelfToast("已导入分册「${importedNb.name}」（含封面与 ${parsed.bundle.notes.size} 篇笔记）")
                     }
                 }
+            }
+        }
+    }
+
+    val shelfExportMdLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/markdown")
+    ) { uri ->
+        val note = pendingLocalExportNote
+        pendingLocalExportNote = null
+        if (uri != null && note != null) {
+            scope.launch {
+                val md = withContext(Dispatchers.IO) { repository.readNoteMarkdown(note) }
+                val ok = ExportHelper.writeMarkdownToUri(context, uri, note.title, md)
+                showShelfToast(if (ok) "已导出 .md 文件" else "导出 .md 失败")
+            }
+        }
+    }
+
+    val shelfExportZipLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        val note = pendingLocalExportNote
+        pendingLocalExportNote = null
+        if (uri != null && note != null) {
+            scope.launch {
+                val md = withContext(Dispatchers.IO) { repository.readNoteMarkdown(note) }
+                val ok = ExportHelper.writeMarkdownZipToUri(context, uri, note.title, md)
+                showShelfToast(if (ok) "已导出笔记压缩包" else "导出压缩包失败")
+            }
+        }
+    }
+
+    val shelfExportHtmlLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/html")
+    ) { uri ->
+        val note = pendingLocalExportNote
+        pendingLocalExportNote = null
+        if (uri != null && note != null) {
+            scope.launch {
+                val md = withContext(Dispatchers.IO) { repository.readNoteMarkdown(note) }
+                val ok = ExportHelper.writeHtmlToUri(context, uri, note.title, md)
+                showShelfToast(if (ok) "已导出 HTML 网页" else "导出 HTML 失败")
             }
         }
     }
@@ -1055,8 +1099,7 @@ fun NotebookShelfScreen(
                             }
                         },
                         onShare = {
-                            val md = repository.readNoteMarkdown(note)
-                            ExportHelper.shareNote(context, note.title, md)
+                            sharingNoteTarget = note
                         },
                         onDelete = { deletingNoteTarget = note },
                         modifier = Modifier
@@ -1420,6 +1463,140 @@ fun NotebookShelfScreen(
                 TextButton(onClick = { deletingNoteTarget = null }) { Text("取消") }
             }
         )
+    }
+
+    // Share / Export Format Picker Drawer (Markdown / HTML / PDF)
+    PhysicsBottomDrawer(
+        visible = sharingNoteTarget != null,
+        onDismissRequest = { sharingNoteTarget = null }
+    ) { requestClose ->
+        val target = sharingNoteTarget
+        if (target != null) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(MistIcons.Share, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("分享 / 导出笔记", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = target.title.ifBlank { "未命名笔记" },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                // Markdown (.md / .zip)
+                Surface(
+                    onClick = {
+                        requestClose()
+                        scope.launch {
+                            val md = withContext(Dispatchers.IO) { repository.readNoteMarkdown(target) }
+                            val res = ExportHelper.shareNoteAsync(context, target.title, md)
+                            if (res.isFailure) showShelfToast("分享 Markdown 失败：${res.exceptionOrNull()?.localizedMessage ?: "未知错误"}")
+                        }
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Markdown（.md / .zip）", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+                            Text("含本地图片时自动打包为压缩包", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        TextButton(onClick = {
+                            requestClose()
+                            scope.launch {
+                                val md = withContext(Dispatchers.IO) { repository.readNoteMarkdown(target) }
+                                val bundle = withContext(Dispatchers.IO) { ExportHelper.prepareBundleExport(target.title, md) }
+                                pendingLocalExportNote = target
+                                if (bundle.resources.isNotEmpty()) {
+                                    shelfExportZipLauncher.launch("${bundle.safeTitle}.zip")
+                                } else {
+                                    shelfExportMdLauncher.launch("${bundle.safeTitle}.md")
+                                }
+                            }
+                        }) {
+                            Text("另存")
+                        }
+                    }
+                }
+
+                // HTML (.html)
+                Surface(
+                    onClick = {
+                        requestClose()
+                        scope.launch {
+                            val md = withContext(Dispatchers.IO) { repository.readNoteMarkdown(target) }
+                            val res = ExportHelper.shareHtmlNote(context, target.title, md)
+                            if (res.isFailure) showShelfToast("分享 HTML 失败：${res.exceptionOrNull()?.localizedMessage ?: "未知错误"}")
+                        }
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("HTML 网页（.html）", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+                            Text("生成排版精美且内嵌图片的单文件网页", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        TextButton(onClick = {
+                            requestClose()
+                            val safeName = ExportHelper.sanitizeFileName(target.title)
+                            pendingLocalExportNote = target
+                            shelfExportHtmlLauncher.launch("$safeName.html")
+                        }) {
+                            Text("另存")
+                        }
+                    }
+                }
+
+                // PDF (.pdf via system PrintManager)
+                Surface(
+                    onClick = {
+                        requestClose()
+                        scope.launch {
+                            val md = withContext(Dispatchers.IO) { repository.readNoteMarkdown(target) }
+                            val res = ExportHelper.printNoteAsPdfAsync(context, target.title, md)
+                            if (res.isFailure) showShelfToast("导出 PDF 失败：${res.exceptionOrNull()?.localizedMessage ?: "未知错误"}")
+                        }
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("PDF 文档（.pdf）", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+                            Text("拉起系统 A4 打印预览并另存为 PDF", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+            }
+        }
     }
 
     // Move Note Dialog

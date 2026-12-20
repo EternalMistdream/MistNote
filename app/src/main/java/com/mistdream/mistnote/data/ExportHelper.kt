@@ -227,6 +227,78 @@ object ExportHelper {
         context.startActivity(Intent.createChooser(shareIntent, chooserTitle))
     }
 
+    suspend fun shareNoteAsync(
+        context: Context,
+        title: String,
+        markdownBody: String,
+        includeTitleHeading: Boolean = true
+    ): Result<Unit> = runCatching {
+        val (exportFile, mimeType, chooserTitle, safeTitle) = withContext(Dispatchers.IO) {
+            val bundle = prepareBundleExport(title, markdownBody, includeTitleHeading)
+            val shareDir = File(context.cacheDir, "share_exports").apply { mkdirs() }
+            if (bundle.resources.isNotEmpty()) {
+                val zipFile = File(shareDir, "${bundle.safeTitle}.zip")
+                zipFile.outputStream().use { out -> writeZipBundleToStream(out, bundle) }
+                listOf(zipFile, "application/zip", "分享笔记压缩包", bundle.safeTitle)
+            } else {
+                val mdFile = File(shareDir, "${bundle.safeTitle}.md")
+                mdFile.writeText(bundle.markdownContent, Charsets.UTF_8)
+                listOf(mdFile, "text/markdown", "分享 Markdown 笔记", bundle.safeTitle)
+            }
+        }
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            exportFile as File
+        )
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = mimeType as String
+            putExtra(Intent.EXTRA_SUBJECT, safeTitle as String)
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        withContext(Dispatchers.Main) {
+            context.startActivity(Intent.createChooser(shareIntent, chooserTitle as String))
+        }
+    }
+
+    suspend fun shareHtmlNote(
+        context: Context,
+        title: String,
+        markdownBody: String,
+        imageResolutionContext: ImageResolutionContext? = null,
+        includeTitleHeading: Boolean = true
+    ): Result<Unit> = runCatching {
+        val safeTitle = sanitizeFileName(title)
+        val htmlFile = withContext(Dispatchers.IO) {
+            val html = buildStyledHtml(
+                title = title,
+                markdownBody = markdownBody,
+                includeTitleHeading = includeTitleHeading,
+                context = context,
+                imageResolutionContext = imageResolutionContext
+            )
+            val shareDir = File(context.cacheDir, "share_exports").apply { mkdirs() }
+            File(shareDir, "$safeTitle.html").apply {
+                writeText(html, Charsets.UTF_8)
+            }
+        }
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            htmlFile
+        )
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/html"
+            putExtra(Intent.EXTRA_SUBJECT, safeTitle)
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        withContext(Dispatchers.Main) {
+            context.startActivity(Intent.createChooser(shareIntent, "分享 HTML 网页笔记"))
+        }
+    }
+
     fun shareMarkdownFile(context: Context, diskFile: File, title: String) {
         if (!diskFile.exists()) return
         val uri = FileProvider.getUriForFile(
@@ -393,6 +465,43 @@ object ExportHelper {
             }
         }
         webView.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
+    }
+
+    suspend fun printNoteAsPdfAsync(
+        context: Context,
+        title: String,
+        markdownBody: String,
+        imageResolutionContext: ImageResolutionContext? = null,
+        includeTitleHeading: Boolean = true
+    ): Result<Unit> = runCatching {
+        val html = withContext(Dispatchers.IO) {
+            buildStyledHtml(
+                title = title,
+                markdownBody = markdownBody,
+                includeTitleHeading = includeTitleHeading,
+                context = context,
+                imageResolutionContext = imageResolutionContext
+            )
+        }
+        withContext(Dispatchers.Main) {
+            val webView = WebView(context)
+            webView.settings.javaScriptEnabled = false
+            webView.webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView, url: String?) {
+                    val printManager = context.getSystemService(Context.PRINT_SERVICE) as? PrintManager ?: return
+                    val jobName = "MistNote_${title.ifBlank { "Note" }}"
+                    val adapter = view.createPrintDocumentAdapter(jobName)
+                    printManager.print(
+                        jobName,
+                        adapter,
+                        PrintAttributes.Builder()
+                            .setMediaSize(PrintAttributes.MediaSize.ISO_A4)
+                            .build()
+                    )
+                }
+            }
+            webView.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
+        }
     }
 
     fun buildStyledHtml(

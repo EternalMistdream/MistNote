@@ -2,6 +2,7 @@ package com.mistdream.mistnote
 
 import android.content.Intent
 import android.provider.DocumentsContract
+import com.mistdream.mistnote.data.ExportHelper
 import com.mistdream.mistnote.data.ExternalMarkdownHelper
 import com.mistdream.mistnote.data.MistNoteRepository
 import com.mistdream.mistnote.data.RelativeImageResolver
@@ -299,5 +300,23 @@ class MistNoteV113Test {
         } finally {
             tmpDir.deleteRecursively()
         }
+    }
+
+    // --- Task 5: ExportHelper HTML title toggle & MIME detection ---
+
+    @Test
+    fun exportHelper_respectsIncludeTitleHeadingAndDetectsImageMime() {
+        val withTitle = ExportHelper.buildStyledHtml("外部标题", "正文段落", includeTitleHeading = true)
+        assertTrue(withTitle.contains("<h1>外部标题</h1>"))
+
+        val withoutTitle = ExportHelper.buildStyledHtml("外部标题", "# 原文一级标题\n\n正文段落", includeTitleHeading = false)
+        assertFalse(withoutTitle.contains("<h1>外部标题</h1>"))
+        assertTrue(withoutTitle.contains("<h1>原文一级标题</h1>"))
+
+        assertEquals("image/png", ExportHelper.guessImageMimeType("a.PNG"))
+        assertEquals("image/webp", ExportHelper.guessImageMimeType("dir/photo.webp?v=1"))
+        assertEquals("image/svg+xml", ExportHelper.guessImageMimeType("icon.svg"))
+        assertEquals("image/gif", ExportHelper.guessImageMimeType("anim.gif"))
+        assertEquals("image/jpeg", ExportHelper.guessImageMimeType("pic.jpg"))
     }
 }
