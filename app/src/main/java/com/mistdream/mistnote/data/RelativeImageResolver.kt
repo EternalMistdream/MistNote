@@ -1,9 +1,18 @@
 package com.mistdream.mistnote.data
 
+import android.Manifest
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.provider.Settings
+import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -14,14 +23,114 @@ data class ImageResolutionContext(
     val mdFileDir: File? = null,
     val matchedTreeUri: Uri? = null,
     val mdRelDirInTree: String = "",
-    val allAuthorizedTreeUris: List<Uri> = emptyList()
+    val allAuthorizedTreeUris: List<Uri> = emptyList(),
+    val hasAllFilesAccess: Boolean = false,
+    val storageRootDir: File? = null
 )
 
 sealed interface ResolvedImageSource {
     data class LocalFile(val file: File) : ResolvedImageSource
     data class ContentUri(val uri: Uri) : ResolvedImageSource
-    data object NeedsTreePermission : ResolvedImageSource
+    data object NeedsStoragePermission : ResolvedImageSource
     data object NotFound : ResolvedImageSource
+}
+
+private data class LocalDirIndex(
+    val byRelPathLower: Map<String, File>,
+    val byFileNameLower: Map<String, List<Pair<String, File>>>
+)
+
+object LocalFileIndexCache {
+    private const val MAX_INDEXED_FILES = 8_000
+    private val SKIP_DIR_NAMES = setOf(".git", ".trash", ".obsidian")
+    private val PRIORITY_TOP_DIRS = listOf(
+        "Obsidian", "Documents", "Download", "Notes", "MistNote", "Pictures", "DCIM"
+    )
+    private val cache = ConcurrentHashMap<String, LocalDirIndex>()
+
+    fun invalidate(rootDir: File) {
+        cache.remove(rootDir.absolutePath)
+    }
+
+    fun invalidateAll() {
+        cache.clear()
+    }
+
+    private fun getOrBuild(rootDir: File): LocalDirIndex? {
+        val key = rootDir.absolutePath
+        cache[key]?.let { return it }
+        if (!rootDir.exists() || !rootDir.isDirectory) return null
+
+        val byRel = linkedMapOf<String, File>()
+        val byName = linkedMapOf<String, MutableList<Pair<String, File>>>()
+        var count = 0
+
+        fun walk(dir: File, prefix: String, isStorageRoot: Boolean) {
+            if (count >= MAX_INDEXED_FILES) return
+            val children = try {
+                dir.listFiles()
+            } catch (_: Exception) {
+                null
+            } ?: return
+
+            val ordered = if (isStorageRoot) {
+                children.sortedBy { child ->
+                    val idx = PRIORITY_TOP_DIRS.indexOfFirst { it.equals(child.name, ignoreCase = true) }
+                    if (idx >= 0) idx else PRIORITY_TOP_DIRS.size
+                }
+            } else {
+                children.toList()
+            }
+
+            for (child in ordered) {
+                if (count >= MAX_INDEXED_FILES) return
+                val name = child.name
+                if (child.isDirectory) {
+                    if (name.lowercase() in SKIP_DIR_NAMES) continue
+                    if (isStorageRoot) {
+                        if (name.equals("Android", ignoreCase = true) || name.startsWith(".")) continue
+                    }
+                    val nextPrefix = if (prefix.isEmpty()) name else "$prefix/$name"
+                    walk(child, nextPrefix, isStorageRoot = false)
+                } else {
+                    if (!RelativeImageResolver.isImageExtension(name)) continue
+                    val rel = if (prefix.isEmpty()) name else "$prefix/$name"
+                    byRel[rel.lowercase()] = child
+                    byName.getOrPut(name.lowercase()) { mutableListOf() }.add(rel to child)
+                    count++
+                }
+            }
+        }
+
+        val isRoot = rootDir.name == "0" && rootDir.parentFile?.name == "emulated"
+        walk(rootDir, "", isStorageRoot = isRoot)
+        val index = LocalDirIndex(byRelPathLower = byRel, byFileNameLower = byName)
+        cache[key] = index
+        return index
+    }
+
+    internal fun findByObsidianTarget(rootDir: File, decodedTarget: String): File? {
+        val index = getOrBuild(rootDir) ?: return null
+        val targetLower = decodedTarget.replace('\\', '/').trim('/').lowercase()
+        if (targetLower.isEmpty()) return null
+        index.byRelPathLower[targetLower]?.let { if (it.exists()) return it }
+
+        val fileNameLower = targetLower.substringAfterLast('/')
+        val candidates = index.byFileNameLower[fileNameLower].orEmpty().filter { it.second.exists() }
+        if (candidates.isEmpty()) return null
+        if (candidates.size == 1) return candidates.first().second
+
+        val suffixMatches = candidates.filter { (rel, _) ->
+            val r = rel.lowercase()
+            r == targetLower || r.endsWith("/$targetLower")
+        }
+        val pool = suffixMatches.ifEmpty { candidates }
+        return pool.minByOrNull { it.first.length }?.second
+    }
+
+    internal fun findInStorageRoot(storageRoot: File, decodedTarget: String): File? {
+        return findByObsidianTarget(storageRoot, decodedTarget)
+    }
 }
 
 private data class DocumentTreeIndex(
@@ -125,6 +234,240 @@ object RelativeImageResolver {
     private val WIKI_IMAGE_REGEX = Regex("""!\[\[([^\[\]\r\n]+)]]""")
     private val TITLE_SUFFIX_REGEX = Regex("""^(.+?)\s+(["'].*["'])$""")
     private val DIMENSION_ALIAS_REGEX = Regex("""^\d+(x\d+)?$""", RegexOption.IGNORE_CASE)
+    private val COMMON_ATTACHMENT_DIRS = listOf(
+        "attachments", "assets", "images", "media", "img", "附件", "图片"
+    )
+    private val FILE_PROVIDER_ROOT_PREFIXES = listOf(
+        "/external_files/",
+        "/external_storage_root/",
+        "/external_path/",
+        "/external/",
+        "/files_root/"
+    )
+
+    fun hasAllFilesAccess(context: Context): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    fun createAllFilesAccessIntent(context: Context): Intent {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val appIntent = Intent(
+                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:${context.packageName}")
+            )
+            return if (appIntent.resolveActivity(context.packageManager) != null) {
+                appIntent
+            } else {
+                Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+            }
+        }
+        return Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:${context.packageName}")
+        )
+    }
+
+    /**
+     * Pure JVM-testable inference of the real local filesystem path from common `file://`,
+     * SAF `com.android.externalstorage.documents`, and OEM `FileProvider` `content://` URIs.
+     */
+    fun inferExternalFilePathFromUriString(
+        uriString: String,
+        externalStorageRoot: String = "/storage/emulated/0"
+    ): String? {
+        val cleanRoot = externalStorageRoot.trimEnd('/')
+        val withoutFrag = uriString.substringBefore('#').substringBefore('?').trim()
+        if (withoutFrag.isEmpty()) return null
+
+        if (withoutFrag.startsWith("file://", ignoreCase = true)) {
+            val rawPath = withoutFrag.removePrefix("file://")
+                .replaceFirst(Regex("^file://", RegexOption.IGNORE_CASE), "")
+            val decoded = try {
+                URLDecoder.decode(rawPath.replace("+", "%2B"), "UTF-8")
+            } catch (_: Exception) {
+                rawPath
+            }
+            return decoded.takeIf { it.startsWith("/") }
+        }
+
+        val extVol = extractExternalStorageVolumeAndPath(withoutFrag)
+        if (extVol != null) {
+            val (vol, relPath) = extVol
+            if (relPath.isEmpty()) return null
+            return if (vol.equals("primary", ignoreCase = true)) {
+                "$cleanRoot/$relPath"
+            } else {
+                "/storage/$vol/$relPath"
+            }
+        }
+
+        if (!withoutFrag.startsWith("content://", ignoreCase = true)) return null
+        val afterScheme = withoutFrag.substringAfter("://")
+        val slashIdx = afterScheme.indexOf('/')
+        if (slashIdx < 0) return null
+        val rawPath = afterScheme.substring(slashIdx)
+        val decodedPath = try {
+            URLDecoder.decode(rawPath.replace("+", "%2B"), "UTF-8")
+        } catch (_: Exception) {
+            rawPath
+        }.replace('\\', '/')
+
+        val emulatedIdx = decodedPath.indexOf("/storage/emulated/")
+        if (emulatedIdx >= 0) {
+            return decodedPath.substring(emulatedIdx)
+        }
+        val sdcardIdx = decodedPath.indexOf("/sdcard/")
+        if (sdcardIdx >= 0) {
+            val rel = decodedPath.substring(sdcardIdx + "/sdcard/".length).trimStart('/')
+            return if (rel.isNotEmpty()) "$cleanRoot/$rel" else null
+        }
+        if (decodedPath.startsWith("/root/storage/", ignoreCase = true)) {
+            return decodedPath.removePrefix("/root")
+        }
+        for (prefix in FILE_PROVIDER_ROOT_PREFIXES) {
+            if (decodedPath.startsWith(prefix, ignoreCase = true)) {
+                val rel = decodedPath.substring(prefix.length).trimStart('/')
+                if (rel.isNotEmpty()) return "$cleanRoot/$rel"
+            }
+        }
+        return null
+    }
+
+    fun inferLocalFileFromUri(context: Context, uri: Uri): File? {
+        val extRoot = try {
+            Environment.getExternalStorageDirectory().absolutePath
+        } catch (_: Exception) {
+            "/storage/emulated/0"
+        }
+
+        inferExternalFilePathFromUriString(uri.toString(), extRoot)?.let { path ->
+            val candidate = File(path)
+            if (candidate.exists() && candidate.isFile) return candidate
+        }
+
+        if (!uri.scheme.equals("content", ignoreCase = true)) return null
+
+        // OEM FileProvider heuristic: strip 1 or 2 leading alias segments and check against external storage root
+        val decodedPath = uri.path?.replace('\\', '/')?.trim('/') ?: ""
+        if (decodedPath.isNotEmpty()) {
+            val segs = decodedPath.split('/').filter { it.isNotEmpty() }
+            for (dropCount in listOf(1, 2)) {
+                if (segs.size > dropCount) {
+                    val candidate = File(extRoot, segs.drop(dropCount).joinToString("/"))
+                    if (candidate.exists() && candidate.isFile) return candidate
+                }
+            }
+        }
+
+        // MediaStore DATA fallback
+        try {
+            context.contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.DATA), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(MediaStore.MediaColumns.DATA)
+                    val p = if (idx >= 0 && !c.isNull(idx)) c.getString(idx) else null
+                    if (!p.isNullOrBlank()) {
+                        val f = File(p)
+                        if (f.exists() && f.isFile) return f
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        // MediaStore RELATIVE_PATH + DISPLAY_NAME fallback
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val cols = arrayOf(MediaStore.MediaColumns.RELATIVE_PATH, OpenableColumns.DISPLAY_NAME)
+                context.contentResolver.query(uri, cols, null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        val relIdx = c.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                        val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val rel = if (relIdx >= 0 && !c.isNull(relIdx)) c.getString(relIdx) else null
+                        val name = if (nameIdx >= 0 && !c.isNull(nameIdx)) c.getString(nameIdx) else null
+                        if (!rel.isNullOrBlank() && !name.isNullOrBlank()) {
+                            val f = File(File(extRoot, rel), name)
+                            if (f.exists() && f.isFile) return f
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
+    /**
+     * Resolves a decoded relative or Obsidian WikiLink image target against native [File] storage.
+     * Works transparently inside `.nomedia` folders when All Files Access is granted.
+     */
+    fun resolveInLocalFileSystem(
+        decodedPath: String,
+        mdFileDir: File?,
+        storageRootDir: File?
+    ): File? {
+        val cleanRel = decodedPath.replace('\\', '/').removePrefix("./").trimStart('/')
+        if (cleanRel.isEmpty()) return null
+
+        if (mdFileDir != null && mdFileDir.exists() && mdFileDir.isDirectory) {
+            // 1. Direct relative path from the .md file's directory
+            val direct = try {
+                File(mdFileDir, decodedPath).canonicalFile
+            } catch (_: Exception) {
+                File(mdFileDir, decodedPath)
+            }
+            if (direct.exists() && direct.isFile) return direct
+
+            // 2. Detect Obsidian Vault root by walking up for `.obsidian/`
+            var cursor: File? = mdFileDir
+            var vaultRoot: File? = null
+            var depth = 0
+            val stopAt = storageRootDir?.canonicalPath
+            while (cursor != null && depth <= 8) {
+                val obsDir = File(cursor, ".obsidian")
+                if (obsDir.exists() && obsDir.isDirectory) {
+                    vaultRoot = cursor
+                    break
+                }
+                if (stopAt != null && cursor.canonicalPath == stopAt) break
+                cursor = cursor.parentFile
+                depth++
+            }
+            if (vaultRoot != null) {
+                val fromVault = File(vaultRoot, cleanRel)
+                if (fromVault.exists() && fromVault.isFile) return fromVault
+                LocalFileIndexCache.findByObsidianTarget(vaultRoot, cleanRel)?.let { return it }
+            }
+
+            // 3. Common attachment subdirectories in mdFileDir and its parent
+            val bases = listOfNotNull(mdFileDir, mdFileDir.parentFile)
+            val fileName = cleanRel.substringAfterLast('/')
+            for (base in bases) {
+                for (sub in COMMON_ATTACHMENT_DIRS) {
+                    val candidate1 = File(File(base, sub), cleanRel)
+                    if (candidate1.exists() && candidate1.isFile) return candidate1
+                    val candidate2 = File(File(base, sub), fileName)
+                    if (candidate2.exists() && candidate2.isFile) return candidate2
+                }
+            }
+
+            // 4. Recursive search inside mdFileDir
+            LocalFileIndexCache.findByObsidianTarget(mdFileDir, cleanRel)?.let { return it }
+        }
+
+        // 5. Fallback search across external storage root (for opaque OEM FileProvider URIs)
+        if (storageRootDir != null && storageRootDir.exists() && storageRootDir.isDirectory) {
+            LocalFileIndexCache.findInStorageRoot(storageRootDir, cleanRel)?.let { return it }
+        }
+
+        return null
+    }
 
     fun isImageExtension(rawPath: String): Boolean {
         val cleaned = unwrapAndDecodeImagePath(rawPath).substringBefore('#').substringBefore('?').trim()
@@ -304,10 +647,26 @@ object RelativeImageResolver {
     }
 
     fun buildContextForExternalUri(
+        context: Context,
         mdUri: Uri,
         authorizedTreeUriStrings: List<String>
     ): ImageResolutionContext {
-        val mdFileDir = if (mdUri.scheme.equals("file", ignoreCase = true)) {
+        val hasAccess = hasAllFilesAccess(context)
+        val storageRoot = if (hasAccess) {
+            try {
+                Environment.getExternalStorageDirectory()
+            } catch (_: Exception) {
+                null
+            }
+        } else {
+            null
+        }
+        val inferredFile = if (hasAccess || mdUri.scheme.equals("file", ignoreCase = true)) {
+            inferLocalFileFromUri(context, mdUri)
+        } else {
+            null
+        }
+        val mdFileDir = inferredFile?.parentFile ?: if (mdUri.scheme.equals("file", ignoreCase = true)) {
             mdUri.path?.let { File(it).parentFile }
         } else {
             null
@@ -340,7 +699,9 @@ object RelativeImageResolver {
             mdFileDir = mdFileDir,
             matchedTreeUri = bestMatchUri,
             mdRelDirInTree = bestRelDir,
-            allAuthorizedTreeUris = parsedTrees.map { it.second }
+            allAuthorizedTreeUris = parsedTrees.map { it.second },
+            hasAllFilesAccess = hasAccess,
+            storageRootDir = storageRoot
         )
     }
 
@@ -373,23 +734,14 @@ object RelativeImageResolver {
             return if (f.exists() && f.isFile) ResolvedImageSource.LocalFile(f) else ResolvedImageSource.NotFound
         }
 
-        // 3. Relative to local file:// .md parent directory
-        val localBase = resCtx.mdFileDir
-        if (localBase != null) {
-            val normRel = normalizeRelativePath("", decoded)
-            if (normRel != null) {
-                val direct = try {
-                    File(localBase, decoded).canonicalFile
-                } catch (_: Exception) {
-                    File(localBase, decoded)
-                }
-                if (direct.exists() && direct.isFile) {
-                    return ResolvedImageSource.LocalFile(direct)
-                }
+        // 3. Fast native File resolution (All Files Access or local file:// directory)
+        if (resCtx.hasAllFilesAccess || resCtx.mdFileDir != null) {
+            resolveInLocalFileSystem(decoded, resCtx.mdFileDir, resCtx.storageRootDir)?.let {
+                return ResolvedImageSource.LocalFile(it)
             }
         }
 
-        // 4. Relative to current .md directory inside matched SAF tree
+        // 4. Optional legacy SAF tree fallback
         val matchedTree = resCtx.matchedTreeUri
         if (matchedTree != null) {
             val relInTree = normalizeRelativePath(resCtx.mdRelDirInTree, decoded)
@@ -400,7 +752,6 @@ object RelativeImageResolver {
             }
         }
 
-        // 5. Relative to Vault root across matched tree first, then other authorized trees
         val orderedTrees = buildList {
             if (matchedTree != null) add(matchedTree)
             resCtx.allAuthorizedTreeUris.forEach { if (it != matchedTree) add(it) }
@@ -414,7 +765,6 @@ object RelativeImageResolver {
             }
         }
 
-        // 6. Obsidian shortest-path / unique filename fallback
         val cleanTarget = decoded.removePrefix("./").trimStart('/')
         for (tree in orderedTrees) {
             DocumentTreeIndexCache.findByObsidianTarget(context, tree, cleanTarget)?.let {
@@ -422,9 +772,9 @@ object RelativeImageResolver {
             }
         }
 
-        // 7. Distinguish NeedsTreePermission vs NotFound
-        return if (localBase == null && (matchedTree == null || orderedTrees.isEmpty())) {
-            ResolvedImageSource.NeedsTreePermission
+        // 5. Distinguish NeedsStoragePermission vs NotFound
+        return if (!resCtx.hasAllFilesAccess && matchedTree == null) {
+            ResolvedImageSource.NeedsStoragePermission
         } else {
             ResolvedImageSource.NotFound
         }
@@ -526,7 +876,7 @@ object RelativeImageResolver {
             if (isRemoteOrSpecialUri(rawTarget)) return null
             localizedByRaw[rawTarget]?.let { return it }
             val resolved = resolve(context, rawTarget, resCtx)
-            if (resolved is ResolvedImageSource.NeedsTreePermission || resolved is ResolvedImageSource.NotFound) {
+            if (resolved is ResolvedImageSource.NeedsStoragePermission || resolved is ResolvedImageSource.NotFound) {
                 return null
             }
             val (bytes, name) = readImageBytes(context, resolved) ?: return null

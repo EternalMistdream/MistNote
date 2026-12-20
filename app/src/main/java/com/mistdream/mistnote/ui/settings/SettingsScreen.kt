@@ -1,8 +1,10 @@
 package com.mistdream.mistnote.ui.settings
 
+import android.Manifest
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -51,6 +53,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -72,8 +75,12 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.mistdream.mistnote.data.AppThemeMode
 import com.mistdream.mistnote.data.DocumentTreeIndexCache
+import com.mistdream.mistnote.data.LocalFileIndexCache
 import com.mistdream.mistnote.data.NoteTag
 import com.mistdream.mistnote.data.RelativeImageResolver
 import com.mistdream.mistnote.data.ReleaseInfo
@@ -119,22 +126,46 @@ fun SettingsScreen(
 ) {
     BackHandler { onNavigateBack() }
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
-    val addImageTreeLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocumentTree()
-    ) { treeUri ->
-        if (treeUri != null) {
-            try {
-                context.contentResolver.takePersistableUriPermission(
-                    treeUri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            } catch (_: Exception) {
+    var hasAllFilesAccess by remember {
+        mutableStateOf(RelativeImageResolver.hasAllFilesAccess(context))
+    }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val now = RelativeImageResolver.hasAllFilesAccess(context)
+                if (now != hasAllFilesAccess) {
+                    hasAllFilesAccess = now
+                    LocalFileIndexCache.invalidateAll()
+                }
             }
-            DocumentTreeIndexCache.invalidate(treeUri)
-            onAddAuthorizedImageTreeUri(treeUri.toString())
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val allFilesAccessLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        hasAllFilesAccess = RelativeImageResolver.hasAllFilesAccess(context)
+        LocalFileIndexCache.invalidateAll()
+    }
+
+    val legacyReadStorageLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasAllFilesAccess = granted
+        LocalFileIndexCache.invalidateAll()
+    }
+
+    fun requestAllFilesAccess() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            allFilesAccessLauncher.launch(RelativeImageResolver.createAllFilesAccessIntent(context))
+        } else {
+            legacyReadStorageLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
     }
 
@@ -483,71 +514,107 @@ fun SettingsScreen(
                 }
             }
 
-            // 5.5 Local Image Directory Authorization Card
+            // 5.5 Local File & Image Access Permission Card
             item(key = "authorized_image_dirs") {
-                SettingsGroupCard(title = "本地图片目录授权", icon = MistIcons.ImageGallery) {
-                        Text(
-                            text = "打开外部 .md 文件或 Obsidian Vault 时，授权所在目录后即可读取相对路径与 ![[...]] 图片。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(Modifier.height(10.dp))
-                        if (authorizedImageTreeUris.isEmpty()) {
+                SettingsGroupCard(title = "本地文件与图片读取权限", icon = MistIcons.ImageGallery) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "暂未授权任何本地目录",
-                                style = MaterialTheme.typography.bodyMedium,
+                                text = "所有文件访问权限",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = "用于打开外部 .md 文件与 Obsidian 笔记时自动读取相对路径图片（含 .nomedia 目录），全局仅需授权一次。",
+                                style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                        } else {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                authorizedImageTreeUris.forEach { rawUri ->
-                                    Surface(
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                        modifier = Modifier.fillMaxWidth()
+                        }
+                        Surface(
+                            shape = CircleShape,
+                            color = if (hasAllFilesAccess) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHighest
+                            }
+                        ) {
+                            Text(
+                                text = if (hasAllFilesAccess) "已开启" else "未开启",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (hasAllFilesAccess) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    OutlinedButton(onClick = ::requestAllFilesAccess) {
+                        Text(if (hasAllFilesAccess) "管理权限" else "前往开启")
+                    }
+
+                    if (authorizedImageTreeUris.isNotEmpty()) {
+                        Spacer(Modifier.height(14.dp))
+                        HorizontalDivider()
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = "旧版已授权目录（兼容保留）",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            authorizedImageTreeUris.forEach { rawUri ->
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp)
                                     ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp)
-                                        ) {
-                                            Text(
-                                                text = RelativeImageResolver.formatTreeUriDisplayName(rawUri),
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                            IconButton(
-                                                onClick = {
-                                                    try {
-                                                        val parsed = Uri.parse(rawUri)
-                                                        DocumentTreeIndexCache.invalidate(parsed)
-                                                        context.contentResolver.releasePersistableUriPermission(
-                                                            parsed,
-                                                            Intent.FLAG_GRANT_READ_URI_PERMISSION
-                                                        )
-                                                    } catch (_: Exception) {
-                                                    }
-                                                    onRemoveAuthorizedImageTreeUri(rawUri)
+                                        Text(
+                                            text = RelativeImageResolver.formatTreeUriDisplayName(rawUri),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        IconButton(
+                                            onClick = {
+                                                try {
+                                                    val parsed = Uri.parse(rawUri)
+                                                    DocumentTreeIndexCache.invalidate(parsed)
+                                                    context.contentResolver.releasePersistableUriPermission(
+                                                        parsed,
+                                                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                                    )
+                                                } catch (_: Exception) {
                                                 }
-                                            ) {
-                                                Icon(
-                                                    imageVector = MistIcons.Delete,
-                                                    contentDescription = "移除授权目录",
-                                                    tint = MaterialTheme.colorScheme.error,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
+                                                onRemoveAuthorizedImageTreeUri(rawUri)
                                             }
+                                        ) {
+                                            Icon(
+                                                imageVector = MistIcons.Delete,
+                                                contentDescription = "移除旧授权目录",
+                                                tint = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.size(17.dp)
+                                            )
                                         }
                                     }
                                 }
                             }
                         }
-                        Spacer(Modifier.height(12.dp))
-                        OutlinedButton(onClick = { addImageTreeLauncher.launch(null) }) {
-                            Icon(MistIcons.Add, contentDescription = null, modifier = Modifier.size(17.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("添加授权目录")
-                        }
                     }
+                }
             }
 
             // 6. About & Version Update Checker Card

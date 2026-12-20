@@ -470,4 +470,89 @@ class MistNoteV113Test {
             tmpDir.deleteRecursively()
         }
     }
+
+    // --- All-Files Access URI inference & native File resolution ---
+
+    @Test
+    fun relativeImageResolver_infersPathsFromOemAndDocumentUris() {
+        assertEquals(
+            "/storage/emulated/0/Obsidian/Vault/demo.md",
+            RelativeImageResolver.inferExternalFilePathFromUriString(
+                "file:///storage/emulated/0/Obsidian/Vault/demo.md"
+            )
+        )
+        assertEquals(
+            "/storage/emulated/0/Obsidian/Vault/Notes/demo.md",
+            RelativeImageResolver.inferExternalFilePathFromUriString(
+                "content://com.android.externalstorage.documents/document/primary%3AObsidian%2FVault%2FNotes%2Fdemo.md"
+            )
+        )
+        assertEquals(
+            "/storage/emulated/0/Download/未命名.md",
+            RelativeImageResolver.inferExternalFilePathFromUriString(
+                "content://com.android.fileexplorer.myprovider/external_files/Download/%E6%9C%AA%E5%91%BD%E5%90%8D.md"
+            )
+        )
+        assertEquals(
+            "/storage/emulated/0/Docs/a.md",
+            RelativeImageResolver.inferExternalFilePathFromUriString(
+                "content://com.example.files/root/storage/emulated/0/Docs/a.md"
+            )
+        )
+        assertEquals(
+            "/storage/emulated/0/Notes/b.md",
+            RelativeImageResolver.inferExternalFilePathFromUriString(
+                "content://com.example.files/external_storage_root/Notes/b.md"
+            )
+        )
+        assertNull(
+            RelativeImageResolver.inferExternalFilePathFromUriString(
+                "content://com.tencent.mm.external.fileprovider/opaque/token123"
+            )
+        )
+    }
+
+    @Test
+    fun relativeImageResolver_resolvesLocalFilesInsideNoMediaObsidianVault() {
+        val vault = Files.createTempDirectory("mistnote_local_vault").toFile()
+        try {
+            File(vault, ".obsidian").mkdirs()
+            File(vault, ".nomedia").writeText("")
+            val notesDir = File(vault, "Notes/Sub").apply { mkdirs() }
+            val attachDir = File(vault, "attachments").apply { mkdirs() }
+            val pastedImg = File(attachDir, "Pasted image 20261220203534.png").apply {
+                writeBytes(byteArrayOf(1, 2, 3, 4))
+            }
+            val imagesDir = File(vault, "Notes/images").apply { mkdirs() }
+            val relImg = File(imagesDir, "fig.png").apply {
+                writeBytes(byteArrayOf(5, 6, 7, 8))
+            }
+
+            // Direct relative ../ path from Notes/Sub -> Notes/images/fig.png
+            val foundRel = RelativeImageResolver.resolveInLocalFileSystem(
+                decodedPath = "../images/fig.png",
+                mdFileDir = notesDir,
+                storageRootDir = vault
+            )
+            assertEquals(relImg.canonicalFile, foundRel?.canonicalFile)
+
+            // Obsidian WikiLink bare filename inside .nomedia vault
+            val foundWiki = RelativeImageResolver.resolveInLocalFileSystem(
+                decodedPath = "Pasted image 20261220203534.png",
+                mdFileDir = notesDir,
+                storageRootDir = vault
+            )
+            assertEquals(pastedImg.canonicalFile, foundWiki?.canonicalFile)
+
+            // Fallback storage-root search when mdFileDir is unknown (opaque FileProvider)
+            val foundOpaque = RelativeImageResolver.resolveInLocalFileSystem(
+                decodedPath = "Pasted image 20261220203534.png",
+                mdFileDir = null,
+                storageRootDir = vault
+            )
+            assertEquals(pastedImg.canonicalFile, foundOpaque?.canonicalFile)
+        } finally {
+            vault.deleteRecursively()
+        }
+    }
 }

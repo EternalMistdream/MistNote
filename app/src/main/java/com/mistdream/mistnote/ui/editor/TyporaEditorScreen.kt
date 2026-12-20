@@ -7,6 +7,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -92,6 +94,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
@@ -159,12 +162,16 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.mistdream.mistnote.data.DocumentTreeIndexCache
 import com.mistdream.mistnote.data.ExportHelper
 import com.mistdream.mistnote.data.ExternalMarkdownHelper
 import com.mistdream.mistnote.data.ExternalMarkdownSession
 import com.mistdream.mistnote.data.ExternalSaveResult
 import com.mistdream.mistnote.data.ImageResolutionContext
+import com.mistdream.mistnote.data.LocalFileIndexCache
 import com.mistdream.mistnote.data.RelativeImageResolver
 import com.mistdream.mistnote.data.ResolvedImageSource
 import com.mistdream.mistnote.data.MistNoteRepository
@@ -354,19 +361,29 @@ fun TyporaEditorScreen(
             activeExternalSession = externalSession
         }
     }
-    val imageResolutionContext = remember(activeExternalSession?.uri, authorizedImageTreeUris, imageReloadNonce) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var hasAllFilesAccess by remember {
+        mutableStateOf(RelativeImageResolver.hasAllFilesAccess(context))
+    }
+    val imageResolutionContext = remember(activeExternalSession?.uri, authorizedImageTreeUris, hasAllFilesAccess, imageReloadNonce) {
         val extUri = activeExternalSession?.uri
         if (extUri != null) {
-            RelativeImageResolver.buildContextForExternalUri(extUri, authorizedImageTreeUris)
+            RelativeImageResolver.buildContextForExternalUri(context, extUri, authorizedImageTreeUris)
         } else {
             ImageResolutionContext(
                 allAuthorizedTreeUris = authorizedImageTreeUris.mapNotNull {
                     try { Uri.parse(it) } catch (_: Exception) { null }
+                },
+                hasAllFilesAccess = hasAllFilesAccess,
+                storageRootDir = if (hasAllFilesAccess) {
+                    try { Environment.getExternalStorageDirectory() } catch (_: Exception) { null }
+                } else {
+                    null
                 }
             )
         }
     }
-    val context = LocalContext.current
     val hostView = LocalView.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
@@ -386,6 +403,24 @@ fun TyporaEditorScreen(
     var toastSeq by remember { mutableLongStateOf(0L) }
     fun showInsertToast(message: String) {
         topToastEvent = FloatingToastEvent(++toastSeq, message)
+    }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val nowGranted = RelativeImageResolver.hasAllFilesAccess(context)
+                if (nowGranted != hasAllFilesAccess) {
+                    hasAllFilesAccess = nowGranted
+                    LocalFileIndexCache.invalidateAll()
+                    imageReloadNonce++
+                    if (nowGranted) {
+                        showInsertToast("已开启本地文件访问权限")
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     // --- Core Read-Only vs Edit Mode State Machine ---
@@ -1177,21 +1212,34 @@ fun TyporaEditorScreen(
         }
     }
 
-    val authorizeImageTreeLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocumentTree()
-    ) { treeUri ->
-        if (treeUri != null) {
-            try {
-                context.contentResolver.takePersistableUriPermission(
-                    treeUri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            } catch (_: Exception) {
-            }
-            DocumentTreeIndexCache.invalidate(treeUri)
-            onAddAuthorizedImageTreeUri?.invoke(treeUri.toString())
+    val allFilesAccessLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        val granted = RelativeImageResolver.hasAllFilesAccess(context)
+        if (granted != hasAllFilesAccess) {
+            hasAllFilesAccess = granted
+            LocalFileIndexCache.invalidateAll()
             imageReloadNonce++
-            showInsertToast("已授权图片目录：${RelativeImageResolver.formatTreeUriDisplayName(treeUri.toString())}")
+        }
+        if (granted) {
+            showInsertToast("已开启本地文件访问权限")
+        }
+    }
+
+    val legacyReadStorageLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasAllFilesAccess = granted
+        LocalFileIndexCache.invalidateAll()
+        imageReloadNonce++
+        showInsertToast(if (granted) "已授予存储读取权限" else "未授予存储读取权限")
+    }
+
+    fun requestLocalImageAccess() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            allFilesAccessLauncher.launch(RelativeImageResolver.createAllFilesAccessIntent(context))
+        } else {
+            legacyReadStorageLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
     }
 
@@ -2085,43 +2133,6 @@ fun TyporaEditorScreen(
                                             )
                                         }
                                     }
-                                    val needsImageTreeGuide = extSession != null &&
-                                        imageResolutionContext.mdFileDir == null &&
-                                        imageResolutionContext.matchedTreeUri == null &&
-                                        blocks.any { blk ->
-                                            blk is EditorBlock.Image &&
-                                                !RelativeImageResolver.isRemoteOrSpecialUri(blk.uriOrPath) &&
-                                                !blk.uriOrPath.lowercase().startsWith("content://") &&
-                                                !blk.uriOrPath.lowercase().startsWith("file://") &&
-                                                !blk.uriOrPath.startsWith("/")
-                                        }
-                                    if (needsImageTreeGuide && onAddAuthorizedImageTreeUri != null) {
-                                        Surface(
-                                            onClick = { authorizeImageTreeLauncher.launch(null) },
-                                            shape = RoundedCornerShape(10.dp),
-                                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = MistIcons.ImageGallery,
-                                                    contentDescription = null,
-                                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                                Text(
-                                                    text = "检测到相对路径图片，点此授权图片所在目录",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    fontWeight = FontWeight.Medium,
-                                                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                                                )
-                                            }
-                                        }
-                                    }
                                 }
                             } else {
                             Column(modifier = Modifier.fillMaxWidth()) {
@@ -2480,11 +2491,7 @@ fun TyporaEditorScreen(
                                     callbacks = blockCallbacks,
                                     imageResolutionContext = imageResolutionContext,
                                     imageReloadNonce = imageReloadNonce,
-                                    onRequestAuthorizeImageDir = if (onAddAuthorizedImageTreeUri != null) {
-                                        { authorizeImageTreeLauncher.launch(null) }
-                                    } else {
-                                        null
-                                    }
+                                    onRequestAuthorizeImageDir = { requestLocalImageAccess() }
                                 )
                                 if (isEditMode && !isSourceMode && crossBlockSelection != null) {
                                     val minSelIdx = if (!isExternalMode && title.isNotBlank()) CrossBlockSelectionHelper.TITLE_INDEX else 0
@@ -2737,13 +2744,13 @@ fun TyporaEditorScreen(
                                         showExternalImportNotebookDialog = true
                                     }
                                 )
-                                if (onAddAuthorizedImageTreeUri != null) {
+                                if (!hasAllFilesAccess) {
                                     DropdownMenuItem(
-                                        text = { Text("授权图片所在目录…") },
+                                        text = { Text("开启本地图片读取权限") },
                                         leadingIcon = { Icon(MistIcons.ImageGallery, null, modifier = Modifier.size(20.dp)) },
                                         onClick = {
                                             showReadExternalMenu = false
-                                            authorizeImageTreeLauncher.launch(null)
+                                            requestLocalImageAccess()
                                         }
                                     )
                                 }
@@ -4079,11 +4086,7 @@ fun TyporaEditorScreen(
             path = path,
             imageResolutionContext = imageResolutionContext,
             imageReloadNonce = imageReloadNonce,
-            onRequestAuthorizeImageDir = if (onAddAuthorizedImageTreeUri != null) {
-                { authorizeImageTreeLauncher.launch(null) }
-            } else {
-                null
-            },
+            onRequestAuthorizeImageDir = { requestLocalImageAccess() },
             onDismiss = { previewImagePath = null }
         )
     }
@@ -5975,7 +5978,7 @@ private fun TableActionChip(label: String, isDanger: Boolean = false, onClick: (
 private sealed interface LocalImageLoadState {
     data object Loading : LocalImageLoadState
     data class Loaded(val bitmap: android.graphics.Bitmap) : LocalImageLoadState
-    data object NeedsTreePermission : LocalImageLoadState
+    data object NeedsStoragePermission : LocalImageLoadState
     data object NotFound : LocalImageLoadState
 }
 
@@ -6004,7 +6007,7 @@ private fun LocalMarkdownImage(
                     val bmp = RelativeImageResolver.decodeSampledBitmap(context, resolved, maxDimPx = 2048)
                     if (bmp != null) LocalImageLoadState.Loaded(bmp) else LocalImageLoadState.NotFound
                 }
-                ResolvedImageSource.NeedsTreePermission -> LocalImageLoadState.NeedsTreePermission
+                ResolvedImageSource.NeedsStoragePermission -> LocalImageLoadState.NeedsStoragePermission
                 ResolvedImageSource.NotFound -> LocalImageLoadState.NotFound
             }
         }
@@ -6053,34 +6056,49 @@ private fun LocalMarkdownImage(
                 Text(alt.ifBlank { "图片加载中…" }, style = MaterialTheme.typography.bodySmall)
             }
         }
-        LocalImageLoadState.NeedsTreePermission -> {
+        LocalImageLoadState.NeedsStoragePermission -> {
             Column(
                 modifier = modifier
-                    .heightIn(min = 120.dp)
+                    .heightIn(min = 128.dp)
                     .clip(imageShape)
-                    .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f), imageShape)
+                    .padding(horizontal = 20.dp, vertical = 18.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically)
             ) {
+                Icon(
+                    imageVector = MistIcons.ImageGallery,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(22.dp)
+                )
                 Text(
-                    text = "需授权图片所在目录以读取相对路径图片",
-                    style = MaterialTheme.typography.bodySmall,
+                    text = "需要文件访问权限以显示本地图片",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    textAlign = TextAlign.Center
+                )
+                Text(
+                    text = "仅需开启一次，之后打开本地笔记自动加载",
+                    style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center
                 )
                 if (onRequestAuthorizeImageDir != null) {
+                    Spacer(Modifier.height(2.dp))
                     Surface(
                         onClick = onRequestAuthorizeImageDir,
                         shape = CircleShape,
                         color = MaterialTheme.colorScheme.primary
                     ) {
                         Text(
-                            text = "授权图片目录",
+                            text = "前往开启",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 7.dp)
                         )
                     }
                 }
