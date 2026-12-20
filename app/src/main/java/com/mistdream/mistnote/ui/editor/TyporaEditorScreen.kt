@@ -171,6 +171,7 @@ import com.mistdream.mistnote.data.MistNoteRepository
 import com.mistdream.mistnote.data.NoteDocument
 import com.mistdream.mistnote.data.NoteMeta
 import com.mistdream.mistnote.data.NoteSnapshot
+import com.mistdream.mistnote.data.NoteSyncUiState
 import com.mistdream.mistnote.data.NoteTag
 import com.mistdream.mistnote.data.NoteViewMode
 import com.mistdream.mistnote.data.Notebook
@@ -427,8 +428,12 @@ fun TyporaEditorScreen(
     var liveSelectionLength by remember { mutableIntStateOf(0) }
 
     val syncStatesMap by syncManager.syncStates.collectAsState()
-    val noteSyncUi = remember(noteMeta, notebooks, webDavConfigs, syncStatesMap) {
-        syncManager.getDisplayStatusForNote(noteMeta, notebooks, webDavConfigs)
+    val noteSyncUi = remember(noteMeta, notebooks, webDavConfigs, syncStatesMap, isExternalMode) {
+        if (isExternalMode) {
+            NoteSyncUiState(SyncStatusKind.NONE)
+        } else {
+            syncManager.getDisplayStatusForNote(noteMeta, notebooks, webDavConfigs)
+        }
     }
 
     // Focus & Cursor Tracking (non-State holder for live TextFieldValue so typing/cursor moves
@@ -1235,7 +1240,8 @@ fun TyporaEditorScreen(
     val currentNotebook = notebooks.find { it.id == currentNotebookId } ?: notebooks.firstOrNull()
 
     // Sync external updates (from background pull, conflict merge, or history snapshot restore) when in Read-Only mode
-    LaunchedEffect(noteMeta.id, noteMeta.updatedAt, noteMeta.title, isEditMode) {
+    LaunchedEffect(noteMeta.id, noteMeta.updatedAt, noteMeta.title, isEditMode, isExternalMode) {
+        if (isExternalMode) return@LaunchedEffect
         if (!isEditMode) {
             val diskMd = withContext(Dispatchers.IO) { repository.readNoteMarkdown(noteMeta) }
             if (diskMd != currentSerializedMarkdown() || noteMeta.title != title || noteMeta.notebookId != currentNotebookId || noteMeta.tagIds != currentTagIds.toList()) {
