@@ -13,7 +13,13 @@ import com.mistdream.mistnote.data.webdav.HunkChoice
 import com.mistdream.mistnote.data.webdav.LocalSyncRepoStore
 import com.mistdream.mistnote.data.webdav.MarkdownDiff3Engine
 import com.mistdream.mistnote.data.webdav.MergeSegment
+import com.mistdream.mistnote.data.webdav.OkHttpWebDavTransport
 import com.mistdream.mistnote.data.webdav.RemoteListResult
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import com.mistdream.mistnote.data.webdav.RemoteRepoManifest
 import com.mistdream.mistnote.data.webdav.RemoteRepoNoteEntry
 import com.mistdream.mistnote.data.webdav.RemoteStatResult
@@ -48,8 +54,11 @@ class WebDavVcsSyncTest {
         val dirs = linkedSetOf<String>("", "MistNote")
         val files = linkedMapOf<String, RemoteFile>()
         var omitEtagOnPut: Boolean = false
+        var omitEtagOnStat: Boolean = false
+        var omitLastModifiedOnStat: Boolean = false
         var injectedError: Pair<Int, String>? = null
 
+        val putPaths = mutableListOf<String>()
         var statCount = 0
         var getCount = 0
         var putCount = 0
@@ -60,6 +69,7 @@ class WebDavVcsSyncTest {
         private var versionCounter = 1L
 
         fun resetCounters() {
+            putPaths.clear()
             statCount = 0
             getCount = 0
             putCount = 0
@@ -123,7 +133,11 @@ class WebDavVcsSyncTest {
             val clean = norm(relativePath)
             val f = files[clean]
             if (f != null) {
-                return RemoteStatResult.Found(f.etag, f.lastModified, f.bytes.size.toLong())
+                return RemoteStatResult.Found(
+                    etag = if (omitEtagOnStat) null else f.etag,
+                    lastModified = if (omitLastModifiedOnStat) null else f.lastModified,
+                    contentLength = f.bytes.size.toLong()
+                )
             }
             if (clean in dirs) {
                 return RemoteStatResult.Found(null, null, 0L)
@@ -138,6 +152,7 @@ class WebDavVcsSyncTest {
             contentType: String
         ): WebDavPutResult {
             putCount++
+            putPaths.add(norm(relativePath))
             injectedError?.let { (code, msg) -> return WebDavPutResult(false, code, null, msg) }
             val clean = norm(relativePath)
             ensureParentDirs(clean)
@@ -149,7 +164,7 @@ class WebDavVcsSyncTest {
                 code = 201,
                 etag = if (omitEtagOnPut) null else etag,
                 message = "OK",
-                lastModified = lm
+                lastModified = if (omitLastModifiedOnStat) null else lm
             )
         }
 
@@ -669,6 +684,108 @@ class WebDavVcsSyncTest {
             assertEquals(1, bundle.notes.size)
             assertTrue(bundle.notes.single().isPinned)
             assertEquals("重要", bundle.notes.single().tags.single().name)
+        }
+    }
+
+    @Test
+    fun okHttpTransport_statFallsBackToPropfindWhenHeadOmitsEtag() = runBlocking {
+        val seenMethods = mutableListOf<String>()
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                seenMethods.add(req.method)
+                when (req.method) {
+                    "HEAD" -> Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .header("Content-Length", "42")
+                        .body(ByteArray(0).toResponseBody(null))
+                        .build()
+                    "PROPFIND" -> {
+                        val xml = """<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/MistNote/nb/note/note.md</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:getetag>"abc123"</d:getetag>
+        <d:getlastmodified>Sun, 20 Dec 2026 10:00:00 GMT</d:getlastmodified>
+        <d:getcontentlength>42</d:getcontentlength>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>"""
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(207)
+                            .message("Multi-Status")
+                            .body(xml.toResponseBody("application/xml".toMediaType()))
+                            .build()
+                    }
+                    else -> error("Unexpected method ${req.method}")
+                }
+            }
+            .build()
+        val transport = OkHttpWebDavTransport(client)
+        val cfg = WebDavConfig(id = "c1", name = "test", serverUrl = "https://dav.example.com", username = "u", password = "p")
+        val stat = transport.stat(cfg, "MistNote/nb/note/note.md")
+        assertTrue("Expected Found but got $stat", stat is RemoteStatResult.Found)
+        val found = stat as RemoteStatResult.Found
+        assertEquals(listOf("HEAD", "PROPFIND"), seenMethods)
+        assertEquals("abc123", found.etag)
+        assertEquals("Sun, 20 Dec 2026 10:00:00 GMT", found.lastModified)
+        assertEquals(42L, found.contentLength)
+    }
+
+    @Test
+    fun sync_pullsEqualByteLengthTodoToggleWhenEtagAndLastModifiedMissing() = runBlocking {
+        assertEquals(1_200L, WebDavSyncManager.DEFAULT_DEBOUNCE_MS)
+        createHarness().use { h ->
+            val note = h.stateHolder.createImportedNoteWithNewUuid("待办测试", "- [ ] Task A", "nb_1").meta
+            h.transport.omitEtagOnPut = true
+            h.transport.omitEtagOnStat = true
+            h.transport.omitLastModifiedOnStat = true
+
+            val initial = h.manager.syncNoteInRepo(note.id, isManual = true)
+            assertTrue(initial.success)
+
+            val remotePath = h.stateHolder.uiState.value.notes.single { it.id == note.id }.lastSyncedRemotePath!!
+            val oldBytes = h.transport.files[remotePath]!!.bytes
+            val updatedText = oldBytes.toString(Charsets.UTF_8).replace("- [ ] Task A", "- [x] Task A")
+            val newBytes = updatedText.toByteArray(Charsets.UTF_8)
+            assertEquals(oldBytes.size, newBytes.size)
+            h.transport.files[remotePath]!!.bytes = newBytes
+
+            val pullRes = h.manager.syncNoteInRepo(note.id, isManual = true)
+            assertTrue(pullRes.success)
+            assertTrue(pullRes.pulledFromCloud)
+
+            val latestMeta = h.stateHolder.uiState.value.notes.single { it.id == note.id }
+            assertEquals("- [x] Task A", h.repo.readNoteMarkdown(latestMeta).trim())
+        }
+    }
+
+    @Test
+    fun sync_skipsSnapshotAndOverwriteWhenRemoteContentMatchesBaseWithoutValidators() = runBlocking {
+        createHarness().use { h ->
+            val note = h.stateHolder.createImportedNoteWithNewUuid("无变化测试", "- [ ] Task B", "nb_1").meta
+            h.transport.omitEtagOnPut = true
+            h.transport.omitEtagOnStat = true
+            h.transport.omitLastModifiedOnStat = true
+
+            assertTrue(h.manager.syncNoteInRepo(note.id, isManual = true).success)
+            h.transport.resetCounters()
+
+            val second = h.manager.syncNoteInRepo(note.id, isManual = true)
+            assertTrue(second.success)
+            assertTrue(second.skippedUnchanged)
+            assertFalse(second.pulledFromCloud)
+            assertTrue("Expected no markdown PUT, got ${h.transport.putPaths}", h.transport.putPaths.none { it.endsWith(".md") })
+            assertEquals(0, h.localStore.listHistorySnapshots("nb_1", note.id).size)
         }
     }
 }

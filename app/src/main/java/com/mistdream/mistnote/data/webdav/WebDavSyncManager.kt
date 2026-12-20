@@ -76,7 +76,7 @@ class WebDavSyncManager(
         const val ROOT_DIR = "MistNote"
         const val MANIFEST_FILE_NAME = ".mistnote-repo.json"
         const val COVER_DIR_NAME = ".mistnote-cover"
-        const val DEFAULT_DEBOUNCE_MS = 3_500L
+        const val DEFAULT_DEBOUNCE_MS = 1_200L
 
         private val LINK_REGEX = Regex("""(!?)\[([^]]*)]\(([^)\r\n]+)\)""")
         private val TITLE_SUFFIX_REGEX = Regex("""^(.+?)\s+(["'].*["'])$""")
@@ -796,6 +796,76 @@ class WebDavSyncManager(
             return NoteSyncResult(false, message = msg)
         }
         val remotePortableMd = MarkdownDiff3Engine.normalizeLineEndings(remoteBytes.toString(Charsets.UTF_8))
+        val remotePortableHash = computeSha256Hex(remotePortableMd)
+        val remoteContentActuallyUnchanged = when {
+            basePortable != null -> MarkdownDiff3Engine.normalizeLineEndings(basePortable) == remotePortableMd
+            !note.lastSyncedHash.isNullOrBlank() -> note.lastSyncedHash == remotePortableHash
+            else -> false
+        }
+        if (remoteContentActuallyUnchanged) {
+            if (!localChanged) {
+                var healedMedia = false
+                if (isManual && prepared.referencedMediaRelPaths.isNotEmpty()) {
+                    healedMedia = repairMissingRemoteMediaIfAny(
+                        config = config,
+                        notebookId = notebook.id,
+                        noteId = note.id,
+                        targetNoteDir = targetNoteDir,
+                        payload = prepared
+                    )
+                }
+
+                if (movedRemotely ||
+                    healedMedia ||
+                    note.remoteFolderName != desiredFolderName ||
+                    note.cloudMissingOnLastSync ||
+                    remoteFound.etag != note.lastSyncedEtag ||
+                    remoteFound.lastModified != note.lastSyncedLastModified ||
+                    (remoteFound.contentLength != null && remoteFound.contentLength != note.lastSyncedContentLength)
+                ) {
+                    stateHolder.updateNoteSyncMetadata(
+                        noteId = note.id,
+                        configId = config.id,
+                        contentHash = prepared.contentSha256,
+                        etag = remoteFound.etag ?: note.lastSyncedEtag,
+                        remotePath = targetRemotePath,
+                        syncedAt = System.currentTimeMillis(),
+                        cloudMissing = false,
+                        remoteFolderName = desiredFolderName,
+                        lastModified = remoteFound.lastModified ?: note.lastSyncedLastModified,
+                        contentLength = remoteFound.contentLength ?: note.lastSyncedContentLength,
+                        hasConflict = false
+                    )
+                }
+
+                val msg = when {
+                    healedMedia -> "已自动补传云端缺失的图片附件"
+                    movedRemotely -> "已迁移云端笔记目录"
+                    else -> "内容无变化，已同步"
+                }
+                setNoteState(note.id, SyncStatusKind.SYNCED, msg)
+                return NoteSyncResult(
+                    success = true,
+                    skippedUnchanged = !movedRemotely && !healedMedia,
+                    movedRemotely = movedRemotely,
+                    skippedOversizeAttachments = prepared.skippedOversizeCount,
+                    message = msg
+                )
+            } else {
+                val uploadRes = uploadPayloadToCloud(
+                    config = config,
+                    notebookId = notebook.id,
+                    noteId = note.id,
+                    remoteNbDir = remoteNbDir,
+                    targetNoteDir = targetNoteDir,
+                    targetRemotePath = targetRemotePath,
+                    desiredFolderName = desiredFolderName,
+                    payload = prepared,
+                    verifyMediaOnCloud = isManual || forceReuploadIfMissing
+                )
+                return uploadRes.copy(movedRemotely = movedRemotely)
+            }
+        }
 
         // S3: Local unchanged AND Cloud changed -> Pull remote directly (snapshot local first)
         if (!localChanged) {
@@ -1803,16 +1873,18 @@ class WebDavSyncManager(
         if (!note.lastSyncedEtag.isNullOrBlank() && !stat.etag.isNullOrBlank()) {
             return note.lastSyncedEtag != stat.etag
         }
-        if (!note.lastSyncedLastModified.isNullOrBlank() && !stat.lastModified.isNullOrBlank()) {
-            if (note.lastSyncedLastModified != stat.lastModified) return true
-        }
-        if (note.lastSyncedContentLength != null && stat.contentLength != null) {
-            if (note.lastSyncedContentLength != stat.contentLength) return true
-        }
         if (note.lastSyncedEtag.isNullOrBlank() && !stat.etag.isNullOrBlank()) {
             return true
         }
-        return false
+        if (!note.lastSyncedLastModified.isNullOrBlank() && !stat.lastModified.isNullOrBlank()) {
+            if (note.lastSyncedLastModified != stat.lastModified) return true
+            if (note.lastSyncedContentLength != null && stat.contentLength != null && note.lastSyncedContentLength != stat.contentLength) {
+                return true
+            }
+            return false
+        }
+        // Neither comparable ETag nor Last-Modified is available: conservatively download and compare real content
+        return true
     }
 
     private fun computeLocalCoverMeta(notebook: Notebook): Pair<String?, String?> {

@@ -311,6 +311,11 @@ class OkHttpWebDavTransport(
         withContext(Dispatchers.IO) {
             val url = buildUrl(config.serverUrl, relativePath, asDirectory = false)
             try {
+                var headSucceeded = false
+                var headEtag: String? = null
+                var headLastMod: String? = null
+                var headLen: Long? = null
+
                 val headReq = Request.Builder()
                     .url(url)
                     .header("Authorization", authHeader(config))
@@ -320,10 +325,13 @@ class OkHttpWebDavTransport(
                     val code = resp.code
                     when {
                         code in 200..299 -> {
-                            val etag = resp.header("ETag")?.trim()?.trim('"')?.takeIf { it.isNotEmpty() }
-                            val lastMod = resp.header("Last-Modified")?.trim()?.takeIf { it.isNotEmpty() }
-                            val len = resp.header("Content-Length")?.trim()?.toLongOrNull()
-                            return@withContext RemoteStatResult.Found(etag, lastMod, len)
+                            headEtag = resp.header("ETag")?.trim()?.trim('"')?.takeIf { it.isNotEmpty() }
+                            headLastMod = resp.header("Last-Modified")?.trim()?.takeIf { it.isNotEmpty() }
+                            headLen = resp.header("Content-Length")?.trim()?.toLongOrNull()
+                            if (headEtag != null) {
+                                return@withContext RemoteStatResult.Found(headEtag, headLastMod, headLen)
+                            }
+                            headSucceeded = true
                         }
                         code == 404 -> return@withContext RemoteStatResult.NotFound
                         code == 401 || code == 403 -> return@withContext RemoteStatResult.Error(code, "认证失败 ($code)")
@@ -331,28 +339,37 @@ class OkHttpWebDavTransport(
                     }
                 }
 
-                // Fallback when server rejects HEAD with 405
+                // Fallback when server rejects HEAD with 405 or returns 2xx without ETag
                 val propReq = Request.Builder()
                     .url(url)
                     .header("Authorization", authHeader(config))
                     .header("Depth", "0")
                     .method("PROPFIND", PROPFIND_BODY.toRequestBody(XML_MEDIA_TYPE))
                     .build()
-                client.newCall(propReq).execute().use { pResp ->
-                    val pCode = pResp.code
-                    when {
-                        pCode == 404 -> RemoteStatResult.NotFound
-                        pCode == 401 || pCode == 403 -> RemoteStatResult.Error(pCode, "认证失败 ($pCode)")
-                        pCode in 200..299 || pCode == 207 -> {
-                            val bytes = pResp.body?.bytes() ?: ByteArray(0)
-                            val parsed = parsePropfindSelfProps(bytes)
-                            RemoteStatResult.Found(
-                                etag = parsed.first ?: pResp.header("ETag")?.trim()?.trim('"')?.takeIf { it.isNotEmpty() },
-                                lastModified = parsed.second ?: pResp.header("Last-Modified")?.trim()?.takeIf { it.isNotEmpty() },
-                                contentLength = parsed.third ?: pResp.header("Content-Length")?.trim()?.toLongOrNull()
-                            )
+                try {
+                    client.newCall(propReq).execute().use { pResp ->
+                        val pCode = pResp.code
+                        when {
+                            pCode in 200..299 || pCode == 207 -> {
+                                val bytes = pResp.body?.bytes() ?: ByteArray(0)
+                                val parsed = parsePropfindSelfProps(bytes)
+                                RemoteStatResult.Found(
+                                    etag = parsed.first ?: pResp.header("ETag")?.trim()?.trim('"')?.takeIf { it.isNotEmpty() } ?: headEtag,
+                                    lastModified = parsed.second ?: pResp.header("Last-Modified")?.trim()?.takeIf { it.isNotEmpty() } ?: headLastMod,
+                                    contentLength = parsed.third ?: pResp.header("Content-Length")?.trim()?.toLongOrNull() ?: headLen
+                                )
+                            }
+                            headSucceeded -> RemoteStatResult.Found(headEtag, headLastMod, headLen)
+                            pCode == 404 -> RemoteStatResult.NotFound
+                            pCode == 401 || pCode == 403 -> RemoteStatResult.Error(pCode, "认证失败 ($pCode)")
+                            else -> RemoteStatResult.Error(pCode, "探测云端失败 (HTTP $pCode)")
                         }
-                        else -> RemoteStatResult.Error(pCode, "探测云端失败 (HTTP $pCode)")
+                    }
+                } catch (e: Exception) {
+                    if (headSucceeded) {
+                        RemoteStatResult.Found(headEtag, headLastMod, headLen)
+                    } else {
+                        throw e
                     }
                 }
             } catch (e: Exception) {
