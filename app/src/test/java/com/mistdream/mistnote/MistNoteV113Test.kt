@@ -2,15 +2,22 @@ package com.mistdream.mistnote
 
 import android.content.Intent
 import android.provider.DocumentsContract
+import com.mistdream.mistnote.data.CoverPattern
 import com.mistdream.mistnote.data.ExportHelper
 import com.mistdream.mistnote.data.ExternalMarkdownHelper
 import com.mistdream.mistnote.data.MistNoteRepository
+import com.mistdream.mistnote.data.NoteMeta
+import com.mistdream.mistnote.data.NoteTag
+import com.mistdream.mistnote.data.Notebook
 import com.mistdream.mistnote.data.RelativeImageResolver
 import com.mistdream.mistnote.data.WebDavConfig
 import com.mistdream.mistnote.data.WorkspaceStateHolder
 import com.mistdream.mistnote.data.webdav.LocalSyncRepoStore
 import com.mistdream.mistnote.data.webdav.RemoteListResult
+import com.mistdream.mistnote.data.webdav.RemoteRepoManifest
+import com.mistdream.mistnote.data.webdav.RemoteRepoNoteEntry
 import com.mistdream.mistnote.data.webdav.RemoteStatResult
+import com.mistdream.mistnote.data.webdav.RemoteTagSnapshot
 import com.mistdream.mistnote.data.webdav.WebDavOpResult
 import com.mistdream.mistnote.data.webdav.WebDavPutResult
 import com.mistdream.mistnote.data.webdav.WebDavSyncManager
@@ -21,7 +28,13 @@ import com.mistdream.mistnote.markdown.EditorBlock
 import com.mistdream.mistnote.markdown.MarkdownCodec
 import com.mistdream.mistnote.markdown.VisibleListItemBounds
 import kotlinx.coroutines.runBlocking
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.file.Files
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -318,5 +331,143 @@ class MistNoteV113Test {
         assertEquals("image/svg+xml", ExportHelper.guessImageMimeType("icon.svg"))
         assertEquals("image/gif", ExportHelper.guessImageMimeType("anim.gif"))
         assertEquals("image/jpeg", ExportHelper.guessImageMimeType("pic.jpg"))
+    }
+
+    // --- Task 6: Flattened notebook ZIP export & backward-compatible import ---
+
+    private fun readZipEntries(bytes: ByteArray): Map<String, ByteArray> {
+        val result = linkedMapOf<String, ByteArray>()
+        ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                if (!entry.isDirectory) result[entry.name] = zis.readBytes()
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+        return result
+    }
+
+    @Test
+    fun notebookZipExport_pureTextNotebookHasFlatRootAndNoMediaDir() {
+        val nb = Notebook(id = "nb_txt", name = "纯文本分册")
+        val notes = listOf(
+            NoteMeta(id = "1111aaaa", notebookId = "nb_txt", title = "笔记一") to "内容一",
+            NoteMeta(id = "2222bbbb", notebookId = "nb_txt", title = "笔记二") to "内容二"
+        )
+        val baos = ByteArrayOutputStream()
+        ExportHelper.writeNotebookZipBundleToStream(baos, nb, notes, emptyList())
+        val entries = readZipEntries(baos.toByteArray())
+
+        assertEquals(setOf("笔记一.md", "笔记二.md", ".mistnote-repo.json"), entries.keys)
+        assertTrue(entries.keys.none { it.contains('/') })
+        assertTrue(entries.keys.none { it.startsWith("media/") })
+        val manifest = RemoteRepoManifest.fromJson(entries[".mistnote-repo.json"]!!.toString(Charsets.UTF_8))!!
+        assertEquals(2, manifest.notes.size)
+        assertTrue(manifest.notes.all { it.remoteFolderName.isEmpty() })
+    }
+
+    @Test
+    fun notebookZipExport_flattensDeduplicatesSharedMediaAndHandlesDuplicateTitles() {
+        val tmpDir = Files.createTempDirectory("mistnote_flat_zip").toFile()
+        try {
+            val sharedImg = File(tmpDir, "shared.png").apply { writeBytes(byteArrayOf(10, 20, 30, 40)) }
+            val coverImg = File(tmpDir, "cover.jpg").apply { writeBytes(byteArrayOf(50, 60, 70, 80)) }
+            val tag = NoteTag(id = "t1", name = "核心", colorArgb = 0xFF1565C0L)
+            val nb = Notebook(
+                id = "nb_img",
+                name = "图文分册",
+                subtitle = "平铺导出测试",
+                themeColor = 0xFF2B6B51L,
+                coverPattern = CoverPattern.DOT_MATRIX,
+                coverImageUri = coverImg.absolutePath
+            )
+            val notes = listOf(
+                NoteMeta(id = "aaaa1111", notebookId = "nb_img", title = "同名", tagIds = listOf("t1"), isPinned = true) to
+                    "![图](${sharedImg.absolutePath})",
+                NoteMeta(id = "bbbb2222", notebookId = "nb_img", title = "同名") to
+                    "![同一张图](${sharedImg.absolutePath})"
+            )
+            val baos = ByteArrayOutputStream()
+            ExportHelper.writeNotebookZipBundleToStream(baos, nb, notes, listOf(tag))
+            val zipBytes = baos.toByteArray()
+            val entries = readZipEntries(zipBytes)
+
+            assertTrue("同名.md" in entries.keys)
+            assertTrue("同名_bbbb.md" in entries.keys)
+            val mediaKeys = entries.keys.filter { it.startsWith("media/") }
+            assertEquals("Shared image must be deduplicated to 1 entry", 1, mediaKeys.size)
+            assertTrue(entries.keys.any { it.startsWith(".mistnote-cover/") })
+
+            // Round-trip import of new flat ZIP
+            val repo = MistNoteRepository(File(tmpDir, "import_flat"), enablePersistence = false)
+            val parsed = repo.parseZipStreamAsNotebookOrNote(ByteArrayInputStream(zipBytes), "fallback")
+            assertTrue(parsed is MistNoteRepository.ParsedImportResult.NotebookBundle)
+            val bundle = (parsed as MistNoteRepository.ParsedImportResult.NotebookBundle).bundle
+            assertEquals("图文分册", bundle.name)
+            assertEquals("平铺导出测试", bundle.subtitle)
+            assertEquals(CoverPattern.DOT_MATRIX, bundle.coverPattern)
+            assertTrue(File(bundle.coverImageUri!!).exists())
+            assertEquals(2, bundle.notes.size)
+            assertTrue(bundle.notes[0].isPinned)
+            assertEquals("核心", bundle.notes[0].tags.single().name)
+            assertFalse(bundle.notes[0].bodyMarkdown.contains("(media/"))
+            assertFalse(bundle.notes[1].bodyMarkdown.contains("(media/"))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun notebookZipImport_remainsBackwardCompatibleWithLegacyNestedFolders() {
+        val tmpDir = Files.createTempDirectory("mistnote_legacy_zip").toFile()
+        try {
+            val baos = ByteArrayOutputStream()
+            val manifest = RemoteRepoManifest(
+                schemaVersion = 1,
+                notebookId = "legacy_nb",
+                notebookName = "旧版分册",
+                remoteRepoDirName = "旧版分册",
+                notes = listOf(
+                    RemoteRepoNoteEntry(
+                        noteId = "legacy_n1",
+                        remoteFolderName = "旧笔记",
+                        mdFileName = "旧笔记.md",
+                        title = "旧笔记",
+                        tags = listOf(RemoteTagSnapshot("历史", 0xFF6A1B9AL)),
+                        isPinned = true
+                    )
+                )
+            )
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry(".mistnote-repo.json"))
+                zos.write(manifest.toJson().toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+
+                zos.putNextEntry(ZipEntry("旧笔记/旧笔记.md"))
+                zos.write("# 旧笔记\n\n![老图](media/old.png)".toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+
+                zos.putNextEntry(ZipEntry("旧笔记/media/old.png"))
+                zos.write(byteArrayOf(9, 8, 7, 6))
+                zos.closeEntry()
+            }
+
+            val repo = MistNoteRepository(tmpDir, enablePersistence = false)
+            val parsed = repo.parseZipStreamAsNotebookOrNote(ByteArrayInputStream(baos.toByteArray()), "fallback")
+            assertTrue(parsed is MistNoteRepository.ParsedImportResult.NotebookBundle)
+            val bundle = (parsed as MistNoteRepository.ParsedImportResult.NotebookBundle).bundle
+            assertEquals("旧版分册", bundle.name)
+            assertEquals(1, bundle.notes.size)
+            val n = bundle.notes.single()
+            assertEquals("旧笔记", n.title)
+            assertTrue(n.isPinned)
+            assertEquals("历史", n.tags.single().name)
+            assertFalse(n.bodyMarkdown.contains("(media/old.png)"))
+            val localImgPath = n.bodyMarkdown.substringAfter("![老图](").substringBefore(")")
+            assertTrue(File(localImgPath).exists())
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 }

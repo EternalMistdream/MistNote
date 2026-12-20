@@ -391,9 +391,11 @@ data class RemoteRepoManifest(
             val noteObjs = with(VcsJson) { root.objList("notes") }
             val entries = noteObjs.mapNotNull { nObj ->
                 val noteId = with(VcsJson) { nObj.str("noteId") }?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                val folderName = with(VcsJson) { nObj.str("remoteFolderName") }?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                val mdFileName = with(VcsJson) { nObj.str("mdFileName") }?.takeIf { it.isNotBlank() } ?: "$folderName.md"
-                val title = with(VcsJson) { nObj.str("title") } ?: folderName
+                val folderName = with(VcsJson) { nObj.str("remoteFolderName") }?.trim().orEmpty()
+                val mdFileName = with(VcsJson) { nObj.str("mdFileName") }?.takeIf { it.isNotBlank() }
+                    ?: if (folderName.isNotBlank()) "$folderName.md" else return@mapNotNull null
+                val title = with(VcsJson) { nObj.str("title") }?.takeIf { it.isNotBlank() }
+                    ?: folderName.ifBlank { mdFileName.removeSuffix(".md").removeSuffix(".markdown") }
                 val tagObjs = with(VcsJson) { nObj.objList("tags") }
                 val tags = tagObjs.mapNotNull { tObj ->
                     val tName = with(VcsJson) { tObj.str("name") }?.takeIf { it.isNotBlank() } ?: return@mapNotNull null

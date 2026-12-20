@@ -322,7 +322,7 @@ object ExportHelper {
         globalTags: List<NoteTag>
     ) {
         val tagMap = globalTags.associateBy { it.id }
-        val usedFolderNames = hashSetOf<String>()
+        val usedMdNamesLower = hashSetOf<String>()
         val manifestNotes = mutableListOf<RemoteRepoNoteEntry>()
 
         ZipOutputStream(BufferedOutputStream(outputStream)).use { zos ->
@@ -345,25 +345,29 @@ object ExportHelper {
             val writtenMediaPaths = hashSetOf<String>()
             for ((note, body) in notesWithBodies) {
                 val safeTitle = sanitizeFileName(note.title.ifBlank { "未命名笔记" })
-                val folderName = if (safeTitle !in usedFolderNames) {
-                    safeTitle
-                } else {
-                    "${safeTitle}_${note.id.take(4)}"
+                val shortId = note.id.take(4).ifBlank { "0000" }
+                var mdFileName = "$safeTitle.md"
+                if (mdFileName.lowercase() in usedMdNamesLower) {
+                    mdFileName = "${safeTitle}_$shortId.md"
                 }
-                usedFolderNames.add(folderName)
-                val mdFileName = "$safeTitle.md"
+                var seq = 2
+                while (mdFileName.lowercase() in usedMdNamesLower) {
+                    mdFileName = "${safeTitle}_${shortId}_$seq.md"
+                    seq++
+                }
+                usedMdNamesLower.add(mdFileName.lowercase())
 
                 val prepared = WebDavSyncManager.prepareNotePayload(
                     title = note.title,
                     bodyMarkdown = body,
                     maxAttachmentSizeMb = 0
                 )
-                zos.putNextEntry(ZipEntry("$folderName/$mdFileName"))
+                zos.putNextEntry(ZipEntry(mdFileName))
                 zos.write(prepared.fullMarkdown.toByteArray(Charsets.UTF_8))
                 zos.closeEntry()
 
                 for (att in prepared.attachmentsToUpload) {
-                    val entryPath = "$folderName/${att.relativeMediaPath}"
+                    val entryPath = att.relativeMediaPath
                     if (entryPath in writtenMediaPaths) continue
                     writtenMediaPaths.add(entryPath)
                     zos.putNextEntry(ZipEntry(entryPath))
@@ -377,7 +381,7 @@ object ExportHelper {
                 manifestNotes.add(
                     RemoteRepoNoteEntry(
                         noteId = note.id,
-                        remoteFolderName = folderName,
+                        remoteFolderName = "",
                         mdFileName = mdFileName,
                         title = note.title,
                         tags = tagSnaps,

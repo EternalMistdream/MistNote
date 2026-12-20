@@ -689,34 +689,70 @@ class MistNoteRepository(
                     }
                 }
 
+                // Lazily save shared root media assets ONCE when any note uses the flat layout (remoteFolderName == "")
+                val hasFlatNote = manifest.notes.any { it.remoteFolderName.trim('/').isEmpty() }
+                val sharedSavedAssetMap: Map<String, String> = if (hasFlatNote) {
+                    buildMap {
+                        for ((entryPath, assetBytes) in entryBytesByPath) {
+                            if (!entryPath.startsWith(rootPrefix)) continue
+                            val relInsideRoot = entryPath.removePrefix(rootPrefix)
+                            val lower = relInsideRoot.lowercase()
+                            if (relInsideRoot == ".mistnote-repo.json" ||
+                                lower.startsWith(".mistnote-cover/") ||
+                                lower.endsWith(".md") ||
+                                lower.endsWith(".markdown")
+                            ) {
+                                continue
+                            }
+                            val savedLocal = saveMediaBytes(assetBytes, entryPath.substringAfterLast('/'))
+                            if (savedLocal != null) {
+                                put(relInsideRoot, savedLocal)
+                            }
+                        }
+                    }
+                } else {
+                    emptyMap()
+                }
+
                 val importedNotes = mutableListOf<ImportedNotebookNote>()
                 for (noteEntry in manifest.notes) {
                     val noteFolderRel = noteEntry.remoteFolderName.trim('/')
-                    val noteFolderPrefix = "$rootPrefix$noteFolderRel/"
-                    val mdBytes = entryBytesByPath[noteFolderPrefix + noteEntry.mdFileName]
-                        ?: entryBytesByPath.entries.firstOrNull { (k, _) ->
-                            k.startsWith(noteFolderPrefix) &&
-                                (k.endsWith(".md", true) || k.endsWith(".markdown", true))
-                        }?.value
-                        ?: continue
+                    val rewrittenMd = if (noteFolderRel.isEmpty()) {
+                        // New flat root layout: <mdFileName> + shared media/
+                        val mdBytes = entryBytesByPath["$rootPrefix${noteEntry.mdFileName}"] ?: continue
+                        rewriteImportedMarkdownAssetPaths(
+                            markdown = mdBytes.toString(Charsets.UTF_8),
+                            mdBaseDir = "",
+                            savedAssetMap = sharedSavedAssetMap
+                        )
+                    } else {
+                        // Legacy nested folder layout: <noteFolderRel>/<mdFileName> + <noteFolderRel>/media/
+                        val noteFolderPrefix = "$rootPrefix$noteFolderRel/"
+                        val mdBytes = entryBytesByPath[noteFolderPrefix + noteEntry.mdFileName]
+                            ?: entryBytesByPath.entries.firstOrNull { (k, _) ->
+                                k.startsWith(noteFolderPrefix) &&
+                                    (k.endsWith(".md", true) || k.endsWith(".markdown", true))
+                            }?.value
+                            ?: continue
 
-                    val savedAssetMap = linkedMapOf<String, String>()
-                    for ((entryPath, assetBytes) in entryBytesByPath) {
-                        if (!entryPath.startsWith(noteFolderPrefix)) continue
-                        val lower = entryPath.lowercase()
-                        if (lower.endsWith(".md") || lower.endsWith(".markdown")) continue
-                        val relInsideRoot = entryPath.removePrefix(rootPrefix)
-                        val savedLocal = saveMediaBytes(assetBytes, entryPath.substringAfterLast('/'))
-                        if (savedLocal != null) {
-                            savedAssetMap[relInsideRoot] = savedLocal
+                        val savedAssetMap = linkedMapOf<String, String>()
+                        for ((entryPath, assetBytes) in entryBytesByPath) {
+                            if (!entryPath.startsWith(noteFolderPrefix)) continue
+                            val lower = entryPath.lowercase()
+                            if (lower.endsWith(".md") || lower.endsWith(".markdown")) continue
+                            val relInsideRoot = entryPath.removePrefix(rootPrefix)
+                            val savedLocal = saveMediaBytes(assetBytes, entryPath.substringAfterLast('/'))
+                            if (savedLocal != null) {
+                                savedAssetMap[relInsideRoot] = savedLocal
+                            }
                         }
-                    }
 
-                    val rewrittenMd = rewriteImportedMarkdownAssetPaths(
-                        markdown = mdBytes.toString(Charsets.UTF_8),
-                        mdBaseDir = noteFolderRel,
-                        savedAssetMap = savedAssetMap
-                    )
+                        rewriteImportedMarkdownAssetPaths(
+                            markdown = mdBytes.toString(Charsets.UTF_8),
+                            mdBaseDir = noteFolderRel,
+                            savedAssetMap = savedAssetMap
+                        )
+                    }
                     val (parsedTitle, parsedBody) = splitImportedTitleAndBody(rewrittenMd, noteEntry.title)
                     importedNotes.add(
                         ImportedNotebookNote(
