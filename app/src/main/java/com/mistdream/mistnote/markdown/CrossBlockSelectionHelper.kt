@@ -49,6 +49,12 @@ data class DeletedContentResult(
     val remainingBlocks: List<EditorBlock>
 )
 
+data class ReorderedBlocksResult(
+    val blocks: List<EditorBlock>,
+    val newSelection: CrossBlockSelection,
+    val moved: Boolean
+)
+
 object CrossBlockSelectionHelper {
 
     /**
@@ -290,5 +296,62 @@ object CrossBlockSelectionHelper {
         }
         val bodyChars = serializeSelectedBlocks(blocks, selection.selectedIndices).count { !it.isWhitespace() }
         return titleChars + bodyChars
+    }
+
+    /**
+     * Resolves the insertion slot in `0..bodyBlockCount` by comparing pointer Y against
+     * each visible body item's vertical midpoint (avoiding real-time swaps of tall blocks).
+     */
+    fun resolveDragInsertSlotAtY(
+        pointerYInContainer: Float,
+        beforeContentPaddingPx: Int,
+        visibleItems: List<VisibleListItemBounds>,
+        bodyBlockCount: Int
+    ): Int? {
+        if (bodyBlockCount <= 0) return null
+        val yInList = pointerYInContainer - beforeContentPaddingPx.toFloat()
+        val visibleBody = visibleItems.filter { it.index in 1..bodyBlockCount }.sortedBy { it.index }
+        if (visibleBody.isEmpty()) return null
+        for (item in visibleBody) {
+            val midY = item.offsetPx + item.sizePx * 0.5f
+            if (yInList < midY) {
+                return item.index - 1
+            }
+        }
+        return visibleBody.last().index.coerceIn(0, bodyBlockCount)
+    }
+
+    /**
+     * Moves all selected body blocks (preserving their relative order and original [EditorBlock.id])
+     * to [targetSlot] (`0..blocks.size`). If [TITLE_INDEX] is part of [selection], the title stays
+     * pinned at top and remains selected in the returned [ReorderedBlocksResult.newSelection].
+     */
+    fun moveSelectedBlocks(
+        blocks: List<EditorBlock>,
+        selection: CrossBlockSelection,
+        targetSlot: Int
+    ): ReorderedBlocksResult {
+        val selectedBody = selection.selectedBodyIndices(blocks.size)
+        if (blocks.size <= 1 || selectedBody.isEmpty() || selectedBody.size == blocks.size) {
+            return ReorderedBlocksResult(blocks = blocks, newSelection = selection, moved = false)
+        }
+        val clampedSlot = targetSlot.coerceIn(0, blocks.size)
+        val selectedSet = selectedBody.toSet()
+        val moving = selectedBody.map { blocks[it] }
+        val remaining = blocks.filterIndexed { idx, _ -> idx !in selectedSet }
+        val insertPos = (0 until clampedSlot).count { it !in selectedSet }.coerceIn(0, remaining.size)
+        val reordered = buildList(blocks.size) {
+            addAll(remaining.subList(0, insertPos))
+            addAll(moving)
+            addAll(remaining.subList(insertPos, remaining.size))
+        }
+        val moved = reordered.indices.any { reordered[it].id != blocks[it].id }
+        val newBodyIndices = (insertPos until (insertPos + moving.size)).toSet()
+        val finalIndices = if (selection.includesTitle) newBodyIndices + TITLE_INDEX else newBodyIndices
+        return ReorderedBlocksResult(
+            blocks = reordered,
+            newSelection = CrossBlockSelection(selectedIndices = finalIndices),
+            moved = moved
+        )
     }
 }

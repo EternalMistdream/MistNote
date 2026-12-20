@@ -27,6 +27,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -58,6 +59,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -118,6 +120,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -149,6 +152,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
@@ -187,6 +191,7 @@ import com.mistdream.mistnote.markdown.findInlineMathAtCursor
 import com.mistdream.mistnote.markdown.luminanceApprox
 import com.mistdream.mistnote.markdown.withId
 import com.mistdream.mistnote.markdown.withUpdatedText
+import androidx.compose.ui.unit.IntOffset
 import com.mistdream.mistnote.math.DesmosMathBottomSheet
 import com.mistdream.mistnote.math.LatexCodec
 import com.mistdream.mistnote.math.MathFormulaCanvas
@@ -466,6 +471,9 @@ fun TyporaEditorScreen(
     var crossDragBaseIndices by remember(noteMeta.id) { mutableStateOf<Set<Int>>(emptySet()) }
     var crossDragAutoScrollSpeed by remember { mutableFloatStateOf(0f) }
     var crossDragLatestListY by remember { mutableFloatStateOf(Float.NaN) }
+    var isCrossDraggingReorder by remember(noteMeta.id) { mutableStateOf(false) }
+    var crossReorderTargetSlot by remember(noteMeta.id) { mutableStateOf<Int?>(null) }
+    var crossReorderPointerY by remember(noteMeta.id) { mutableFloatStateOf(Float.NaN) }
     var lazyListHeightPx by remember { mutableFloatStateOf(0f) }
 
     val imeInsets = WindowInsets.ime
@@ -509,6 +517,9 @@ fun TyporaEditorScreen(
             crossBlockSelection = null
             crossDragBaseIndices = emptySet()
             crossDragAutoScrollSpeed = 0f
+            isCrossDraggingReorder = false
+            crossReorderTargetSlot = null
+            crossReorderPointerY = Float.NaN
             showHeadingBar = false
             showFormatBar = false
             liveSelectionLength = 0
@@ -1587,6 +1598,19 @@ fun TyporaEditorScreen(
                         )
                     }
 
+                    fun resolveCrossReorderSlot(yInBox: Float): Int? {
+                        val layoutInfo = listState.layoutInfo
+                        val visible = layoutInfo.visibleItemsInfo.map { item ->
+                            VisibleListItemBounds(index = item.index, offsetPx = item.offset, sizePx = item.size)
+                        }
+                        return CrossBlockSelectionHelper.resolveDragInsertSlotAtY(
+                            pointerYInContainer = yInBox,
+                            beforeContentPaddingPx = layoutInfo.beforeContentPadding,
+                            visibleItems = visible,
+                            bodyBlockCount = blocks.size
+                        )
+                    }
+
                     LaunchedEffect(crossDragAutoScrollSpeed != 0f) {
                         if (crossDragAutoScrollSpeed == 0f) return@LaunchedEffect
                         while (crossDragAutoScrollSpeed != 0f && crossBlockSelection != null) {
@@ -1596,11 +1620,19 @@ fun TyporaEditorScreen(
                                 listState.scrollBy(speed)
                                 val y = crossDragLatestListY
                                 if (!y.isNaN()) {
-                                    val hit = resolveCrossTarget(y, clampToNearest = true)
-                                    val cur = crossBlockSelection
-                                    val anchor = cur?.dragAnchorIndex
-                                    if (hit != null && cur != null && anchor != null && hit != cur.dragFocusIndex) {
-                                        crossBlockSelection = CrossBlockSelectionHelper.withDragSweep(crossDragBaseIndices, anchor, hit)
+                                    if (isCrossDraggingReorder) {
+                                        val nextSlot = resolveCrossReorderSlot(y)
+                                        if (nextSlot != null && nextSlot != crossReorderTargetSlot) {
+                                            crossReorderTargetSlot = nextSlot
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                    } else {
+                                        val hit = resolveCrossTarget(y, clampToNearest = true)
+                                        val cur = crossBlockSelection
+                                        val anchor = cur?.dragAnchorIndex
+                                        if (hit != null && cur != null && anchor != null && hit != cur.dragFocusIndex) {
+                                            crossBlockSelection = CrossBlockSelectionHelper.withDragSweep(crossDragBaseIndices, anchor, hit)
+                                        }
                                     }
                                 }
                             }
@@ -1652,52 +1684,126 @@ fun TyporaEditorScreen(
 
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     val base = currentCrossSelectionState.value?.selectedIndices ?: emptySet()
-                                    crossDragBaseIndices = base
-                                    crossBlockSelection = CrossBlockSelectionHelper.withDragSweep(base, hitIdx, hitIdx)
-                                    crossDragLatestListY = down.position.y
+                                    val isDragReorder = hitIdx >= 0 && hitIdx in base
 
-                                    try {
-                                        while (true) {
-                                            val ev = awaitPointerEvent(PointerEventPass.Initial)
-                                            ev.changes.forEach { it.consume() }
-                                            val change = ev.changes.firstOrNull { it.id == down.id } ?: ev.changes.firstOrNull()
-                                            if (change == null || !change.pressed) break
-
-                                            val posY = change.position.y
-                                            crossDragLatestListY = posY
-                                            val nextHit = resolveCrossTarget(posY, clampToNearest = true)
-                                            val curSel = crossBlockSelection
-                                            val anchor = curSel?.dragAnchorIndex
-                                            if (nextHit != null && curSel != null && anchor != null && nextHit != curSel.dragFocusIndex) {
-                                                crossBlockSelection = CrossBlockSelectionHelper.withDragSweep(crossDragBaseIndices, anchor, nextHit)
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            }
-
-                                            val topScrollZoneEnd = maxOf(
-                                                edgeThresholdPx,
-                                                listState.layoutInfo.beforeContentPadding.toFloat()
-                                            )
-                                            val bottomScrollZoneStart = (lazyListHeightPx - edgeThresholdPx).coerceAtMost(
-                                                if (bottomIslandTopY > lazyColumnTopY) bottomIslandTopY - lazyColumnTopY else lazyListHeightPx
-                                            )
-                                            crossDragAutoScrollSpeed = when {
-                                                posY < topScrollZoneEnd && lazyListHeightPx > 0f && topScrollZoneEnd > 0f -> {
-                                                    val ratio = ((topScrollZoneEnd - posY) / topScrollZoneEnd).coerceIn(0.15f, 1f)
-                                                    -maxScrollSpeedPx * ratio
+                                    if (isDragReorder) {
+                                        isCrossDraggingReorder = true
+                                        crossDragLatestListY = down.position.y
+                                        crossReorderPointerY = down.position.y
+                                        crossReorderTargetSlot = resolveCrossReorderSlot(down.position.y)
+                                        var completedNormally = false
+                                        try {
+                                            while (true) {
+                                                val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                                ev.changes.forEach { it.consume() }
+                                                val change = ev.changes.firstOrNull { it.id == down.id } ?: ev.changes.firstOrNull()
+                                                if (change == null || !change.pressed) {
+                                                    completedNormally = true
+                                                    break
                                                 }
-                                                lazyListHeightPx > 0f && posY > bottomScrollZoneStart && (lazyListHeightPx - bottomScrollZoneStart) > 0f -> {
-                                                    val denom = (lazyListHeightPx - bottomScrollZoneStart).coerceAtLeast(1f)
-                                                    val ratio = ((posY - bottomScrollZoneStart) / denom).coerceIn(0.15f, 1f)
-                                                    maxScrollSpeedPx * ratio
+
+                                                val posY = change.position.y
+                                                crossDragLatestListY = posY
+                                                crossReorderPointerY = posY
+                                                val nextSlot = resolveCrossReorderSlot(posY)
+                                                if (nextSlot != null && nextSlot != crossReorderTargetSlot) {
+                                                    crossReorderTargetSlot = nextSlot
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                 }
-                                                else -> 0f
+
+                                                val topScrollZoneEnd = maxOf(
+                                                    edgeThresholdPx,
+                                                    listState.layoutInfo.beforeContentPadding.toFloat()
+                                                )
+                                                val bottomScrollZoneStart = (lazyListHeightPx - edgeThresholdPx).coerceAtMost(
+                                                    if (bottomIslandTopY > lazyColumnTopY) bottomIslandTopY - lazyColumnTopY else lazyListHeightPx
+                                                )
+                                                crossDragAutoScrollSpeed = when {
+                                                    posY < topScrollZoneEnd && lazyListHeightPx > 0f && topScrollZoneEnd > 0f -> {
+                                                        val ratio = ((topScrollZoneEnd - posY) / topScrollZoneEnd).coerceIn(0.15f, 1f)
+                                                        -maxScrollSpeedPx * ratio
+                                                    }
+                                                    lazyListHeightPx > 0f && posY > bottomScrollZoneStart && (lazyListHeightPx - bottomScrollZoneStart) > 0f -> {
+                                                        val denom = (lazyListHeightPx - bottomScrollZoneStart).coerceAtLeast(1f)
+                                                        val ratio = ((posY - bottomScrollZoneStart) / denom).coerceIn(0.15f, 1f)
+                                                        maxScrollSpeedPx * ratio
+                                                    }
+                                                    else -> 0f
+                                                }
                                             }
+                                        } finally {
+                                            if (completedNormally) {
+                                                val sel = currentCrossSelectionState.value
+                                                val slot = crossReorderTargetSlot
+                                                if (sel != null && slot != null) {
+                                                    val res = CrossBlockSelectionHelper.moveSelectedBlocks(
+                                                        blocks = blocks.toList(),
+                                                        selection = sel,
+                                                        targetSlot = slot
+                                                    )
+                                                    if (res.moved) {
+                                                        pushUndoSnapshot()
+                                                        blocks.clear()
+                                                        blocks.addAll(res.blocks)
+                                                        crossBlockSelection = res.newSelection
+                                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    }
+                                                }
+                                            }
+                                            isCrossDraggingReorder = false
+                                            crossReorderTargetSlot = null
+                                            crossReorderPointerY = Float.NaN
+                                            crossDragAutoScrollSpeed = 0f
+                                            crossDragLatestListY = Float.NaN
                                         }
-                                    } finally {
-                                        crossDragAutoScrollSpeed = 0f
-                                        crossDragLatestListY = Float.NaN
-                                        crossDragBaseIndices = emptySet()
-                                        crossBlockSelection = crossBlockSelection?.copy(dragAnchorIndex = null, dragFocusIndex = null)
+                                    } else {
+                                        crossDragBaseIndices = base
+                                        crossBlockSelection = CrossBlockSelectionHelper.withDragSweep(base, hitIdx, hitIdx)
+                                        crossDragLatestListY = down.position.y
+
+                                        try {
+                                            while (true) {
+                                                val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                                ev.changes.forEach { it.consume() }
+                                                val change = ev.changes.firstOrNull { it.id == down.id } ?: ev.changes.firstOrNull()
+                                                if (change == null || !change.pressed) break
+
+                                                val posY = change.position.y
+                                                crossDragLatestListY = posY
+                                                val nextHit = resolveCrossTarget(posY, clampToNearest = true)
+                                                val curSel = crossBlockSelection
+                                                val anchor = curSel?.dragAnchorIndex
+                                                if (nextHit != null && curSel != null && anchor != null && nextHit != curSel.dragFocusIndex) {
+                                                    crossBlockSelection = CrossBlockSelectionHelper.withDragSweep(crossDragBaseIndices, anchor, nextHit)
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                }
+
+                                                val topScrollZoneEnd = maxOf(
+                                                    edgeThresholdPx,
+                                                    listState.layoutInfo.beforeContentPadding.toFloat()
+                                                )
+                                                val bottomScrollZoneStart = (lazyListHeightPx - edgeThresholdPx).coerceAtMost(
+                                                    if (bottomIslandTopY > lazyColumnTopY) bottomIslandTopY - lazyColumnTopY else lazyListHeightPx
+                                                )
+                                                crossDragAutoScrollSpeed = when {
+                                                    posY < topScrollZoneEnd && lazyListHeightPx > 0f && topScrollZoneEnd > 0f -> {
+                                                        val ratio = ((topScrollZoneEnd - posY) / topScrollZoneEnd).coerceIn(0.15f, 1f)
+                                                        -maxScrollSpeedPx * ratio
+                                                    }
+                                                    lazyListHeightPx > 0f && posY > bottomScrollZoneStart && (lazyListHeightPx - bottomScrollZoneStart) > 0f -> {
+                                                        val denom = (lazyListHeightPx - bottomScrollZoneStart).coerceAtLeast(1f)
+                                                        val ratio = ((posY - bottomScrollZoneStart) / denom).coerceIn(0.15f, 1f)
+                                                        maxScrollSpeedPx * ratio
+                                                    }
+                                                    else -> 0f
+                                                }
+                                            }
+                                        } finally {
+                                            crossDragAutoScrollSpeed = 0f
+                                            crossDragLatestListY = Float.NaN
+                                            crossDragBaseIndices = emptySet()
+                                            crossBlockSelection = crossBlockSelection?.copy(dragAnchorIndex = null, dragFocusIndex = null)
+                                        }
                                     }
                                 }
                             }
@@ -1994,10 +2100,21 @@ fun TyporaEditorScreen(
                             val rowIsSingleBlock = if (block is EditorBlock.Paragraph) isSingleBlock else false
                             val isActiveSearchHit = showFindReplaceBar && activeSearchMatch?.blockId == block.id
                             val isInCrossSelection = isEditMode && !isSourceMode && crossBlockSelection?.let { blkIdx in it } == true
+                            val isBeingDragReordered = isCrossDraggingReorder && isInCrossSelection
                             val crossSelProgress by animateFloatAsState(
                                 targetValue = if (isInCrossSelection) 1f else 0f,
                                 animationSpec = MistMotion.snappySpring(),
                                 label = "BlockCrossSelAlpha"
+                            )
+                            val dragLiftScale by animateFloatAsState(
+                                targetValue = if (isBeingDragReordered) 0.985f else 1f,
+                                animationSpec = MistMotion.snappySpring(),
+                                label = "BlockDragLiftScale"
+                            )
+                            val dragLiftAlpha by animateFloatAsState(
+                                targetValue = if (isBeingDragReordered) 0.72f else 1f,
+                                animationSpec = MistMotion.snappySpring(),
+                                label = "BlockDragLiftAlpha"
                             )
                             val crossSelBgColor = MaterialTheme.colorScheme.primaryContainer
                             val crossSelBorderColor = MaterialTheme.colorScheme.primary
@@ -2009,23 +2126,28 @@ fun TyporaEditorScreen(
                                         fadeOutSpec = null,
                                         placementSpec = MistMotion.smoothSpring()
                                     )
+                                    .graphicsLayer {
+                                        scaleX = dragLiftScale
+                                        scaleY = dragLiftScale
+                                        alpha = dragLiftAlpha
+                                    }
                                     .drawBehind {
                                         if (crossSelProgress > 0.01f) {
                                             val expandX = 8.dp.toPx()
                                             val expandY = 4.dp.toPx()
                                             val radius = CornerRadius(10.dp.toPx(), 10.dp.toPx())
                                             drawRoundRect(
-                                                color = crossSelBgColor.copy(alpha = 0.40f * crossSelProgress),
+                                                color = crossSelBgColor.copy(alpha = (if (isBeingDragReordered) 0.52f else 0.40f) * crossSelProgress),
                                                 topLeft = Offset(-expandX, -expandY),
                                                 size = Size(size.width + expandX * 2f, size.height + expandY * 2f),
                                                 cornerRadius = radius
                                             )
                                             drawRoundRect(
-                                                color = crossSelBorderColor.copy(alpha = 0.72f * crossSelProgress),
+                                                color = crossSelBorderColor.copy(alpha = (if (isBeingDragReordered) 0.92f else 0.72f) * crossSelProgress),
                                                 topLeft = Offset(-expandX, -expandY),
                                                 size = Size(size.width + expandX * 2f, size.height + expandY * 2f),
                                                 cornerRadius = radius,
-                                                style = Stroke(width = 1.2.dp.toPx())
+                                                style = Stroke(width = (if (isBeingDragReordered) 2.dp else 1.2.dp).toPx())
                                             )
                                         }
                                     }
@@ -2115,6 +2237,86 @@ fun TyporaEditorScreen(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f),
                                         modifier = Modifier.padding(top = 18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Drag-to-reorder insertion indicator line & floating count badge
+                    val activeReorderSlot = crossReorderTargetSlot
+                    if (isCrossSelectActive && isCrossDraggingReorder && activeReorderSlot != null) {
+                        val indicatorColor = MaterialTheme.colorScheme.primary
+                        val layoutInfo = listState.layoutInfo
+                        val halfGapPx = with(density) { 5.dp.toPx() }
+                        val beforePad = layoutInfo.beforeContentPadding.toFloat()
+                        val prevItem = layoutInfo.visibleItemsInfo.find { it.index == activeReorderSlot }
+                        val nextItem = layoutInfo.visibleItemsInfo.find { it.index == activeReorderSlot + 1 }
+                        val indicatorY = when {
+                            prevItem != null && nextItem != null && prevItem.index >= 1 ->
+                                beforePad + ((prevItem.offset + prevItem.size) + nextItem.offset) * 0.5f
+                            nextItem != null ->
+                                beforePad + nextItem.offset - halfGapPx
+                            prevItem != null ->
+                                beforePad + prevItem.offset + prevItem.size + halfGapPx
+                            else -> null
+                        }
+                        if (indicatorY != null) {
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                val startX = 20.dp.toPx()
+                                val endX = size.width - 20.dp.toPx()
+                                val dotRadius = 5.dp.toPx()
+                                val strokePx = 3.dp.toPx()
+                                drawLine(
+                                    color = indicatorColor,
+                                    start = Offset(startX, indicatorY),
+                                    end = Offset(endX, indicatorY),
+                                    strokeWidth = strokePx,
+                                    cap = StrokeCap.Round
+                                )
+                                drawCircle(
+                                    color = indicatorColor,
+                                    radius = dotRadius,
+                                    center = Offset(startX, indicatorY)
+                                )
+                                drawCircle(
+                                    color = indicatorColor,
+                                    radius = dotRadius,
+                                    center = Offset(endX, indicatorY)
+                                )
+                            }
+                        }
+
+                        val movingCount = crossBlockSelection?.selectedBodyIndices(blocks.size)?.size ?: 0
+                        if (movingCount > 0 && !crossReorderPointerY.isNaN()) {
+                            val badgeYOffsetPx = (crossReorderPointerY - with(density) { 54.dp.toPx() })
+                                .coerceIn(with(density) { 12.dp.toPx() }, (lazyListHeightPx - with(density) { 56.dp.toPx() }).coerceAtLeast(with(density) { 12.dp.toPx() }))
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primary,
+                                shadowElevation = 8.dp,
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .offset { IntOffset(x = (-with(density) { 24.dp.toPx() }).roundToInt(), y = badgeYOffsetPx.roundToInt()) }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = MistIcons.SwapVert,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onPrimary,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Text(
+                                        text = if (movingCount > 1) "移动 $movingCount 段" else "拖动排序",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                        maxLines = 1,
+                                        softWrap = false
                                     )
                                 }
                             }
@@ -5385,6 +5587,16 @@ private fun CrossBlockSelectionBar(
                     )
                 }
                 Spacer(Modifier.weight(1f))
+                if (selectedBlockCount > 0) {
+                    Text(
+                        text = "长按已选段落可拖动排序",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(end = 6.dp)
+                    )
+                }
                 IconButton(onClick = onCancel, modifier = Modifier.size(30.dp)) {
                     Icon(MistIcons.Close, contentDescription = "取消跨段选择", modifier = Modifier.size(18.dp))
                 }
