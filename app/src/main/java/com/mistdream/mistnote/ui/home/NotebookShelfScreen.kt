@@ -1286,9 +1286,20 @@ fun NotebookShelfScreen(
     // Notebook WebDAV Sync Settings Dialog
     syncSettingNotebook?.let { targetNb ->
         val liveNb = notebooks.find { it.id == targetNb.id } ?: targetNb
+        val isLegacyNested = remember(liveNb.id, liveNb.webDavConfigId, notes) {
+            syncManager.isNotebookUsingLegacyNestedLayout(liveNb.id)
+        }
         NotebookSyncSettingsDialog(
             notebook = liveNb,
             configs = webDavConfigs,
+            isLegacyNestedLayout = isLegacyNested,
+            onMigrateToFlatLayout = {
+                scope.launch {
+                    showShelfToast("正在升级「${liveNb.name}」为平铺目录…")
+                    val res = syncManager.migrateNotebookToFlatLayout(liveNb.id)
+                    showShelfToast(res.message)
+                }
+            },
             onSelectConfig = { cfgId ->
                 onUpdateNotebookWebDavConfig(liveNb.id, cfgId)
                 showShelfToast(if (cfgId == null) "已关闭分册同步" else "已更新分册同步设置")

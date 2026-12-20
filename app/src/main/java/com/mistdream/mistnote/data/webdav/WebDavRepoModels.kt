@@ -338,6 +338,7 @@ data class RemoteRepoManifest(
     val coverImageRelPath: String? = null,
     val coverImageSha256: String? = null,
     val notebookMetaUpdatedAt: Long = 0L,
+    val repoLayout: String = LAYOUT_NESTED,
     val notes: List<RemoteRepoNoteEntry> = emptyList()
 ) {
     fun toJson(): String {
@@ -353,6 +354,7 @@ data class RemoteRepoManifest(
             "coverImageRelPath" to coverImageRelPath,
             "coverImageSha256" to coverImageSha256,
             "notebookMetaUpdatedAt" to notebookMetaUpdatedAt,
+            "repoLayout" to repoLayout,
             "notes" to notes.map { n ->
                 linkedMapOf<String, Any?>(
                     "noteId" to n.noteId,
@@ -375,6 +377,9 @@ data class RemoteRepoManifest(
     }
 
     companion object {
+        const val LAYOUT_NESTED = "nested"
+        const val LAYOUT_FLAT = "flat"
+
         fun fromJson(raw: String): RemoteRepoManifest? {
             val root = VcsJson.parseObject(raw) ?: return null
             val nbId = with(VcsJson) { root.str("notebookId") }?.takeIf { it.isNotBlank() } ?: return null
@@ -416,6 +421,16 @@ data class RemoteRepoManifest(
                     updatedAt = nUpdated
                 )
             }
+            val rawLayout = with(VcsJson) { root.str("repoLayout") }?.trim()?.lowercase()
+            val resolvedLayout = when (rawLayout) {
+                LAYOUT_FLAT -> LAYOUT_FLAT
+                LAYOUT_NESTED -> LAYOUT_NESTED
+                else -> if (entries.isNotEmpty() && entries.all { it.remoteFolderName.isEmpty() }) {
+                    LAYOUT_FLAT
+                } else {
+                    LAYOUT_NESTED
+                }
+            }
             return RemoteRepoManifest(
                 schemaVersion = schemaVer,
                 notebookId = nbId,
@@ -428,6 +443,7 @@ data class RemoteRepoManifest(
                 coverImageRelPath = coverImageRelPath,
                 coverImageSha256 = coverImageSha256,
                 notebookMetaUpdatedAt = nbMetaUpdatedAt,
+                repoLayout = resolvedLayout,
                 notes = entries
             )
         }
@@ -446,11 +462,13 @@ data class SyncHistorySnapshot(
 data class PendingRemoteDelete(
     val noteId: String,
     val remoteFolderName: String,
-    val deletedAt: Long = System.currentTimeMillis()
+    val deletedAt: Long = System.currentTimeMillis(),
+    val remoteRelPath: String? = null
 )
 
 data class NotebookRepoState(
     val remoteRepoDirName: String? = null,
+    val repoLayout: String? = null,
     val syncedMediaByNote: Map<String, Set<String>> = emptyMap()
 )
 
@@ -460,6 +478,7 @@ data class RepoSyncSummary(
     val mergedCount: Int = 0,
     val newNotesPulledCount: Int = 0,
     val deletedRemotelyCount: Int = 0,
+    val cleanedMediaCount: Int = 0,
     val conflictCount: Int = 0,
     val cloudMissingCount: Int = 0,
     val failedCount: Int = 0,
@@ -472,6 +491,7 @@ data class RepoSyncSummary(
         mergedCount = mergedCount + other.mergedCount,
         newNotesPulledCount = newNotesPulledCount + other.newNotesPulledCount,
         deletedRemotelyCount = deletedRemotelyCount + other.deletedRemotelyCount,
+        cleanedMediaCount = cleanedMediaCount + other.cleanedMediaCount,
         conflictCount = conflictCount + other.conflictCount,
         cloudMissingCount = cloudMissingCount + other.cloudMissingCount,
         failedCount = failedCount + other.failedCount,
@@ -481,7 +501,8 @@ data class RepoSyncSummary(
 
     fun toUserSummary(emptyHint: String = "暂无已绑定 WebDAV 的分册"): String {
         val totalActivity = uploadedCount + pulledCount + mergedCount + newNotesPulledCount +
-            deletedRemotelyCount + conflictCount + cloudMissingCount + failedCount + skippedUnchangedCount
+            deletedRemotelyCount + cleanedMediaCount + conflictCount + cloudMissingCount +
+            failedCount + skippedUnchangedCount
         if (totalActivity == 0) return emptyHint
 
         val parts = mutableListOf<String>()
@@ -490,6 +511,7 @@ data class RepoSyncSummary(
         if (uploadedCount > 0) parts.add("上传 $uploadedCount")
         if (mergedCount > 0) parts.add("自动合并 $mergedCount")
         if (deletedRemotelyCount > 0) parts.add("云端清理 $deletedRemotelyCount")
+        if (cleanedMediaCount > 0) parts.add("清理冗余图 $cleanedMediaCount")
         if (conflictCount > 0) parts.add("冲突 $conflictCount")
         if (cloudMissingCount > 0) parts.add("云端缺失 $cloudMissingCount")
         if (failedCount > 0) parts.add("失败 $failedCount")

@@ -120,6 +120,21 @@ class WebDavSyncManager(
             return "${buildRemoteNoteDir(notebookName, noteTitle)}/$safeTitle.md"
         }
 
+        fun isFlatRemotePath(remotePath: String?): Boolean {
+            if (remotePath.isNullOrBlank()) return false
+            val segs = remotePath.trim('/').split('/').filter { it.isNotEmpty() }
+            if (segs.size != 3) return false
+            val file = segs.last()
+            return file.endsWith(".md", ignoreCase = true) || file.endsWith(".markdown", ignoreCase = true)
+        }
+
+        private fun hasLegacyRemoteSubdirs(dirEntries: List<WebDavRemoteEntry>): Boolean =
+            dirEntries.any {
+                it.isDirectory &&
+                    !it.displayName.startsWith(".") &&
+                    !it.displayName.equals("media", ignoreCase = true)
+            }
+
         fun prepareNotePayload(
             title: String,
             bodyMarkdown: String,
@@ -363,6 +378,17 @@ class WebDavSyncManager(
         syncNotebookRepoLocked(notebookId, isManual, forceRebuildIfMissingDir)
     }
 
+    fun isNotebookUsingLegacyNestedLayout(notebookId: String): Boolean {
+        val repoState = localStore.readRepoState(notebookId)
+        if (repoState.repoLayout == RemoteRepoManifest.LAYOUT_FLAT) return false
+        if (repoState.repoLayout == RemoteRepoManifest.LAYOUT_NESTED) return true
+        val nbNotes = stateHolder.uiState.value.notes.filter { it.notebookId == notebookId }
+        return nbNotes.any { n ->
+            !n.remoteFolderName.isNullOrBlank() ||
+                (!n.lastSyncedRemotePath.isNullOrBlank() && !isFlatRemotePath(n.lastSyncedRemotePath))
+        }
+    }
+
     suspend fun syncNoteInRepo(noteId: String, isManual: Boolean = true): NoteSyncResult = syncMutex.withLock {
         val state = stateHolder.uiState.value
         val note = state.notes.find { it.id == noteId }
@@ -389,11 +415,14 @@ class WebDavSyncManager(
 
         val manifest = fetchRemoteManifest(cfg, remoteNbDir)
         val siblingNotes = stateHolder.uiState.value.notes.filter { it.notebookId == notebook.id }
+        val dirEntries = (transport.listDirectoryDetailed(cfg, remoteNbDir) as? RemoteListResult.Found)?.entries.orEmpty()
+        val repoLayout = resolveNotebookLayout(notebook.id, manifest, dirEntries, siblingNotes)
         val result = syncSingleNoteLocked(
             note = note,
             notebook = notebook,
             config = cfg,
             remoteNbDir = remoteNbDir,
+            repoLayout = repoLayout,
             siblingNotes = siblingNotes,
             manifest = manifest,
             isManual = isManual,
@@ -401,12 +430,21 @@ class WebDavSyncManager(
             maxAttachmentSizeMb = state.webDavSettings.maxAttachmentSizeMb
         )
 
-        // Persist updated manifest after single-note sync
-        if (result.success) {
+        // Persist updated manifest & run orphan media GC after single-note sync
+        if (result.success && !result.conflictDetected && !result.cloudMissingDetected) {
             val refreshedState = stateHolder.uiState.value
             val refreshedNb = refreshedState.notebooks.find { it.id == notebook.id } ?: notebook
             val refreshedNotes = refreshedState.notes.filter { it.notebookId == notebook.id }
-            writeMergedManifest(cfg, remoteNbDir, refreshedNb, repoDirName, refreshedNotes, emptySet())
+            writeMergedManifest(cfg, remoteNbDir, refreshedNb, repoDirName, refreshedNotes, emptySet(), repoLayout = repoLayout)
+            cleanOrphanCloudMediaLocked(
+                config = cfg,
+                notebookId = notebook.id,
+                remoteNbDir = remoteNbDir,
+                repoLayout = repoLayout,
+                dirEntries = null,
+                manifest = fetchRemoteManifest(cfg, remoteNbDir),
+                maxAttachmentSizeMb = refreshedState.webDavSettings.maxAttachmentSizeMb
+            )
         }
         result
     }
@@ -433,8 +471,12 @@ class WebDavSyncManager(
         val deletedIdsThisSync = mutableSetOf<String>()
         val pendingDeletes = localStore.readPendingDeletes(notebookId)
         for (del in pendingDeletes) {
-            val targetDir = "$remoteNbDir/${del.remoteFolderName}"
-            val delRes = transport.delete(config, targetDir)
+            val targetPath = when {
+                !del.remoteRelPath.isNullOrBlank() -> del.remoteRelPath
+                del.remoteFolderName.isNotBlank() -> "$remoteNbDir/${del.remoteFolderName}"
+                else -> continue
+            }
+            val delRes = transport.delete(config, targetPath)
             if (delRes.success) {
                 localStore.removePendingDelete(notebookId, del.noteId)
                 deletedIdsThisSync.add(del.noteId)
@@ -502,6 +544,11 @@ class WebDavSyncManager(
             remoteManifest = manifest
         )
 
+        val currentState = stateHolder.uiState.value
+        val localNotes = currentState.notes.filter { it.notebookId == notebookId }
+        val repoLayout = resolveNotebookLayout(notebookId, manifest, dirEntries, localNotes)
+        val isFlat = repoLayout == RemoteRepoManifest.LAYOUT_FLAT
+
         // 3. Process all local notes in this notebook
         var uploadedCount = 0
         var pulledCount = 0
@@ -513,9 +560,8 @@ class WebDavSyncManager(
         var skippedUnchangedCount = 0
         val errorMessages = mutableListOf<String>()
 
-        val currentState = stateHolder.uiState.value
-        val localNotes = currentState.notes.filter { it.notebookId == notebookId }
         val handledRemoteFolders = mutableSetOf<String>()
+        val handledRemoteMdFiles = mutableSetOf<String>()
         val handledNoteIds = mutableSetOf<String>()
 
         for (note in localNotes) {
@@ -524,6 +570,7 @@ class WebDavSyncManager(
                 notebook = notebook,
                 config = config,
                 remoteNbDir = remoteNbDir,
+                repoLayout = repoLayout,
                 siblingNotes = stateHolder.uiState.value.notes.filter { it.notebookId == notebookId },
                 manifest = manifest,
                 isManual = isManual,
@@ -531,8 +578,15 @@ class WebDavSyncManager(
                 maxAttachmentSizeMb = currentState.webDavSettings.maxAttachmentSizeMb
             )
             handledNoteIds.add(note.id)
-            stateHolder.uiState.value.notes.find { it.id == note.id }?.remoteFolderName?.let {
-                handledRemoteFolders.add(it)
+            val updatedNote = stateHolder.uiState.value.notes.find { it.id == note.id }
+            if (isFlat) {
+                updatedNote?.lastSyncedRemotePath?.takeIf { isFlatRemotePath(it) }?.substringAfterLast('/')?.let {
+                    handledRemoteMdFiles.add(it.lowercase())
+                }
+            } else {
+                updatedNote?.remoteFolderName?.takeIf { it.isNotBlank() }?.let {
+                    handledRemoteFolders.add(it)
+                }
             }
 
             when {
@@ -551,41 +605,93 @@ class WebDavSyncManager(
 
         // 4. Discover cloud-new notes inside this synced notebook (S10)
         val remainingDeletes = localStore.readPendingDeletes(notebookId)
-        val deleteFolderSet = remainingDeletes.map { it.remoteFolderName }.toSet()
+        val deleteFolderSet = remainingDeletes.map { it.remoteFolderName }.filter { it.isNotBlank() }.toSet()
+        val deleteFileSet = remainingDeletes.mapNotNull { it.remoteRelPath?.substringAfterLast('/')?.lowercase() }.toSet()
         val deleteIdSet = remainingDeletes.map { it.noteId }.toSet()
 
-        val remoteSubDirs = dirEntries.filter { it.isDirectory && !it.displayName.startsWith(".") }
-        for (remoteDir in remoteSubDirs) {
-            val folderName = remoteDir.displayName
-            if (folderName in handledRemoteFolders || folderName in deleteFolderSet) continue
+        if (isFlat) {
+            val remoteMdFiles = dirEntries.filter {
+                !it.isDirectory &&
+                    !it.displayName.startsWith(".") &&
+                    (it.displayName.endsWith(".md", true) || it.displayName.endsWith(".markdown", true))
+            }
+            for (remoteFile in remoteMdFiles) {
+                val mdFileName = remoteFile.displayName
+                val lowerName = mdFileName.lowercase()
+                if (lowerName in handledRemoteMdFiles || lowerName in deleteFileSet) continue
 
-            val manifestEntry = manifest?.notes?.find { it.remoteFolderName == folderName }
-            val candidateNoteId = manifestEntry?.noteId ?: UUID.randomUUID().toString()
-            if (candidateNoteId in deleteIdSet || candidateNoteId in handledNoteIds) continue
-            if (stateHolder.uiState.value.notes.any { it.id == candidateNoteId }) continue
+                val manifestEntry = manifest?.notes?.find {
+                    it.remoteFolderName.isBlank() && it.mdFileName.equals(mdFileName, ignoreCase = true)
+                }
+                val candidateNoteId = manifestEntry?.noteId ?: UUID.randomUUID().toString()
+                if (candidateNoteId in deleteIdSet || candidateNoteId in handledNoteIds) continue
+                if (stateHolder.uiState.value.notes.any { it.id == candidateNoteId }) continue
 
-            val pulledOk = pullNewCloudNoteLocked(
+                val pulledOk = pullNewFlatCloudNoteLocked(
+                    config = config,
+                    notebookId = notebookId,
+                    remoteNbDir = remoteNbDir,
+                    mdFileName = mdFileName,
+                    manifestEntry = manifestEntry
+                )
+                if (pulledOk) {
+                    newNotesPulledCount++
+                    handledRemoteMdFiles.add(lowerName)
+                    handledNoteIds.add(candidateNoteId)
+                }
+            }
+        } else {
+            val remoteSubDirs = dirEntries.filter {
+                it.isDirectory &&
+                    !it.displayName.startsWith(".") &&
+                    !it.displayName.equals("media", ignoreCase = true)
+            }
+            for (remoteDir in remoteSubDirs) {
+                val folderName = remoteDir.displayName
+                if (folderName in handledRemoteFolders || folderName in deleteFolderSet) continue
+
+                val manifestEntry = manifest?.notes?.find { it.remoteFolderName == folderName }
+                val candidateNoteId = manifestEntry?.noteId ?: UUID.randomUUID().toString()
+                if (candidateNoteId in deleteIdSet || candidateNoteId in handledNoteIds) continue
+                if (stateHolder.uiState.value.notes.any { it.id == candidateNoteId }) continue
+
+                val pulledOk = pullNewCloudNoteLocked(
+                    config = config,
+                    notebookId = notebookId,
+                    remoteNbDir = remoteNbDir,
+                    folderName = folderName,
+                    manifestEntry = manifestEntry
+                )
+                if (pulledOk) {
+                    newNotesPulledCount++
+                    handledRemoteFolders.add(folderName)
+                    handledNoteIds.add(candidateNoteId)
+                }
+            }
+        }
+
+        // 4.5 Automatic orphan cloud media GC (flat layout only, strictly guarded)
+        var cleanedMediaCount = 0
+        if (failedCount == 0 && conflictCount == 0 && cloudMissingCount == 0) {
+            cleanedMediaCount = cleanOrphanCloudMediaLocked(
                 config = config,
                 notebookId = notebookId,
                 remoteNbDir = remoteNbDir,
-                folderName = folderName,
-                manifestEntry = manifestEntry
+                repoLayout = repoLayout,
+                dirEntries = if (uploadedCount > 0 || newNotesPulledCount > 0 || deletedRemotelyCount > 0) null else dirEntries,
+                manifest = manifest,
+                maxAttachmentSizeMb = currentState.webDavSettings.maxAttachmentSizeMb
             )
-            if (pulledOk) {
-                newNotesPulledCount++
-                handledRemoteFolders.add(folderName)
-                handledNoteIds.add(candidateNoteId)
-            }
         }
 
         // 5. Merge & write back `.mistnote-repo.json` only if repo state or manifest metadata actually changed
         val anyRepoMutation = uploadedCount > 0 || pulledCount > 0 || mergedCount > 0 ||
-            newNotesPulledCount > 0 || deletedRemotelyCount > 0 || manifestNeedsRebuild
+            newNotesPulledCount > 0 || deletedRemotelyCount > 0 || cleanedMediaCount > 0 || manifestNeedsRebuild
         val finalState = stateHolder.uiState.value
         val finalNb = finalState.notebooks.find { it.id == notebookId } ?: notebook
         val finalNotes = finalState.notes.filter { it.notebookId == notebookId }
         val (coverRelPath, coverSha256) = computeLocalCoverMeta(finalNb)
-        if (anyRepoMutation || isManifestOutOfDate(manifest, finalNb, repoDirName, finalNotes, coverSha256)) {
+        if (anyRepoMutation || isManifestOutOfDate(manifest, finalNb, repoDirName, finalNotes, coverSha256, repoLayout)) {
             writeMergedManifest(
                 config = config,
                 remoteNbDir = remoteNbDir,
@@ -594,7 +700,8 @@ class WebDavSyncManager(
                 localNotes = finalNotes,
                 deletedNoteIds = deleteIdSet + deletedIdsThisSync,
                 coverRelPath = coverRelPath,
-                coverSha256 = coverSha256
+                coverSha256 = coverSha256,
+                repoLayout = repoLayout
             )
         }
 
@@ -604,6 +711,7 @@ class WebDavSyncManager(
             mergedCount = mergedCount,
             newNotesPulledCount = newNotesPulledCount,
             deletedRemotelyCount = deletedRemotelyCount,
+            cleanedMediaCount = cleanedMediaCount,
             conflictCount = conflictCount,
             cloudMissingCount = cloudMissingCount,
             failedCount = failedCount,
@@ -617,6 +725,7 @@ class WebDavSyncManager(
         notebook: Notebook,
         config: WebDavConfig,
         remoteNbDir: String,
+        repoLayout: String,
         siblingNotes: List<NoteMeta>,
         manifest: RemoteRepoManifest?,
         isManual: Boolean,
@@ -652,11 +761,25 @@ class WebDavSyncManager(
         )
 
         val sameAccount = note.lastSyncedConfigId == config.id
-        val prevFolderName = note.remoteFolderName
-        val desiredFolderName = resolveOrAllocateNoteFolderName(note, siblingNotes, manifest)
-        val targetNoteDir = "$remoteNbDir/$desiredFolderName"
-        val safeTitleFileName = "${ExportHelper.sanitizeFileName(note.title.ifBlank { "未命名笔记" })}.md"
-        val targetRemotePath = "$targetNoteDir/$safeTitleFileName"
+        val isFlat = repoLayout == RemoteRepoManifest.LAYOUT_FLAT
+        val desiredFolderName: String
+        val targetNoteDir: String
+        val mediaBaseDir: String
+        val safeTitleFileName: String
+        val targetRemotePath: String
+        if (isFlat) {
+            desiredFolderName = ""
+            targetNoteDir = remoteNbDir
+            mediaBaseDir = remoteNbDir
+            safeTitleFileName = resolveOrAllocateFlatMdFileName(note, siblingNotes, manifest)
+            targetRemotePath = "$remoteNbDir/$safeTitleFileName"
+        } else {
+            desiredFolderName = resolveOrAllocateNoteFolderName(note, siblingNotes, manifest)
+            targetNoteDir = "$remoteNbDir/$desiredFolderName"
+            mediaBaseDir = targetNoteDir
+            safeTitleFileName = "${ExportHelper.sanitizeFileName(note.title.ifBlank { "未命名笔记" })}.md"
+            targetRemotePath = "$targetNoteDir/$safeTitleFileName"
+        }
 
         val prevRemotePath = note.lastSyncedRemotePath
         val hasPreviousSnapshot = sameAccount && !prevRemotePath.isNullOrBlank() && !note.lastSyncedHash.isNullOrBlank()
@@ -687,20 +810,24 @@ class WebDavSyncManager(
         // Handle local title rename via server-side MOVE before content sync
         var movedRemotely = false
         if (sameAccount && !prevRemotePath.isNullOrBlank() && prevRemotePath != targetRemotePath && !forceReuploadIfMissing) {
-            val prevNoteDir = prevRemotePath.substringBeforeLast('/')
-            val prevFileName = prevRemotePath.substringAfterLast('/')
-            val prevSegments = prevRemotePath.trim('/').split('/')
-            if (prevSegments.size >= 4) {
-                val dirRes = if (prevNoteDir != targetNoteDir) {
-                    transport.move(config, prevNoteDir, targetNoteDir)
-                } else {
-                    WebDavOpResult(true, 200, "Same dir")
-                }
-                if (dirRes.success) {
-                    movedRemotely = if (prevFileName != safeTitleFileName) {
-                        transport.move(config, "$targetNoteDir/$prevFileName", targetRemotePath).success
+            if (isFlat && isFlatRemotePath(prevRemotePath)) {
+                movedRemotely = transport.move(config, prevRemotePath, targetRemotePath).success
+            } else if (!isFlat && !isFlatRemotePath(prevRemotePath)) {
+                val prevNoteDir = prevRemotePath.substringBeforeLast('/')
+                val prevFileName = prevRemotePath.substringAfterLast('/')
+                val prevSegments = prevRemotePath.trim('/').split('/')
+                if (prevSegments.size >= 4) {
+                    val dirRes = if (prevNoteDir != targetNoteDir) {
+                        transport.move(config, prevNoteDir, targetNoteDir)
                     } else {
-                        true
+                        WebDavOpResult(true, 200, "Same dir")
+                    }
+                    if (dirRes.success) {
+                        movedRemotely = if (prevFileName != safeTitleFileName) {
+                            transport.move(config, "$targetNoteDir/$prevFileName", targetRemotePath).success
+                        } else {
+                            true
+                        }
                     }
                 }
             }
@@ -709,7 +836,7 @@ class WebDavSyncManager(
             }
         }
 
-        // Probe target path for newly bound notes (in case cloud already has this folder)
+        // Probe target path for newly bound notes (in case cloud already has this file/folder)
         if (remoteStat == null && !forceReuploadIfMissing) {
             remoteStat = transport.stat(config, targetRemotePath)
             if (remoteStat is RemoteStatResult.Error) {
@@ -737,12 +864,12 @@ class WebDavSyncManager(
                     config = config,
                     notebookId = notebook.id,
                     noteId = note.id,
-                    targetNoteDir = targetNoteDir,
+                    mediaBaseDir = mediaBaseDir,
                     payload = prepared
                 )
             }
 
-            if (movedRemotely || healedMedia || note.remoteFolderName != desiredFolderName || note.cloudMissingOnLastSync) {
+            if (movedRemotely || healedMedia || note.remoteFolderName != desiredFolderName || note.lastSyncedRemotePath != targetRemotePath || note.cloudMissingOnLastSync) {
                 stateHolder.updateNoteSyncMetadata(
                     noteId = note.id,
                     configId = config.id,
@@ -760,7 +887,7 @@ class WebDavSyncManager(
 
             val msg = when {
                 healedMedia -> "已自动补传云端缺失的图片附件"
-                movedRemotely -> "已迁移云端笔记目录"
+                movedRemotely -> "已迁移云端笔记路径"
                 else -> "内容无变化，已同步"
             }
             setNoteState(note.id, SyncStatusKind.SYNCED, msg)
@@ -781,6 +908,7 @@ class WebDavSyncManager(
                 noteId = note.id,
                 remoteNbDir = remoteNbDir,
                 targetNoteDir = targetNoteDir,
+                mediaBaseDir = mediaBaseDir,
                 targetRemotePath = targetRemotePath,
                 desiredFolderName = desiredFolderName,
                 payload = prepared,
@@ -811,7 +939,7 @@ class WebDavSyncManager(
                         config = config,
                         notebookId = notebook.id,
                         noteId = note.id,
-                        targetNoteDir = targetNoteDir,
+                        mediaBaseDir = mediaBaseDir,
                         payload = prepared
                     )
                 }
@@ -819,6 +947,7 @@ class WebDavSyncManager(
                 if (movedRemotely ||
                     healedMedia ||
                     note.remoteFolderName != desiredFolderName ||
+                    note.lastSyncedRemotePath != targetRemotePath ||
                     note.cloudMissingOnLastSync ||
                     remoteFound.etag != note.lastSyncedEtag ||
                     remoteFound.lastModified != note.lastSyncedLastModified ||
@@ -841,7 +970,7 @@ class WebDavSyncManager(
 
                 val msg = when {
                     healedMedia -> "已自动补传云端缺失的图片附件"
-                    movedRemotely -> "已迁移云端笔记目录"
+                    movedRemotely -> "已迁移云端笔记路径"
                     else -> "内容无变化，已同步"
                 }
                 setNoteState(note.id, SyncStatusKind.SYNCED, msg)
@@ -859,6 +988,7 @@ class WebDavSyncManager(
                     noteId = note.id,
                     remoteNbDir = remoteNbDir,
                     targetNoteDir = targetNoteDir,
+                    mediaBaseDir = mediaBaseDir,
                     targetRemotePath = targetRemotePath,
                     desiredFolderName = desiredFolderName,
                     payload = prepared,
@@ -871,7 +1001,7 @@ class WebDavSyncManager(
         // S3: Local unchanged AND Cloud changed -> Pull remote directly (snapshot local first)
         if (!localChanged) {
             localStore.pushHistorySnapshot(notebook.id, note.id, "before_pull", prepared.fullMarkdown)
-            val (hydratedTitle, hydratedBody) = hydratePortableMarkdownToLocal(config, targetNoteDir, remotePortableMd)
+            val (hydratedTitle, hydratedBody) = hydratePortableMarkdownToLocal(config, mediaBaseDir, remotePortableMd)
             val manifestEntry = manifest?.notes?.find { it.noteId == note.id }
             val resolvedTagIds = manifestEntry?.let { resolveTagIdsFromManifest(it.tags) } ?: note.tagIds
             val resolvedPinned = manifestEntry?.isPinned ?: note.isPinned
@@ -918,7 +1048,7 @@ class WebDavSyncManager(
             val mergedPortable = mergeResult.mergedCleanText ?: remotePortableMd
             localStore.pushHistorySnapshot(notebook.id, note.id, "before_auto_merge", prepared.fullMarkdown)
 
-            val (mergedTitle, mergedBody) = hydratePortableMarkdownToLocal(config, targetNoteDir, mergedPortable)
+            val (mergedTitle, mergedBody) = hydratePortableMarkdownToLocal(config, mediaBaseDir, mergedPortable)
             val mergedPrepared = prepareNotePayload(mergedTitle, mergedBody, maxAttachmentSizeMb, localStore)
             val manifestEntry = manifest?.notes?.find { it.noteId == note.id }
             val resolvedTagIds = manifestEntry?.let { resolveTagIdsFromManifest(it.tags) } ?: note.tagIds
@@ -930,6 +1060,7 @@ class WebDavSyncManager(
                 noteId = note.id,
                 remoteNbDir = remoteNbDir,
                 targetNoteDir = targetNoteDir,
+                mediaBaseDir = mediaBaseDir,
                 targetRemotePath = targetRemotePath,
                 desiredFolderName = desiredFolderName,
                 payload = mergedPrepared,
@@ -950,7 +1081,7 @@ class WebDavSyncManager(
 
         // S5: True overlapping conflict -> cache remote in conflict/, keep BASE & local untouched
         localStore.writeConflictRemote(notebook.id, note.id, remotePortableMd)
-        prefetchRemoteMediaBestEffort(config, targetNoteDir, remotePortableMd)
+        prefetchRemoteMediaBestEffort(config, mediaBaseDir, remotePortableMd)
         stateHolder.updateNoteConflictState(note.id, hasConflict = true)
         val msg = "检测到同段冲突，点击「存在冲突」合并解决"
         setNoteState(note.id, SyncStatusKind.CONFLICT, msg)
@@ -971,6 +1102,7 @@ class WebDavSyncManager(
         desiredFolderName: String,
         payload: PreparedWebDavNotePayload,
         verifyMediaOnCloud: Boolean,
+        mediaBaseDir: String = targetNoteDir,
         customTagIds: List<String>? = null,
         customPinned: Boolean? = null,
         customLocalTitle: String? = null,
@@ -981,14 +1113,16 @@ class WebDavSyncManager(
             setNoteState(noteId, SyncStatusKind.FAILED, nbDirRes.message)
             return NoteSyncResult(false, message = nbDirRes.message)
         }
-        val noteDirRes = transport.ensureDirectory(config, targetNoteDir)
-        if (!noteDirRes.success) {
-            setNoteState(noteId, SyncStatusKind.FAILED, noteDirRes.message)
-            return NoteSyncResult(false, message = noteDirRes.message)
+        if (targetNoteDir != remoteNbDir) {
+            val noteDirRes = transport.ensureDirectory(config, targetNoteDir)
+            if (!noteDirRes.success) {
+                setNoteState(noteId, SyncStatusKind.FAILED, noteDirRes.message)
+                return NoteSyncResult(false, message = noteDirRes.message)
+            }
         }
 
         if (payload.attachmentsToUpload.isNotEmpty()) {
-            val mediaRemoteDir = "$targetNoteDir/media"
+            val mediaRemoteDir = "$mediaBaseDir/media"
             val mediaDirRes = transport.ensureDirectory(config, mediaRemoteDir)
             if (!mediaDirRes.success) {
                 setNoteState(noteId, SyncStatusKind.FAILED, mediaDirRes.message)
@@ -1017,7 +1151,7 @@ class WebDavSyncManager(
                     continue
                 }
 
-                val attRemotePath = "$targetNoteDir/${att.relativeMediaPath}"
+                val attRemotePath = "$mediaBaseDir/${att.relativeMediaPath}"
                 if (existsInCloudListing == null) {
                     when (transport.stat(config, attRemotePath)) {
                         is RemoteStatResult.Found -> {
@@ -1132,10 +1266,10 @@ class WebDavSyncManager(
         config: WebDavConfig,
         notebookId: String,
         noteId: String,
-        targetNoteDir: String,
+        mediaBaseDir: String,
         payload: PreparedWebDavNotePayload
     ): Boolean {
-        val mediaRemoteDir = "$targetNoteDir/media"
+        val mediaRemoteDir = "$mediaBaseDir/media"
         val existingFiles: Set<String> = when (val listRes = transport.listDirectoryDetailed(config, mediaRemoteDir)) {
             is RemoteListResult.Found -> listRes.entries.filter { !it.isDirectory }.map { it.displayName }.toSet()
             RemoteListResult.NotFound -> emptySet()
@@ -1154,13 +1288,178 @@ class WebDavSyncManager(
         var uploadedAny = false
         for (att in missingRefs) {
             val bytes = try { att.sourceFile.readBytes() } catch (_: Exception) { continue }
-            val putRes = transport.putBytes(config, "$targetNoteDir/${att.relativeMediaPath}", bytes, att.contentType)
+            val putRes = transport.putBytes(config, "$mediaBaseDir/${att.relativeMediaPath}", bytes, att.contentType)
             if (putRes.success) {
                 uploadedAny = true
                 localStore.markMediaSynced(notebookId, noteId, listOf(att.relativeMediaPath))
             }
         }
         return uploadedAny
+    }
+
+    private suspend fun pullNewFlatCloudNoteLocked(
+        config: WebDavConfig,
+        notebookId: String,
+        remoteNbDir: String,
+        mdFileName: String,
+        manifestEntry: RemoteRepoNoteEntry?
+    ): Boolean {
+        val remoteMdPath = "$remoteNbDir/$mdFileName"
+        val stat = transport.stat(config, remoteMdPath) as? RemoteStatResult.Found ?: return false
+        val mdBytes = transport.getBytes(config, remoteMdPath).getOrNull() ?: return false
+        val remotePortableMd = MarkdownDiff3Engine.normalizeLineEndings(mdBytes.toString(Charsets.UTF_8))
+
+        val (hydratedTitle, hydratedBody) = hydratePortableMarkdownToLocal(config, remoteNbDir, remotePortableMd)
+        val finalNoteId = manifestEntry?.noteId ?: UUID.randomUUID().toString()
+        val tagIds = manifestEntry?.let { resolveTagIdsFromManifest(it.tags) } ?: emptyList()
+        val isPinned = manifestEntry?.isPinned ?: false
+        val fallbackTitle = manifestEntry?.title ?: mdFileName.removeSuffix(".md").removeSuffix(".markdown")
+
+        localStore.writeBase(notebookId, finalNoteId, remotePortableMd)
+        val now = System.currentTimeMillis()
+        stateHolder.updateNoteFullFromSync(
+            noteId = finalNoteId,
+            notebookId = notebookId,
+            title = hydratedTitle.ifBlank { fallbackTitle },
+            bodyMarkdown = hydratedBody,
+            tagIds = tagIds,
+            isPinned = isPinned
+        ) { written ->
+            written.copy(
+                remoteFolderName = "",
+                lastSyncedConfigId = config.id,
+                lastSyncedHash = computeSha256Hex(remotePortableMd),
+                lastSyncedEtag = stat.etag,
+                lastSyncedLastModified = stat.lastModified,
+                lastSyncedContentLength = stat.contentLength ?: mdBytes.size.toLong(),
+                lastSyncedRemotePath = remoteMdPath,
+                lastSyncedAt = now,
+                cloudMissingOnLastSync = false,
+                hasSyncConflict = false
+            )
+        }
+        setNoteState(finalNoteId, SyncStatusKind.SYNCED, "已从云端拉取新笔记")
+        return true
+    }
+
+    private suspend fun cleanOrphanCloudMediaLocked(
+        config: WebDavConfig,
+        notebookId: String,
+        remoteNbDir: String,
+        repoLayout: String,
+        dirEntries: List<WebDavRemoteEntry>?,
+        manifest: RemoteRepoManifest?,
+        maxAttachmentSizeMb: Int
+    ): Int {
+        if (repoLayout != RemoteRepoManifest.LAYOUT_FLAT) return 0
+
+        val state = stateHolder.uiState.value
+        val notebook = state.notebooks.find { it.id == notebookId } ?: return 0
+        val localNotes = state.notes.filter { it.notebookId == notebookId }
+
+        // Guard 1: Abort if any note in this notebook has unresolved conflict or missing cloud file
+        if (localNotes.any { it.hasSyncConflict || it.cloudMissingOnLastSync }) {
+            return 0
+        }
+
+        // Guard 2: Abort if remote root or manifest contains any un-pulled .md file
+        val localFlatFiles = localNotes.mapNotNull {
+            it.lastSyncedRemotePath?.takeIf { p -> isFlatRemotePath(p) }?.substringAfterLast('/')?.lowercase()
+        }.toSet()
+        val localIds = localNotes.map { it.id }.toSet()
+        val pendingDeleteFiles = localStore.readPendingDeletes(notebookId).mapNotNull { del ->
+            del.remoteRelPath?.substringAfterLast('/')?.lowercase()
+        }.toSet()
+
+        val remoteListing = dirEntries ?: when (val res = transport.listDirectoryDetailed(config, remoteNbDir)) {
+            is RemoteListResult.Found -> res.entries
+            else -> return 0
+        }
+        val hasUnpulledRemoteMd = remoteListing.any { entry ->
+            !entry.isDirectory &&
+                !entry.displayName.startsWith(".") &&
+                (entry.displayName.endsWith(".md", true) || entry.displayName.endsWith(".markdown", true)) &&
+                entry.displayName.lowercase() !in localFlatFiles &&
+                entry.displayName.lowercase() !in pendingDeleteFiles
+        }
+        if (hasUnpulledRemoteMd) return 0
+
+        val hasUnpulledManifestNote = manifest?.notes?.any { entry ->
+            entry.noteId !in localIds &&
+                entry.remoteFolderName.isBlank() &&
+                entry.mdFileName.lowercase() !in pendingDeleteFiles
+        } == true
+        if (hasUnpulledManifestNote) return 0
+
+        // List shared media/ directory
+        val mediaDir = "$remoteNbDir/media"
+        val mediaEntries = when (val mList = transport.listDirectoryDetailed(config, mediaDir)) {
+            is RemoteListResult.Found -> mList.entries.filter { !it.isDirectory }
+            RemoteListResult.NotFound -> return 0
+            is RemoteListResult.Error -> return 0
+        }
+        if (mediaEntries.isEmpty()) return 0
+
+        val referencedFileNames = mutableSetOf<String>()
+        val wikiRegex = Regex("""!\[\[([^\[\]\r\n]+)]]""")
+        fun collectFromText(text: String) {
+            for (m in LINK_REGEX.findAll(text)) {
+                val rawInside = m.groupValues[3].trim()
+                val titleMatch = TITLE_SUFFIX_REGEX.matchEntire(rawInside)
+                val rawPathPart = (titleMatch?.groupValues?.get(1) ?: rawInside).trim()
+                    .removePrefix("<").removeSuffix(">").trim()
+                if (rawPathPart.lowercase().startsWith("media/")) {
+                    val name = rawPathPart.removePrefix("media/").substringAfterLast('/').lowercase()
+                    if (name.isNotBlank()) referencedFileNames.add(name)
+                }
+            }
+            for (m in wikiRegex.findAll(text)) {
+                val target = m.groupValues[1].substringBefore('|').trim()
+                if (target.lowercase().startsWith("media/")) {
+                    val name = target.removePrefix("media/").substringAfterLast('/').lowercase()
+                    if (name.isNotBlank()) referencedFileNames.add(name)
+                } else if (RelativeImageResolver.isImageExtension(target)) {
+                    val name = target.substringAfterLast('/').lowercase()
+                    if (name.isNotBlank()) referencedFileNames.add(name)
+                }
+            }
+        }
+
+        for (note in localNotes) {
+            val rawBody = stateHolder.repository.readNoteMarkdown(note)
+            collectFromText(rawBody)
+            val prepared = prepareNotePayload(note.title, rawBody, maxAttachmentSizeMb, localStore)
+            prepared.referencedMediaRelPaths.forEach { rel ->
+                val name = rel.substringAfterLast('/').lowercase()
+                if (name.isNotBlank()) referencedFileNames.add(name)
+            }
+            localStore.readConflictRemote(notebookId, note.id)?.let { collectFromText(it) }
+        }
+
+        val coverRel = computeLocalCoverMeta(notebook).first
+        if (coverRel != null && coverRel.lowercase().startsWith("media/")) {
+            referencedFileNames.add(coverRel.substringAfterLast('/').lowercase())
+        }
+
+        val orphans = mediaEntries.filter { it.displayName.lowercase() !in referencedFileNames }
+        if (orphans.isEmpty()) return 0
+
+        val removedRelPaths = mutableSetOf<String>()
+        for (orphan in orphans) {
+            val delRes = transport.delete(config, "$mediaDir/${orphan.displayName}")
+            if (delRes.success) {
+                removedRelPaths.add("media/${orphan.displayName}")
+            }
+        }
+
+        if (removedRelPaths.isNotEmpty()) {
+            localStore.removeSyncedMediaFromNotebook(notebookId, removedRelPaths)
+            transport.invalidateDirCache(config.id, mediaDir)
+            if (removedRelPaths.size == mediaEntries.size) {
+                transport.delete(config, mediaDir)
+            }
+        }
+        return removedRelPaths.size
     }
 
     private suspend fun pullNewCloudNoteLocked(
@@ -1322,26 +1621,52 @@ class WebDavSyncManager(
 
         val repoDirName = resolveOrAllocateRepoDirName(notebook, config)
         val remoteNbDir = "$ROOT_DIR/$repoDirName"
-        val folderName = note.remoteFolderName ?: resolveOrAllocateNoteFolderName(
-            note,
-            state.notes.filter { it.notebookId == notebook.id },
-            null
-        )
-        val targetNoteDir = "$remoteNbDir/$folderName"
-        val (hydratedTitle, hydratedBody) = hydratePortableMarkdownToLocal(config, targetNoteDir, resolvedPortableMarkdown)
+        val manifest = fetchRemoteManifest(config, remoteNbDir)
+        val siblingNotes = state.notes.filter { it.notebookId == notebook.id }
+        val dirEntries = (transport.listDirectoryDetailed(config, remoteNbDir) as? RemoteListResult.Found)?.entries.orEmpty()
+        val repoLayout = resolveNotebookLayout(notebook.id, manifest, dirEntries, siblingNotes)
+        val isFlat = repoLayout == RemoteRepoManifest.LAYOUT_FLAT
 
-        val finalFolderName = if (hydratedTitle != note.title) {
-            resolveOrAllocateNoteFolderName(
-                note.copy(title = hydratedTitle),
-                state.notes.filter { it.notebookId == notebook.id },
-                null
-            )
+        val folderName: String
+        val mediaBaseDir: String
+        if (isFlat) {
+            folderName = ""
+            mediaBaseDir = remoteNbDir
         } else {
-            folderName
+            folderName = note.remoteFolderName?.takeIf { it.isNotBlank() } ?: resolveOrAllocateNoteFolderName(
+                note,
+                siblingNotes,
+                manifest
+            )
+            mediaBaseDir = "$remoteNbDir/$folderName"
         }
-        val finalNoteDir = "$remoteNbDir/$finalFolderName"
-        val finalMdFile = "${ExportHelper.sanitizeFileName(hydratedTitle.ifBlank { "未命名笔记" })}.md"
-        val targetRemotePath = "$finalNoteDir/$finalMdFile"
+        val (hydratedTitle, hydratedBody) = hydratePortableMarkdownToLocal(config, mediaBaseDir, resolvedPortableMarkdown)
+
+        val finalFolderName: String
+        val finalNoteDir: String
+        val finalMediaBaseDir: String
+        val targetRemotePath: String
+        if (isFlat) {
+            finalFolderName = ""
+            finalNoteDir = remoteNbDir
+            finalMediaBaseDir = remoteNbDir
+            val finalMdFile = resolveOrAllocateFlatMdFileName(note.copy(title = hydratedTitle), siblingNotes, manifest)
+            targetRemotePath = "$remoteNbDir/$finalMdFile"
+        } else {
+            finalFolderName = if (hydratedTitle != note.title) {
+                resolveOrAllocateNoteFolderName(
+                    note.copy(title = hydratedTitle),
+                    siblingNotes,
+                    manifest
+                )
+            } else {
+                folderName
+            }
+            finalNoteDir = "$remoteNbDir/$finalFolderName"
+            finalMediaBaseDir = finalNoteDir
+            val finalMdFile = "${ExportHelper.sanitizeFileName(hydratedTitle.ifBlank { "未命名笔记" })}.md"
+            targetRemotePath = "$finalNoteDir/$finalMdFile"
+        }
 
         val prepared = prepareNotePayload(hydratedTitle, hydratedBody, state.webDavSettings.maxAttachmentSizeMb, localStore)
         val uploadRes = uploadPayloadToCloud(
@@ -1354,6 +1679,7 @@ class WebDavSyncManager(
             desiredFolderName = finalFolderName,
             payload = prepared,
             verifyMediaOnCloud = true,
+            mediaBaseDir = finalMediaBaseDir,
             customTagIds = note.tagIds,
             customPinned = note.isPinned,
             customLocalTitle = hydratedTitle,
@@ -1363,7 +1689,7 @@ class WebDavSyncManager(
             val finalState = stateHolder.uiState.value
             val nb = finalState.notebooks.find { it.id == notebook.id } ?: notebook
             val nbNotes = finalState.notes.filter { it.notebookId == notebook.id }
-            writeMergedManifest(config, remoteNbDir, nb, repoDirName, nbNotes, emptySet())
+            writeMergedManifest(config, remoteNbDir, nb, repoDirName, nbNotes, emptySet(), repoLayout = repoLayout)
         }
         return uploadRes
     }
@@ -1390,11 +1716,14 @@ class WebDavSyncManager(
 
         val manifest = fetchRemoteManifest(config, remoteNbDir)
         val siblings = state.notes.filter { it.notebookId == notebook.id }
+        val dirEntries = (transport.listDirectoryDetailed(config, remoteNbDir) as? RemoteListResult.Found)?.entries.orEmpty()
+        val repoLayout = resolveNotebookLayout(notebook.id, manifest, dirEntries, siblings)
         val res = syncSingleNoteLocked(
             note = note,
             notebook = notebook,
             config = config,
             remoteNbDir = remoteNbDir,
+            repoLayout = repoLayout,
             siblingNotes = siblings,
             manifest = manifest,
             isManual = true,
@@ -1405,7 +1734,7 @@ class WebDavSyncManager(
             val refreshed = stateHolder.uiState.value
             val nb = refreshed.notebooks.find { it.id == notebook.id } ?: notebook
             val nbNotes = refreshed.notes.filter { it.notebookId == notebook.id }
-            writeMergedManifest(config, remoteNbDir, nb, repoDirName, nbNotes, emptySet())
+            writeMergedManifest(config, remoteNbDir, nb, repoDirName, nbNotes, emptySet(), repoLayout = repoLayout)
         }
         res
     }
@@ -1447,83 +1776,176 @@ class WebDavSyncManager(
             val fromNb = state.notebooks.find { it.id == fromNotebookId }
             val toNb = state.notebooks.find { it.id == toNotebookId }
             val movedNote = state.notes.find { it.id == previousMeta.id } ?: return@withLock
-            val prevFolder = previousMeta.remoteFolderName
-                ?: previousMeta.lastSyncedRemotePath?.trim('/')?.split('/')?.getOrNull(2)
 
-            if (fromCfg != null && fromNb != null && !prevFolder.isNullOrBlank()) {
+            val prevRemotePath = previousMeta.lastSyncedRemotePath
+            val prevIsFlat = isFlatRemotePath(prevRemotePath)
+            val prevFolder = if (prevIsFlat) {
+                ""
+            } else {
+                previousMeta.remoteFolderName?.takeIf { it.isNotBlank() }
+                    ?: prevRemotePath?.trim('/')?.split('/')?.getOrNull(2).orEmpty()
+            }
+
+            if (fromCfg != null && fromNb != null && (prevIsFlat || prevFolder.isNotBlank())) {
                 val fromRepoDir = fromNb.remoteRepoDirName ?: resolveOrAllocateRepoDirName(fromNb, fromCfg)
-                val oldRemoteNoteDir = "$ROOT_DIR/$fromRepoDir/$prevFolder"
+                val fromNbDir = "$ROOT_DIR/$fromRepoDir"
+                val fromDeleteTarget = if (prevIsFlat) prevRemotePath!! else "$fromNbDir/$prevFolder"
+                val fromManifest = fetchRemoteManifest(fromCfg, fromNbDir)
+                val fromEntries = (transport.listDirectoryDetailed(fromCfg, fromNbDir) as? RemoteListResult.Found)?.entries.orEmpty()
+                val fromLayout = resolveNotebookLayout(fromNotebookId, fromManifest, fromEntries, state.notes.filter { it.notebookId == fromNotebookId })
 
                 if (toCfg != null && toNb != null && fromCfg.id == toCfg.id) {
-                    // Same WebDAV account -> MOVE entire note directory cleanly (zero re-upload!)
                     val toRepoDir = resolveOrAllocateRepoDirName(toNb, toCfg)
                     val toNbDir = "$ROOT_DIR/$toRepoDir"
                     transport.ensureDirectory(toCfg, toNbDir)
-                    val newFolder = resolveOrAllocateNoteFolderName(
-                        movedNote.copy(remoteFolderName = null),
-                        state.notes.filter { it.notebookId == toNotebookId },
-                        fetchRemoteManifest(toCfg, toNbDir)
-                    )
-                    val newRemoteNoteDir = "$toNbDir/$newFolder"
-                    val mvRes = transport.move(toCfg, oldRemoteNoteDir, newRemoteNoteDir)
-                    if (mvRes.success) {
-                        val mdName = previousMeta.lastSyncedRemotePath?.substringAfterLast('/')
-                            ?: "${ExportHelper.sanitizeFileName(movedNote.title)}.md"
-                        stateHolder.updateNoteSyncMetadata(
-                            noteId = movedNote.id,
-                            configId = toCfg.id,
-                            contentHash = movedNote.lastSyncedHash,
-                            etag = movedNote.lastSyncedEtag,
-                            remotePath = "$newRemoteNoteDir/$mdName",
-                            syncedAt = System.currentTimeMillis(),
-                            cloudMissing = false,
-                            remoteFolderName = newFolder,
-                            lastModified = movedNote.lastSyncedLastModified,
-                            contentLength = movedNote.lastSyncedContentLength,
-                            hasConflict = false
+                    val toManifest = fetchRemoteManifest(toCfg, toNbDir)
+                    val toEntries = (transport.listDirectoryDetailed(toCfg, toNbDir) as? RemoteListResult.Found)?.entries.orEmpty()
+                    val toSiblings = state.notes.filter { it.notebookId == toNotebookId }
+                    val toLayout = resolveNotebookLayout(toNotebookId, toManifest, toEntries, toSiblings)
+                    val toIsFlat = toLayout == RemoteRepoManifest.LAYOUT_FLAT
+
+                    if (prevIsFlat && toIsFlat) {
+                        val newMdFile = resolveOrAllocateFlatMdFileName(movedNote.copy(lastSyncedRemotePath = null), toSiblings, toManifest)
+                        val newRemotePath = "$toNbDir/$newMdFile"
+                        val body = stateHolder.repository.readNoteMarkdown(movedNote)
+                        val payload = prepareNotePayload(movedNote.title, body, state.webDavSettings.maxAttachmentSizeMb, localStore)
+                        if (payload.attachmentsToUpload.isNotEmpty()) {
+                            transport.ensureDirectory(toCfg, "$toNbDir/media")
+                            for (att in payload.attachmentsToUpload) {
+                                val destAtt = "$toNbDir/${att.relativeMediaPath}"
+                                if (transport.stat(toCfg, destAtt) !is RemoteStatResult.Found) {
+                                    val bytes = try { att.sourceFile.readBytes() } catch (_: Exception) {
+                                        transport.getBytes(fromCfg, "$fromNbDir/${att.relativeMediaPath}").getOrNull()
+                                    } ?: continue
+                                    transport.putBytes(toCfg, destAtt, bytes, att.contentType)
+                                }
+                            }
+                        }
+                        val mvRes = transport.move(toCfg, prevRemotePath!!, newRemotePath)
+                        if (mvRes.success) {
+                            stateHolder.updateNoteSyncMetadata(
+                                noteId = movedNote.id,
+                                configId = toCfg.id,
+                                contentHash = movedNote.lastSyncedHash,
+                                etag = movedNote.lastSyncedEtag,
+                                remotePath = newRemotePath,
+                                syncedAt = System.currentTimeMillis(),
+                                cloudMissing = false,
+                                remoteFolderName = "",
+                                lastModified = movedNote.lastSyncedLastModified,
+                                contentLength = movedNote.lastSyncedContentLength,
+                                hasConflict = false
+                            )
+                            writeMergedManifest(
+                                toCfg, toNbDir, toNb, toRepoDir,
+                                stateHolder.uiState.value.notes.filter { it.notebookId == toNotebookId },
+                                emptySet(),
+                                repoLayout = toLayout
+                            )
+                            writeMergedManifest(
+                                fromCfg, fromNbDir, fromNb, fromRepoDir,
+                                stateHolder.uiState.value.notes.filter { it.notebookId == fromNotebookId },
+                                setOf(movedNote.id),
+                                repoLayout = fromLayout
+                            )
+                            cleanOrphanCloudMediaLocked(
+                                config = fromCfg,
+                                notebookId = fromNotebookId,
+                                remoteNbDir = fromNbDir,
+                                repoLayout = fromLayout,
+                                dirEntries = null,
+                                manifest = fetchRemoteManifest(fromCfg, fromNbDir),
+                                maxAttachmentSizeMb = state.webDavSettings.maxAttachmentSizeMb
+                            )
+                            setNoteState(movedNote.id, SyncStatusKind.SYNCED, "已云端迁移至「${toNb.name}」")
+                            return@withLock
+                        }
+                    } else if (!prevIsFlat && !toIsFlat) {
+                        // Same WebDAV account, both nested -> MOVE entire note directory cleanly (zero re-upload!)
+                        val newFolder = resolveOrAllocateNoteFolderName(
+                            movedNote.copy(remoteFolderName = null),
+                            toSiblings,
+                            toManifest
                         )
-                        writeMergedManifest(
-                            toCfg, toNbDir, toNb, toRepoDir,
-                            stateHolder.uiState.value.notes.filter { it.notebookId == toNotebookId },
-                            emptySet()
-                        )
-                        writeMergedManifest(
-                            fromCfg, "$ROOT_DIR/$fromRepoDir", fromNb, fromRepoDir,
-                            stateHolder.uiState.value.notes.filter { it.notebookId == fromNotebookId },
-                            setOf(movedNote.id)
-                        )
-                        setNoteState(movedNote.id, SyncStatusKind.SYNCED, "已云端迁移至「${toNb.name}」")
-                        return@withLock
+                        val newRemoteNoteDir = "$toNbDir/$newFolder"
+                        val mvRes = transport.move(toCfg, fromDeleteTarget, newRemoteNoteDir)
+                        if (mvRes.success) {
+                            val mdName = prevRemotePath?.substringAfterLast('/')
+                                ?: "${ExportHelper.sanitizeFileName(movedNote.title)}.md"
+                            stateHolder.updateNoteSyncMetadata(
+                                noteId = movedNote.id,
+                                configId = toCfg.id,
+                                contentHash = movedNote.lastSyncedHash,
+                                etag = movedNote.lastSyncedEtag,
+                                remotePath = "$newRemoteNoteDir/$mdName",
+                                syncedAt = System.currentTimeMillis(),
+                                cloudMissing = false,
+                                remoteFolderName = newFolder,
+                                lastModified = movedNote.lastSyncedLastModified,
+                                contentLength = movedNote.lastSyncedContentLength,
+                                hasConflict = false
+                            )
+                            writeMergedManifest(
+                                toCfg, toNbDir, toNb, toRepoDir,
+                                stateHolder.uiState.value.notes.filter { it.notebookId == toNotebookId },
+                                emptySet(),
+                                repoLayout = toLayout
+                            )
+                            writeMergedManifest(
+                                fromCfg, fromNbDir, fromNb, fromRepoDir,
+                                stateHolder.uiState.value.notes.filter { it.notebookId == fromNotebookId },
+                                setOf(movedNote.id),
+                                repoLayout = fromLayout
+                            )
+                            setNoteState(movedNote.id, SyncStatusKind.SYNCED, "已云端迁移至「${toNb.name}」")
+                            return@withLock
+                        }
                     }
-                } else {
-                    // Moved to an unsynced notebook or different account -> DELETE old cloud directory
-                    val delRes = transport.delete(fromCfg, oldRemoteNoteDir)
-                    if (!delRes.success) {
-                        localStore.addPendingDelete(
-                            fromNotebookId,
-                            PendingRemoteDelete(previousMeta.id, prevFolder)
-                        )
-                    } else {
-                        writeMergedManifest(
-                            fromCfg, "$ROOT_DIR/$fromRepoDir", fromNb, fromRepoDir,
-                            stateHolder.uiState.value.notes.filter { it.notebookId == fromNotebookId },
-                            setOf(previousMeta.id)
-                        )
-                    }
-                    stateHolder.updateNoteSyncMetadata(
-                        noteId = movedNote.id,
-                        configId = null,
-                        contentHash = null,
-                        etag = null,
-                        remotePath = null,
-                        syncedAt = null,
-                        cloudMissing = false,
-                        remoteFolderName = null,
-                        lastModified = null,
-                        contentLength = null,
-                        hasConflict = false
-                    )
                 }
+
+                // Moved to unsynced notebook, different account, or mixed-layout fallback -> DELETE old cloud entry
+                val delRes = transport.delete(fromCfg, fromDeleteTarget)
+                if (!delRes.success) {
+                    localStore.addPendingDelete(
+                        fromNotebookId,
+                        PendingRemoteDelete(
+                            noteId = previousMeta.id,
+                            remoteFolderName = prevFolder,
+                            remoteRelPath = if (prevIsFlat) prevRemotePath else null
+                        )
+                    )
+                } else {
+                    writeMergedManifest(
+                        fromCfg, fromNbDir, fromNb, fromRepoDir,
+                        stateHolder.uiState.value.notes.filter { it.notebookId == fromNotebookId },
+                        setOf(previousMeta.id),
+                        repoLayout = fromLayout
+                    )
+                    if (prevIsFlat) {
+                        cleanOrphanCloudMediaLocked(
+                            config = fromCfg,
+                            notebookId = fromNotebookId,
+                            remoteNbDir = fromNbDir,
+                            repoLayout = fromLayout,
+                            dirEntries = null,
+                            manifest = fetchRemoteManifest(fromCfg, fromNbDir),
+                            maxAttachmentSizeMb = state.webDavSettings.maxAttachmentSizeMb
+                        )
+                    }
+                }
+                stateHolder.updateNoteSyncMetadata(
+                    noteId = movedNote.id,
+                    configId = null,
+                    contentHash = null,
+                    etag = null,
+                    remotePath = null,
+                    syncedAt = null,
+                    cloudMissing = false,
+                    remoteFolderName = null,
+                    lastModified = null,
+                    contentLength = null,
+                    hasConflict = false
+                )
             }
 
             if (toCfg != null) {
@@ -1536,27 +1958,50 @@ class WebDavSyncManager(
 
     suspend fun handleNoteDeletedLocally(deletedMeta: NoteMeta) {
         syncMutex.withLock {
-            val folderName = deletedMeta.remoteFolderName
-                ?: deletedMeta.lastSyncedRemotePath?.trim('/')?.split('/')?.getOrNull(2)
+            val prevRemotePath = deletedMeta.lastSyncedRemotePath
+            val isFlat = isFlatRemotePath(prevRemotePath)
+            val folderName = if (isFlat) {
+                ""
+            } else {
+                deletedMeta.remoteFolderName?.takeIf { it.isNotBlank() }
+                    ?: prevRemotePath?.trim('/')?.split('/')?.getOrNull(2).orEmpty()
+            }
             localStore.deleteNoteStore(deletedMeta.notebookId, deletedMeta.id)
             _syncStates.update { it - deletedMeta.id }
 
             val state = stateHolder.uiState.value
             val cfg = resolveNotebookConfig(deletedMeta.notebookId, state.notebooks, state.webDavConfigs)
-            if (cfg == null || folderName.isNullOrBlank()) return@withLock
+            if (cfg == null || (!isFlat && folderName.isBlank())) return@withLock
 
             localStore.addPendingDelete(
                 deletedMeta.notebookId,
-                PendingRemoteDelete(noteId = deletedMeta.id, remoteFolderName = folderName)
+                PendingRemoteDelete(
+                    noteId = deletedMeta.id,
+                    remoteFolderName = folderName,
+                    remoteRelPath = if (isFlat) prevRemotePath else null
+                )
             )
             val nb = state.notebooks.find { it.id == deletedMeta.notebookId } ?: return@withLock
             val repoDir = nb.remoteRepoDirName ?: localStore.readRepoState(nb.id).remoteRepoDirName ?: return@withLock
             val remoteNbDir = "$ROOT_DIR/$repoDir"
-            val delRes = transport.delete(cfg, "$remoteNbDir/$folderName")
+            val deleteTarget = if (isFlat) prevRemotePath!! else "$remoteNbDir/$folderName"
+            val delRes = transport.delete(cfg, deleteTarget)
             if (delRes.success) {
                 localStore.removePendingDelete(nb.id, deletedMeta.id)
                 val nbNotes = stateHolder.uiState.value.notes.filter { it.notebookId == nb.id }
-                writeMergedManifest(cfg, remoteNbDir, nb, repoDir, nbNotes, setOf(deletedMeta.id))
+                val layout = if (isFlat) RemoteRepoManifest.LAYOUT_FLAT else RemoteRepoManifest.LAYOUT_NESTED
+                writeMergedManifest(cfg, remoteNbDir, nb, repoDir, nbNotes, setOf(deletedMeta.id), repoLayout = layout)
+                if (isFlat) {
+                    cleanOrphanCloudMediaLocked(
+                        config = cfg,
+                        notebookId = nb.id,
+                        remoteNbDir = remoteNbDir,
+                        repoLayout = RemoteRepoManifest.LAYOUT_FLAT,
+                        dirEntries = null,
+                        manifest = fetchRemoteManifest(cfg, remoteNbDir),
+                        maxAttachmentSizeMb = state.webDavSettings.maxAttachmentSizeMb
+                    )
+                }
             }
         }
     }
@@ -1587,8 +2032,7 @@ class WebDavSyncManager(
             val nbDirName = ExportHelper.sanitizeFileName(nb?.name?.ifBlank { "默认分册" } ?: "默认分册")
             val remoteNbDir = "$ROOT_DIR/$nbDirName"
             val safeTitle = ExportHelper.sanitizeFileName(note.title.ifBlank { "未命名笔记" })
-            val targetNoteDir = "$remoteNbDir/$safeTitle"
-            val targetRemotePath = "$targetNoteDir/$safeTitle.md"
+            val targetRemotePath = "$remoteNbDir/$safeTitle.md"
 
             val body = stateHolder.repository.readNoteMarkdown(note)
             val payload = prepareNotePayload(note.title, body, state.webDavSettings.maxAttachmentSizeMb, localStore)
@@ -1597,21 +2041,16 @@ class WebDavSyncManager(
                 setNoteState(noteId, SyncStatusKind.FAILED, nbEnsure.message)
                 return@withLock NoteSyncResult(false, message = nbEnsure.message)
             }
-            val noteEnsure = transport.ensureDirectory(cfg, targetNoteDir)
-            if (!noteEnsure.success) {
-                setNoteState(noteId, SyncStatusKind.FAILED, noteEnsure.message)
-                return@withLock NoteSyncResult(false, message = noteEnsure.message)
-            }
 
             if (payload.attachmentsToUpload.isNotEmpty()) {
-                val mediaRes = transport.ensureDirectory(cfg, "$targetNoteDir/media")
+                val mediaRes = transport.ensureDirectory(cfg, "$remoteNbDir/media")
                 if (!mediaRes.success) {
                     setNoteState(noteId, SyncStatusKind.FAILED, mediaRes.message)
                     return@withLock NoteSyncResult(false, message = mediaRes.message)
                 }
                 for (att in payload.attachmentsToUpload) {
                     val bytes = try { att.sourceFile.readBytes() } catch (_: Exception) { continue }
-                    val putAtt = transport.putBytes(cfg, "$targetNoteDir/${att.relativeMediaPath}", bytes, att.contentType)
+                    val putAtt = transport.putBytes(cfg, "$remoteNbDir/${att.relativeMediaPath}", bytes, att.contentType)
                     if (!putAtt.success) {
                         setNoteState(noteId, SyncStatusKind.FAILED, putAtt.message)
                         return@withLock NoteSyncResult(false, message = putAtt.message)
@@ -1786,12 +2225,14 @@ class WebDavSyncManager(
 
         val importedNotes = mutableListOf<MistNoteRepository.ImportedNotebookNote>()
         for (entry in manifest.notes) {
-            val remoteMdPath = "$remoteNbDir/${entry.remoteFolderName}/${entry.mdFileName}"
+            val isEntryFlat = entry.remoteFolderName.isBlank()
+            val remoteNoteDir = if (isEntryFlat) remoteNbDir else "$remoteNbDir/${entry.remoteFolderName}"
+            val remoteMdPath = "$remoteNoteDir/${entry.mdFileName}"
             val mdBytes = transport.getBytes(config, remoteMdPath).getOrNull() ?: continue
             val portableMd = MarkdownDiff3Engine.normalizeLineEndings(mdBytes.toString(Charsets.UTF_8))
             val (title, body) = hydratePortableMarkdownToLocal(
                 config = config,
-                remoteNoteDir = "$remoteNbDir/${entry.remoteFolderName}",
+                remoteNoteDir = remoteNoteDir,
                 portableFullMd = portableMd
             )
             importedNotes.add(
@@ -1853,6 +2294,289 @@ class WebDavSyncManager(
             candidate = "${base}_$shortId"
         }
         return candidate
+    }
+
+    suspend fun migrateNotebookToFlatLayout(notebookId: String): WebDavOpResult = syncMutex.withLock {
+        val state = stateHolder.uiState.value
+        val notebook = state.notebooks.find { it.id == notebookId }
+            ?: return@withLock WebDavOpResult(false, 404, "未找到目标分册")
+        val config = resolveNotebookConfig(notebookId, state.notebooks, state.webDavConfigs)
+            ?: return@withLock WebDavOpResult(false, 400, "该分册尚未绑定 WebDAV 同步账号")
+        if (state.webDavSettings.wifiOnly && !wifiChecker()) {
+            return@withLock WebDavOpResult(false, 0, "已开启仅 Wi-Fi 同步，请连接 Wi-Fi 后升级")
+        }
+
+        val repoDirName = resolveOrAllocateRepoDirName(notebook, config)
+        val remoteNbDir = "$ROOT_DIR/$repoDirName"
+        val dirEntries = when (val listRes = transport.listDirectoryDetailed(config, remoteNbDir)) {
+            is RemoteListResult.Found -> listRes.entries
+            RemoteListResult.NotFound -> return@withLock WebDavOpResult(false, 404, "云端分册目录不存在，请先同步")
+            is RemoteListResult.Error -> return@withLock WebDavOpResult(false, listRes.code, listRes.message)
+        }
+
+        val manifest = fetchRemoteManifest(config, remoteNbDir)
+        val legacySubDirs = dirEntries.filter {
+            it.isDirectory &&
+                !it.displayName.startsWith(".") &&
+                !it.displayName.equals("media", ignoreCase = true)
+        }
+        val localNotes = stateHolder.uiState.value.notes.filter { it.notebookId == notebookId }
+        val hasNestedLocalNote = localNotes.any {
+            !it.remoteFolderName.isNullOrBlank() ||
+                (!it.lastSyncedRemotePath.isNullOrBlank() && !isFlatRemotePath(it.lastSyncedRemotePath))
+        }
+
+        if (legacySubDirs.isEmpty() && !hasNestedLocalNote) {
+            localStore.updateRepoLayout(notebookId, RemoteRepoManifest.LAYOUT_FLAT)
+            val refreshedNotes = stateHolder.uiState.value.notes.filter { it.notebookId == notebookId }
+            writeMergedManifest(config, remoteNbDir, notebook, repoDirName, refreshedNotes, emptySet(), repoLayout = RemoteRepoManifest.LAYOUT_FLAT)
+            val cleaned = cleanOrphanCloudMediaLocked(
+                config, notebookId, remoteNbDir, RemoteRepoManifest.LAYOUT_FLAT, null,
+                fetchRemoteManifest(config, remoteNbDir), state.webDavSettings.maxAttachmentSizeMb
+            )
+            return@withLock WebDavOpResult(true, 200, "当前分册已是平铺目录${if (cleaned > 0) "（清理冗余图 $cleaned 张）" else ""}")
+        }
+
+        val usedFlatNamesLower = dirEntries
+            .filter { !it.isDirectory && (it.displayName.endsWith(".md", true) || it.displayName.endsWith(".markdown", true)) }
+            .map { it.displayName.lowercase() }
+            .toMutableSet()
+
+        var migratedNotesCount = 0
+        var anyFailure: String? = null
+        val targetMediaDir = "$remoteNbDir/media"
+        var sharedMediaEnsured = false
+
+        for (sub in legacySubDirs) {
+            val subDir = "$remoteNbDir/${sub.displayName}"
+            val subEntries = when (val sRes = transport.listDirectoryDetailed(config, subDir)) {
+                is RemoteListResult.Found -> sRes.entries
+                RemoteListResult.NotFound -> continue
+                is RemoteListResult.Error -> {
+                    anyFailure = sRes.message
+                    continue
+                }
+            }
+
+            var subOk = true
+
+            // 1. Consolidate sub/media/* -> root/media/*
+            val subMediaEntry = subEntries.firstOrNull { it.isDirectory && it.displayName.equals("media", ignoreCase = true) }
+            if (subMediaEntry != null) {
+                val subMediaDir = "$subDir/${subMediaEntry.displayName}"
+                val mediaFiles = when (val mRes = transport.listDirectoryDetailed(config, subMediaDir)) {
+                    is RemoteListResult.Found -> mRes.entries.filter { !it.isDirectory }
+                    RemoteListResult.NotFound -> emptyList()
+                    is RemoteListResult.Error -> {
+                        subOk = false
+                        anyFailure = mRes.message
+                        emptyList()
+                    }
+                }
+                if (mediaFiles.isNotEmpty() && !sharedMediaEnsured) {
+                    val ensured = transport.ensureDirectory(config, targetMediaDir)
+                    if (!ensured.success) {
+                        subOk = false
+                        anyFailure = ensured.message
+                    } else {
+                        sharedMediaEnsured = true
+                    }
+                }
+                var allMediaMoved = subOk
+                if (subOk) {
+                    for (mf in mediaFiles) {
+                        val srcAtt = "$subMediaDir/${mf.displayName}"
+                        val dstAtt = "$targetMediaDir/${mf.displayName}"
+                        when (transport.stat(config, dstAtt)) {
+                            is RemoteStatResult.Found -> {
+                                // Already exists (deduplicated by content hash) -> remove duplicate
+                                if (!transport.delete(config, srcAtt).success) {
+                                    allMediaMoved = false
+                                }
+                            }
+                            RemoteStatResult.NotFound -> {
+                                val mvAtt = transport.move(config, srcAtt, dstAtt)
+                                if (!mvAtt.success) {
+                                    val bytes = transport.getBytes(config, srcAtt).getOrNull()
+                                    if (bytes != null && transport.putBytes(config, dstAtt, bytes, guessMimeType(extractExt(mf.displayName))).success) {
+                                        transport.delete(config, srcAtt)
+                                    } else {
+                                        allMediaMoved = false
+                                        anyFailure = mvAtt.message
+                                    }
+                                }
+                            }
+                            is RemoteStatResult.Error -> {
+                                allMediaMoved = false
+                            }
+                        }
+                    }
+                }
+                if (allMediaMoved) {
+                    transport.delete(config, subMediaDir)
+                } else {
+                    subOk = false
+                }
+            }
+
+            // 2. Move .md files -> root/<unique>.md
+            val mdFiles = subEntries.filter {
+                !it.isDirectory && (it.displayName.endsWith(".md", true) || it.displayName.endsWith(".markdown", true))
+            }
+            for (mf in mdFiles) {
+                val srcMd = "$subDir/${mf.displayName}"
+                val matchedLocal = stateHolder.uiState.value.notes.find { n ->
+                    n.notebookId == notebookId && (n.lastSyncedRemotePath == srcMd || n.remoteFolderName == sub.displayName)
+                } ?: manifest?.notes?.find { it.remoteFolderName == sub.displayName }?.let { entry ->
+                    stateHolder.uiState.value.notes.find { it.id == entry.noteId }
+                }
+
+                val targetMdName = if (mf.displayName.lowercase() !in usedFlatNamesLower) {
+                    mf.displayName
+                } else {
+                    val stem = mf.displayName.removeSuffix(".md").removeSuffix(".markdown")
+                    val ext = if (mf.displayName.endsWith(".markdown", true)) ".markdown" else ".md"
+                    val shortId = (matchedLocal?.id ?: UUID.randomUUID().toString()).take(4)
+                    var candidate = "${stem}_$shortId$ext"
+                    var idx = 2
+                    while (candidate.lowercase() in usedFlatNamesLower) {
+                        candidate = "${stem}_${shortId}_$idx$ext"
+                        idx++
+                    }
+                    candidate
+                }
+                val dstMd = "$remoteNbDir/$targetMdName"
+                val mvMd = transport.move(config, srcMd, dstMd)
+                if (mvMd.success) {
+                    usedFlatNamesLower.add(targetMdName.lowercase())
+                    migratedNotesCount++
+                    if (matchedLocal != null) {
+                        stateHolder.updateNoteSyncMetadata(
+                            noteId = matchedLocal.id,
+                            configId = config.id,
+                            contentHash = matchedLocal.lastSyncedHash,
+                            etag = matchedLocal.lastSyncedEtag,
+                            remotePath = dstMd,
+                            syncedAt = matchedLocal.lastSyncedAt ?: System.currentTimeMillis(),
+                            cloudMissing = false,
+                            remoteFolderName = "",
+                            lastModified = matchedLocal.lastSyncedLastModified,
+                            contentLength = matchedLocal.lastSyncedContentLength,
+                            hasConflict = matchedLocal.hasSyncConflict
+                        )
+                    }
+                } else {
+                    subOk = false
+                    anyFailure = mvMd.message
+                }
+            }
+
+            // 3. Delete empty legacy subfolder ONLY if everything succeeded and nothing remains inside
+            if (subOk) {
+                val leftover = (transport.listDirectoryDetailed(config, subDir) as? RemoteListResult.Found)?.entries
+                    ?.filterNot { it.displayName.startsWith(".") }
+                if (leftover.isNullOrEmpty()) {
+                    transport.delete(config, subDir)
+                }
+            }
+        }
+
+        if (anyFailure != null) {
+            return@withLock WebDavOpResult(false, 500, "部分文件迁移失败（可重试继续完成）：$anyFailure")
+        }
+
+        localStore.updateRepoLayout(notebookId, RemoteRepoManifest.LAYOUT_FLAT)
+        localStore.clearNotebookCaches(notebookId)
+        transport.invalidateDirCache(config.id, remoteNbDir)
+
+        val finalState = stateHolder.uiState.value
+        val finalNb = finalState.notebooks.find { it.id == notebookId } ?: notebook
+        val finalNotes = finalState.notes.filter { it.notebookId == notebookId }
+        writeMergedManifest(
+            config = config,
+            remoteNbDir = remoteNbDir,
+            notebook = finalNb,
+            repoDirName = repoDirName,
+            localNotes = finalNotes,
+            deletedNoteIds = emptySet(),
+            repoLayout = RemoteRepoManifest.LAYOUT_FLAT
+        )
+        val cleaned = cleanOrphanCloudMediaLocked(
+            config = config,
+            notebookId = notebookId,
+            remoteNbDir = remoteNbDir,
+            repoLayout = RemoteRepoManifest.LAYOUT_FLAT,
+            dirEntries = null,
+            manifest = fetchRemoteManifest(config, remoteNbDir),
+            maxAttachmentSizeMb = finalState.webDavSettings.maxAttachmentSizeMb
+        )
+        val cleanHint = if (cleaned > 0) "，清理冗余图 $cleaned 张" else ""
+        WebDavOpResult(true, 200, "已升级为平铺目录（迁移 $migratedNotesCount 篇笔记$cleanHint）")
+    }
+
+    private fun resolveNotebookLayout(
+        notebookId: String,
+        manifest: RemoteRepoManifest?,
+        dirEntries: List<WebDavRemoteEntry>,
+        localNotes: List<NoteMeta>
+    ): String {
+        val repoState = localStore.readRepoState(notebookId)
+        val hasLegacySubdirs = hasLegacyRemoteSubdirs(dirEntries)
+        val resolved = when {
+            manifest != null && manifest.repoLayout == RemoteRepoManifest.LAYOUT_FLAT -> RemoteRepoManifest.LAYOUT_FLAT
+            manifest != null && (manifest.notes.any { it.remoteFolderName.isNotBlank() } || hasLegacySubdirs) -> RemoteRepoManifest.LAYOUT_NESTED
+            repoState.repoLayout == RemoteRepoManifest.LAYOUT_FLAT -> RemoteRepoManifest.LAYOUT_FLAT
+            repoState.repoLayout == RemoteRepoManifest.LAYOUT_NESTED -> RemoteRepoManifest.LAYOUT_NESTED
+            localNotes.any { !it.remoteFolderName.isNullOrBlank() || (!it.lastSyncedRemotePath.isNullOrBlank() && !isFlatRemotePath(it.lastSyncedRemotePath)) } -> RemoteRepoManifest.LAYOUT_NESTED
+            localNotes.any { isFlatRemotePath(it.lastSyncedRemotePath) } -> RemoteRepoManifest.LAYOUT_FLAT
+            hasLegacySubdirs -> RemoteRepoManifest.LAYOUT_NESTED
+            else -> RemoteRepoManifest.LAYOUT_FLAT
+        }
+        if (repoState.repoLayout != resolved) {
+            localStore.updateRepoLayout(notebookId, resolved)
+        }
+        return resolved
+    }
+
+    private fun resolveOrAllocateFlatMdFileName(
+        note: NoteMeta,
+        siblingNotes: List<NoteMeta>,
+        manifest: RemoteRepoManifest?
+    ): String {
+        val safeTitle = ExportHelper.sanitizeFileName(note.title.ifBlank { "未命名笔记" })
+        val existingFile = note.lastSyncedRemotePath?.takeIf { isFlatRemotePath(it) }?.substringAfterLast('/')
+        if (existingFile != null) {
+            val stem = existingFile.removeSuffix(".md").removeSuffix(".markdown")
+            if (stem == safeTitle || stem.startsWith("${safeTitle}_")) {
+                return existingFile
+            }
+        }
+
+        val takenNames = mutableSetOf<String>()
+        for (sib in siblingNotes) {
+            if (sib.id == note.id) continue
+            val sibName = sib.lastSyncedRemotePath?.takeIf { isFlatRemotePath(it) }?.substringAfterLast('/')
+                ?: "${ExportHelper.sanitizeFileName(sib.title.ifBlank { "未命名笔记" })}.md"
+            takenNames.add(sibName.lowercase())
+        }
+        manifest?.notes?.forEach { entry ->
+            if (entry.noteId != note.id && entry.remoteFolderName.isBlank() && entry.mdFileName.isNotBlank()) {
+                takenNames.add(entry.mdFileName.lowercase())
+            }
+        }
+
+        val baseCandidate = "$safeTitle.md"
+        if (baseCandidate.lowercase() !in takenNames) return baseCandidate
+
+        val shortId = note.id.take(4).ifBlank { "0000" }
+        val idCandidate = "${safeTitle}_$shortId.md"
+        if (idCandidate.lowercase() !in takenNames) return idCandidate
+
+        var idx = 2
+        while ("${safeTitle}_${shortId}_$idx.md".lowercase() in takenNames) {
+            idx++
+        }
+        return "${safeTitle}_${shortId}_$idx.md"
     }
 
     private fun resolveOrAllocateNoteFolderName(
@@ -1980,12 +2704,14 @@ class WebDavSyncManager(
         notebook: Notebook,
         repoDirName: String,
         localNotes: List<NoteMeta>,
-        localCoverSha256: String? = computeLocalCoverMeta(notebook).second
+        localCoverSha256: String? = computeLocalCoverMeta(notebook).second,
+        repoLayout: String = RemoteRepoManifest.LAYOUT_NESTED
     ): Boolean {
         if (remoteManifest == null) return true
         if (remoteManifest.notebookId != notebook.id ||
             remoteManifest.notebookName != notebook.name ||
             remoteManifest.remoteRepoDirName != repoDirName ||
+            remoteManifest.repoLayout != repoLayout ||
             remoteManifest.subtitle != notebook.subtitle ||
             remoteManifest.themeColor != notebook.themeColor ||
             remoteManifest.coverPattern != notebook.coverPattern.name ||
@@ -1996,12 +2722,16 @@ class WebDavSyncManager(
         val tagMap = stateHolder.uiState.value.globalTags.associateBy { it.id }
         val remoteById = remoteManifest.notes.associateBy { it.noteId }
         for (n in localNotes) {
-            val folderName = n.remoteFolderName ?: continue
+            if (n.lastSyncedRemotePath.isNullOrBlank() && n.remoteFolderName.isNullOrBlank()) continue
+            val folderName = n.remoteFolderName.orEmpty()
+            val expectedMdFile = n.lastSyncedRemotePath?.substringAfterLast('/')
+                ?: "${ExportHelper.sanitizeFileName(n.title.ifBlank { "未命名笔记" })}.md"
             val r = remoteById[n.id] ?: return true
             val tagSnaps = n.tagIds.mapNotNull { tid ->
                 tagMap[tid]?.let { RemoteTagSnapshot(it.name, it.colorArgb) }
             }
             if (r.remoteFolderName != folderName ||
+                r.mdFileName != expectedMdFile ||
                 r.title != n.title ||
                 r.isPinned != n.isPinned ||
                 r.tags != tagSnaps ||
@@ -2026,7 +2756,8 @@ class WebDavSyncManager(
         localNotes: List<NoteMeta>,
         deletedNoteIds: Set<String>,
         coverRelPath: String? = computeLocalCoverMeta(notebook).first,
-        coverSha256: String? = computeLocalCoverMeta(notebook).second
+        coverSha256: String? = computeLocalCoverMeta(notebook).second,
+        repoLayout: String = localStore.readRepoState(notebook.id).repoLayout ?: RemoteRepoManifest.LAYOUT_NESTED
     ) {
         val remoteManifest = fetchRemoteManifest(config, remoteNbDir)
         val tagMap = stateHolder.uiState.value.globalTags.associateBy { it.id }
@@ -2040,7 +2771,8 @@ class WebDavSyncManager(
 
         for (n in localNotes) {
             if (n.id in deletedNoteIds) continue
-            val folderName = n.remoteFolderName ?: continue
+            if (n.lastSyncedRemotePath.isNullOrBlank() && n.remoteFolderName.isNullOrBlank()) continue
+            val folderName = if (repoLayout == RemoteRepoManifest.LAYOUT_FLAT) "" else n.remoteFolderName.orEmpty()
             val mdFileName = n.lastSyncedRemotePath?.substringAfterLast('/')
                 ?: "${ExportHelper.sanitizeFileName(n.title.ifBlank { "未命名笔记" })}.md"
             val tagSnaps = n.tagIds.mapNotNull { tid ->
@@ -2070,6 +2802,7 @@ class WebDavSyncManager(
             coverImageRelPath = coverRelPath,
             coverImageSha256 = coverSha256,
             notebookMetaUpdatedAt = notebook.updatedAt,
+            repoLayout = repoLayout,
             notes = entriesById.values.toList()
         )
         transport.putBytes(

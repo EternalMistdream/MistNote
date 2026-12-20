@@ -356,7 +356,7 @@ class WebDavVcsSyncTest {
             assertEquals(0, h.transport.putCount)
 
             // S3: Simulate PC Typora editing remote .md directly WITHOUT touching `.mistnote-repo.json`
-            h.transport.seedFile("MistNote/默认分册/算法笔记/算法笔记.md", "# 算法笔记\n\nLine A\nLine B (from PC)\nLine C")
+            h.transport.seedFile("MistNote/默认分册/算法笔记.md", "# 算法笔记\n\nLine A\nLine B (from PC)\nLine C")
             val s3 = h.manager.syncNotebookRepo("nb_1", isManual = true)
             assertEquals(1, s3.pulledCount)
 
@@ -382,7 +382,7 @@ class WebDavVcsSyncTest {
             h.stateHolder.saveNoteSnapshot(meta.id, NoteSnapshot("双端协作", "Section 1 (phone)\n\nSection 2\n\nSection 3", "nb_1", emptyList()))
 
             // Remote edits Section 3
-            h.transport.seedFile("MistNote/默认分册/双端协作/双端协作.md", "# 双端协作\n\nSection 1\n\nSection 2\n\nSection 3 (pc)")
+            h.transport.seedFile("MistNote/默认分册/双端协作.md", "# 双端协作\n\nSection 1\n\nSection 2\n\nSection 3 (pc)")
 
             val summary = h.manager.syncNotebookRepo("nb_1", isManual = true)
             assertEquals(1, summary.mergedCount)
@@ -391,7 +391,7 @@ class WebDavVcsSyncTest {
             val mergedLocal = h.repo.readNoteMarkdown(h.stateHolder.uiState.value.notes.single())
             assertEquals("Section 1 (phone)\n\nSection 2\n\nSection 3 (pc)", mergedLocal)
 
-            val remoteText = h.transport.files["MistNote/默认分册/双端协作/双端协作.md"]!!.bytes.toString(Charsets.UTF_8)
+            val remoteText = h.transport.files["MistNote/默认分册/双端协作.md"]!!.bytes.toString(Charsets.UTF_8)
             assertTrue(remoteText.contains("Section 1 (phone)") && remoteText.contains("Section 3 (pc)"))
         }
     }
@@ -403,7 +403,7 @@ class WebDavVcsSyncTest {
             h.manager.syncNotebookRepo("nb_1", isManual = true)
 
             h.stateHolder.saveNoteSnapshot("n1", NoteSnapshot("冲突测试", "Line 1\nPhone Edit\nLine 3", "nb_1", emptyList()))
-            h.transport.seedFile("MistNote/默认分册/冲突测试/冲突测试.md", "# 冲突测试\n\nLine 1\nPC Edit\nLine 3")
+            h.transport.seedFile("MistNote/默认分册/冲突测试.md", "# 冲突测试\n\nLine 1\nPC Edit\nLine 3")
 
             // S5: Conflict detected, local untouched
             val s5 = h.manager.syncNotebookRepo("nb_1", isManual = true)
@@ -425,7 +425,7 @@ class WebDavVcsSyncTest {
 
             // Now test Advanced block merge resolution on a second conflict
             h.stateHolder.saveNoteSnapshot("n1", NoteSnapshot("冲突测试", "Line 1\nLocal A\nLine 3", "nb_1", emptyList()))
-            h.transport.seedFile("MistNote/默认分册/冲突测试/冲突测试.md", "# 冲突测试\n\nLine 1\nRemote B\nLine 3")
+            h.transport.seedFile("MistNote/默认分册/冲突测试.md", "# 冲突测试\n\nLine 1\nRemote B\nLine 3")
             h.manager.syncNotebookRepo("nb_1", isManual = true)
             val ctx = h.manager.getConflictContext("n1")!!
             assertTrue(ctx.mergeResult.hasConflicts)
@@ -448,19 +448,19 @@ class WebDavVcsSyncTest {
             h.manager.syncNotebookRepo("nb_1", isManual = true)
             assertTrue(h.localStore.readSyncedMediaSet("nb_1", "n1").isNotEmpty())
 
-            // Cloud force-deletes entire note folder
-            h.transport.removePath("MistNote/默认分册/强删自愈")
+            // Cloud force-deletes remote flat note file
+            h.transport.removePath("MistNote/默认分册/强删自愈.md")
             val s7 = h.manager.syncNotebookRepo("nb_1", isManual = true)
             assertEquals(1, s7.cloudMissingCount)
             assertTrue(h.stateHolder.uiState.value.notes.single().cloudMissingOnLastSync)
             assertTrue(h.localStore.readSyncedMediaSet("nb_1", "n1").isEmpty())
 
-            // S8: User clicks "重新上传恢复" -> restores both .md and media/
+            // S8: User clicks "重新上传恢复" -> restores both .md and shared media/
             val s8 = h.manager.restoreMissingNoteToCloud("n1")
             assertTrue(s8.success)
             assertFalse(h.stateHolder.uiState.value.notes.single().cloudMissingOnLastSync)
-            assertTrue(h.transport.files.keys.any { it.startsWith("MistNote/默认分册/强删自愈/media/") })
-            assertTrue("MistNote/默认分册/强删自愈/强删自愈.md" in h.transport.files)
+            assertTrue(h.transport.files.keys.any { it.startsWith("MistNote/默认分册/media/") })
+            assertTrue("MistNote/默认分册/强删自愈.md" in h.transport.files)
         }
     }
 
@@ -532,9 +532,12 @@ class WebDavVcsSyncTest {
 
             val n1 = h.stateHolder.uiState.value.notes.single { it.id == "aaaa1111" }
             val n2 = h.stateHolder.uiState.value.notes.single { it.id == "bbbb2222" }
-            assertFalse(n1.remoteFolderName == n2.remoteFolderName)
+            assertEquals("", n1.remoteFolderName)
+            assertEquals("", n2.remoteFolderName)
+            assertFalse(n1.lastSyncedRemotePath == n2.lastSyncedRemotePath)
             assertTrue(
-                n1.remoteFolderName == "同名笔记_aaaa" || n2.remoteFolderName == "同名笔记_bbbb"
+                n1.lastSyncedRemotePath == "MistNote/默认分册/同名笔记_aaaa.md" ||
+                    n2.lastSyncedRemotePath == "MistNote/默认分册/同名笔记_bbbb.md"
             )
 
             val manifestRaw = h.transport.files["MistNote/默认分册/.mistnote-repo.json"]!!.bytes.toString(Charsets.UTF_8)
@@ -786,6 +789,142 @@ class WebDavVcsSyncTest {
             assertFalse(second.pulledFromCloud)
             assertTrue("Expected no markdown PUT, got ${h.transport.putPaths}", h.transport.putPaths.none { it.endsWith(".md") })
             assertEquals(0, h.localStore.listHistorySnapshots("nb_1", note.id).size)
+        }
+    }
+
+    @Test
+    fun flatLayout_newNotebookSyncsFlatMdAndSharedMediaWithCrossNoteDedup() = runBlocking {
+        createHarness().use { h ->
+            val sharedImg = File(h.rootDir, "shared.png").apply { writeBytes(byteArrayOf(11, 22, 33, 44, 55)) }
+            val imgHash = LocalSyncRepoStore.computeSha256Hex(sharedImg.readBytes()).take(24)
+            h.stateHolder.createNoteWithId("n1", "nb_1", "笔记一", "![a](${sharedImg.absolutePath})")
+            h.stateHolder.createNoteWithId("n2", "nb_1", "笔记二", "![b](${sharedImg.absolutePath})")
+
+            val sum = h.manager.syncNotebookRepo("nb_1", isManual = true)
+            assertEquals(2, sum.uploadedCount)
+
+            val expectedMediaPath = "MistNote/默认分册/media/$imgHash.png"
+            assertTrue("Expected flat note 1", "MistNote/默认分册/笔记一.md" in h.transport.files)
+            assertTrue("Expected flat note 2", "MistNote/默认分册/笔记二.md" in h.transport.files)
+            assertTrue("Expected shared media", expectedMediaPath in h.transport.files)
+            // Media file should be uploaded ONCE across both notes (cross-note deduplication)
+            assertEquals(1, h.transport.putPaths.count { it == expectedMediaPath })
+
+            val manifestRaw = h.transport.files["MistNote/默认分册/.mistnote-repo.json"]!!.bytes.toString(Charsets.UTF_8)
+            val parsedManifest = RemoteRepoManifest.fromJson(manifestRaw)!!
+            assertEquals(RemoteRepoManifest.LAYOUT_FLAT, parsedManifest.repoLayout)
+            assertTrue(parsedManifest.notes.all { it.remoteFolderName.isEmpty() })
+        }
+    }
+
+    @Test
+    fun orphanMediaGc_deletesUnreferencedImageOnSyncAndKeepsReferencedImage() = runBlocking {
+        createHarness().use { h ->
+            val keepImg = File(h.rootDir, "keep.png").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+            val dropImg = File(h.rootDir, "drop.png").apply { writeBytes(byteArrayOf(9, 8, 7, 6)) }
+            val keepHash = LocalSyncRepoStore.computeSha256Hex(keepImg.readBytes()).take(24)
+            val dropHash = LocalSyncRepoStore.computeSha256Hex(dropImg.readBytes()).take(24)
+
+            h.stateHolder.createNoteWithId("n1", "nb_1", "保留图笔记", "![keep](${keepImg.absolutePath})")
+            h.stateHolder.createNoteWithId("n2", "nb_1", "删图笔记", "![keep](${keepImg.absolutePath}) ![drop](${dropImg.absolutePath})")
+            h.manager.syncNotebookRepo("nb_1", isManual = true)
+
+            val keepPath = "MistNote/默认分册/media/$keepHash.png"
+            val dropPath = "MistNote/默认分册/media/$dropHash.png"
+            assertTrue(keepPath in h.transport.files)
+            assertTrue(dropPath in h.transport.files)
+
+            // Remove dropImg from n2 and also seed a stray orphan image in shared media/
+            h.stateHolder.saveNoteSnapshot("n2", NoteSnapshot("删图笔记", "![keep](${keepImg.absolutePath})", "nb_1", emptyList()))
+            val strayPath = "MistNote/默认分册/media/stray_orphan_deadbeef.png"
+            h.transport.seedFile(strayPath, byteArrayOf(7, 7, 7))
+
+            val sum = h.manager.syncNotebookRepo("nb_1", isManual = true)
+            assertEquals(2, sum.cleanedMediaCount)
+            assertTrue("Referenced image must remain", keepPath in h.transport.files)
+            assertFalse("Unreferenced image must be deleted", dropPath in h.transport.files)
+            assertFalse("Stray orphan must be deleted", strayPath in h.transport.files)
+            assertTrue(sum.toUserSummary().contains("清理冗余图 2"))
+        }
+    }
+
+    @Test
+    fun orphanMediaGc_skipsDeletionWhenNotebookHasUnresolvedConflict() = runBlocking {
+        createHarness().use { h ->
+            val img = File(h.rootDir, "conflict_pic.png").apply { writeBytes(byteArrayOf(3, 1, 4, 1, 5)) }
+            val imgHash = LocalSyncRepoStore.computeSha256Hex(img.readBytes()).take(24)
+            h.stateHolder.createNoteWithId("n1", "nb_1", "冲突保护", "![pic](${img.absolutePath})\nOriginal")
+            h.manager.syncNotebookRepo("nb_1", isManual = true)
+
+            val mediaPath = "MistNote/默认分册/media/$imgHash.png"
+            val orphanPath = "MistNote/默认分册/media/orphan_waiting.png"
+            h.transport.seedFile(orphanPath, byteArrayOf(9, 9, 9))
+
+            // Create conflict on n1
+            h.stateHolder.saveNoteSnapshot("n1", NoteSnapshot("冲突保护", "Local edit", "nb_1", emptyList()))
+            h.transport.seedFile("MistNote/默认分册/冲突保护.md", "# 冲突保护\n\nRemote edit")
+
+            val sum = h.manager.syncNotebookRepo("nb_1", isManual = true)
+            assertEquals(1, sum.conflictCount)
+            assertEquals(0, sum.cleanedMediaCount)
+            assertTrue("Must NOT GC during unresolved conflict", mediaPath in h.transport.files)
+            assertTrue("Must NOT GC orphan during unresolved conflict", orphanPath in h.transport.files)
+        }
+    }
+
+    @Test
+    fun migrateNotebookToFlatLayout_migratesLegacyNestedRepoSafelyAndIdempotently() = runBlocking {
+        createHarness().use { h ->
+            val imgBytes = byteArrayOf(12, 34, 56, 78)
+            val imgHash = LocalSyncRepoStore.computeSha256Hex(imgBytes).take(24)
+            val imgRel = "media/$imgHash.png"
+
+            // Seed a legacy nested repo with two notes sharing the same image hash + one orphan image
+            val orphanBytes = byteArrayOf(99, 88, 77)
+            val orphanHash = LocalSyncRepoStore.computeSha256Hex(orphanBytes).take(24)
+            val legacyManifest = RemoteRepoManifest(
+                notebookId = "nb_1",
+                notebookName = "默认分册",
+                remoteRepoDirName = "默认分册",
+                repoLayout = RemoteRepoManifest.LAYOUT_NESTED,
+                notes = listOf(
+                    RemoteRepoNoteEntry("n1", "旧笔记一", "旧笔记一.md", "旧笔记一"),
+                    RemoteRepoNoteEntry("n2", "旧笔记二", "旧笔记二.md", "旧笔记二")
+                )
+            )
+            h.transport.seedFile("MistNote/默认分册/.mistnote-repo.json", legacyManifest.toJson())
+            h.transport.seedFile("MistNote/默认分册/旧笔记一/旧笔记一.md", "# 旧笔记一\n\n![img]($imgRel)")
+            h.transport.seedFile("MistNote/默认分册/旧笔记一/$imgRel", imgBytes)
+            h.transport.seedFile("MistNote/默认分册/旧笔记二/旧笔记二.md", "# 旧笔记二\n\n![img]($imgRel)")
+            h.transport.seedFile("MistNote/默认分册/旧笔记二/$imgRel", imgBytes)
+            h.transport.seedFile("MistNote/默认分册/旧笔记二/media/$orphanHash.png", orphanBytes)
+
+            // Sync pulls legacy nested repo while keeping nested layout
+            val pullSum = h.manager.syncNotebookRepo("nb_1", isManual = true)
+            assertEquals(2, pullSum.newNotesPulledCount)
+            assertTrue(h.manager.isNotebookUsingLegacyNestedLayout("nb_1"))
+
+            // One-tap upgrade to flat layout
+            val migrateRes = h.manager.migrateNotebookToFlatLayout("nb_1")
+            assertTrue("Expected success: ${migrateRes.message}", migrateRes.success)
+            assertFalse(h.manager.isNotebookUsingLegacyNestedLayout("nb_1"))
+
+            assertTrue("MistNote/默认分册/旧笔记一.md" in h.transport.files)
+            assertTrue("MistNote/默认分册/旧笔记二.md" in h.transport.files)
+            assertTrue("MistNote/默认分册/$imgRel" in h.transport.files)
+            assertFalse("Legacy folder 1 removed", "MistNote/默认分册/旧笔记一" in h.transport.dirs)
+            assertFalse("Legacy folder 2 removed", "MistNote/默认分册/旧笔记二" in h.transport.dirs)
+            assertFalse("Orphan image cleaned during migration", "MistNote/默认分册/media/$orphanHash.png" in h.transport.files)
+
+            val upgradedManifest = RemoteRepoManifest.fromJson(
+                h.transport.files["MistNote/默认分册/.mistnote-repo.json"]!!.bytes.toString(Charsets.UTF_8)
+            )!!
+            assertEquals(RemoteRepoManifest.LAYOUT_FLAT, upgradedManifest.repoLayout)
+
+            // Re-running migration is safely idempotent
+            val secondRes = h.manager.migrateNotebookToFlatLayout("nb_1")
+            assertTrue(secondRes.success)
+            assertTrue(secondRes.message.contains("已是平铺目录"))
         }
     }
 }

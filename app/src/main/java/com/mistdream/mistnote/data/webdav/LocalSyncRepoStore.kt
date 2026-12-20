@@ -115,19 +115,21 @@ class LocalSyncRepoStore(private val workspaceRootDir: File) {
         if (!file.exists()) return NotebookRepoState()
         val root = VcsJson.parseObject(file.readText(Charsets.UTF_8)) ?: return NotebookRepoState()
         val dirName = with(VcsJson) { root.str("remoteRepoDirName") }?.takeIf { it.isNotBlank() }
+        val layout = with(VcsJson) { root.str("repoLayout") }?.takeIf { it.isNotBlank() }
         val mediaObj = with(VcsJson) { root.obj("syncedMediaByNote") }.orEmpty()
         val mediaMap = linkedMapOf<String, Set<String>>()
         for ((noteId, rawList) in mediaObj) {
             val items = (rawList as? List<*>)?.mapNotNull { it as? String }?.toSet().orEmpty()
             if (items.isNotEmpty()) mediaMap[noteId] = items
         }
-        return NotebookRepoState(remoteRepoDirName = dirName, syncedMediaByNote = mediaMap)
+        return NotebookRepoState(remoteRepoDirName = dirName, repoLayout = layout, syncedMediaByNote = mediaMap)
     }
 
     @Synchronized
     fun writeRepoState(notebookId: String, state: NotebookRepoState) {
         val map = linkedMapOf<String, Any?>(
             "remoteRepoDirName" to state.remoteRepoDirName,
+            "repoLayout" to state.repoLayout,
             "syncedMediaByNote" to state.syncedMediaByNote.mapValues { (_, set) -> set.toList().sorted() }
         )
         writeTextAtomically(repoStateFile(notebookId), VcsJson.stringify(map))
@@ -137,6 +139,12 @@ class LocalSyncRepoStore(private val workspaceRootDir: File) {
     fun updateRemoteRepoDirName(notebookId: String, dirName: String?) {
         val cur = readRepoState(notebookId)
         writeRepoState(notebookId, cur.copy(remoteRepoDirName = dirName))
+    }
+
+    @Synchronized
+    fun updateRepoLayout(notebookId: String, layout: String?) {
+        val cur = readRepoState(notebookId)
+        writeRepoState(notebookId, cur.copy(repoLayout = layout))
     }
 
     @Synchronized
@@ -165,6 +173,24 @@ class LocalSyncRepoStore(private val workspaceRootDir: File) {
     }
 
     @Synchronized
+    fun removeSyncedMediaFromNotebook(notebookId: String, removedRelPaths: Set<String>) {
+        if (removedRelPaths.isEmpty()) return
+        val cur = readRepoState(notebookId)
+        if (cur.syncedMediaByNote.isEmpty()) return
+        val normalizedRemoved = removedRelPaths.map { it.lowercase() }.toSet()
+        var changed = false
+        val updated = linkedMapOf<String, Set<String>>()
+        for ((noteId, paths) in cur.syncedMediaByNote) {
+            val filtered = paths.filterNot { it.lowercase() in normalizedRemoved }.toSet()
+            if (filtered.size != paths.size) changed = true
+            if (filtered.isNotEmpty()) updated[noteId] = filtered
+        }
+        if (changed) {
+            writeRepoState(notebookId, cur.copy(syncedMediaByNote = updated))
+        }
+    }
+
+    @Synchronized
     fun clearNotebookCaches(notebookId: String) {
         val cur = readRepoState(notebookId)
         writeRepoState(notebookId, cur.copy(syncedMediaByNote = emptyMap()))
@@ -181,15 +207,25 @@ class LocalSyncRepoStore(private val workspaceRootDir: File) {
             @Suppress("UNCHECKED_CAST")
             val obj = item as? Map<String, Any?> ?: return@mapNotNull null
             val noteId = with(VcsJson) { obj.str("noteId") } ?: return@mapNotNull null
-            val folder = with(VcsJson) { obj.str("remoteFolderName") } ?: return@mapNotNull null
+            val folder = with(VcsJson) { obj.str("remoteFolderName") } ?: ""
             val deletedAt = with(VcsJson) { obj.longVal("deletedAt") } ?: 0L
-            PendingRemoteDelete(noteId = noteId, remoteFolderName = folder, deletedAt = deletedAt)
+            val remoteRelPath = with(VcsJson) { obj.str("remoteRelPath") }?.takeIf { it.isNotBlank() }
+            PendingRemoteDelete(
+                noteId = noteId,
+                remoteFolderName = folder,
+                deletedAt = deletedAt,
+                remoteRelPath = remoteRelPath
+            )
         }
     }
 
     @Synchronized
     fun addPendingDelete(notebookId: String, entry: PendingRemoteDelete) {
-        val cur = readPendingDeletes(notebookId).filterNot { it.noteId == entry.noteId && it.remoteFolderName == entry.remoteFolderName }
+        val cur = readPendingDeletes(notebookId).filterNot {
+            it.noteId == entry.noteId &&
+                it.remoteFolderName == entry.remoteFolderName &&
+                it.remoteRelPath == entry.remoteRelPath
+        }
         writePendingDeletes(notebookId, cur + entry)
     }
 
@@ -207,7 +243,8 @@ class LocalSyncRepoStore(private val workspaceRootDir: File) {
             linkedMapOf<String, Any?>(
                 "noteId" to e.noteId,
                 "remoteFolderName" to e.remoteFolderName,
-                "deletedAt" to e.deletedAt
+                "deletedAt" to e.deletedAt,
+                "remoteRelPath" to e.remoteRelPath
             )
         }
         writeTextAtomically(pendingDeletesFile(notebookId), VcsJson.stringify(arr))

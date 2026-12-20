@@ -108,6 +108,8 @@ fun SyncStatusBadge(
 fun NotebookSyncSettingsDialog(
     notebook: Notebook,
     configs: List<WebDavConfig>,
+    isLegacyNestedLayout: Boolean = false,
+    onMigrateToFlatLayout: (() -> Unit)? = null,
     onSelectConfig: (String?) -> Unit,
     onOpenWebDavSettings: () -> Unit,
     onDismiss: () -> Unit
@@ -155,6 +157,35 @@ fun NotebookSyncSettingsDialog(
                                 enabled = cfg.enabled,
                                 onClick = { selectedId = cfg.id }
                             )
+                        }
+                    }
+                }
+
+                if (notebook.webDavConfigId != null && selectedId == notebook.webDavConfigId && isLegacyNestedLayout && onMigrateToFlatLayout != null) {
+                    Spacer(Modifier.height(4.dp))
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "当前云端使用旧版嵌套目录（每篇笔记独立子文件夹），可一键升级为平铺 .md + 共享 media/ 目录并自动去重图片。建议先升级其他设备的 MistNote。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                            TextButton(
+                                onClick = {
+                                    onDismiss()
+                                    onMigrateToFlatLayout()
+                                },
+                                modifier = Modifier.align(Alignment.End)
+                            ) {
+                                Text("升级云端为平铺目录", fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
                 }
