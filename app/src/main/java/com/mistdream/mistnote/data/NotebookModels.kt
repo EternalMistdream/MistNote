@@ -193,5 +193,6 @@ data class WorkspaceUiState(
     val noteSortOrder: NoteSortOrder = NoteSortOrder.UPDATED_DESC,
     val webDavConfigs: List<WebDavConfig> = emptyList(),
     val webDavSettings: WebDavGlobalSettings = WebDavGlobalSettings(),
-    val suppressStartupUpdatePrompt: Boolean = false
+    val suppressStartupUpdatePrompt: Boolean = false,
+    val authorizedImageTreeUris: List<String> = emptyList()
 )

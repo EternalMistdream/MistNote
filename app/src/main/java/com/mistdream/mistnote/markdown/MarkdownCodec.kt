@@ -1,5 +1,7 @@
 package com.mistdream.mistnote.markdown
 
+import com.mistdream.mistnote.data.RelativeImageResolver
+
 object MarkdownCodec {
 
     private val headingRegex = Regex("^(#{1,6})\\s+(.*)$")
@@ -8,6 +10,7 @@ object MarkdownCodec {
     private val orderedRegex = Regex("^(\\s*)(\\d+)\\.\\s+(.*)$")
     private val alertHeaderRegex = Regex("^>\\s*\\[!([A-Za-z]+)]\\s*(.*)$")
     private val imageRegex = Regex("^!\\[([^]]*)]\\(([^)]+)\\)$")
+    private val wikiImageRegex = Regex("^!\\[\\[([^\\[\\]\\r\\n]+)]]$")
     private val footnoteDefRegex = Regex("^\\[\\^([^]]+)]:\\s*(.*)$")
 
     fun parse(markdown: String): List<EditorBlock> {
@@ -157,9 +160,38 @@ object MarkdownCodec {
                 continue
             }
 
-            // Image ![alt](uri)
+            // Obsidian WikiLink Image ![[target]] or ![[target|aliasOrWidth]]
+            wikiImageRegex.matchEntire(trimmed)?.let { m ->
+                val inside = m.groupValues[1]
+                val pipeIdx = inside.indexOf('|')
+                val target = (if (pipeIdx >= 0) inside.substring(0, pipeIdx) else inside).trim()
+                val aliasOrWidth = if (pipeIdx >= 0) inside.substring(pipeIdx + 1).trim().takeIf { it.isNotEmpty() } else null
+                if (RelativeImageResolver.isImageExtension(target)) {
+                    blocks.add(
+                        EditorBlock.Image(
+                            alt = RelativeImageResolver.deriveWikiImageAlt(target, aliasOrWidth),
+                            uriOrPath = target,
+                            syntaxKind = EditorBlock.ImageSyntaxKind.OBSIDIAN_WIKILINK,
+                            wikiAliasOrWidth = aliasOrWidth
+                        )
+                    )
+                    i++
+                    continue
+                }
+            }
+
+            // Image ![alt](uri), ![alt](<path with spaces>), ![alt](uri "title")
             imageRegex.matchEntire(trimmed)?.let { m ->
-                blocks.add(EditorBlock.Image(alt = m.groupValues[1], uriOrPath = m.groupValues[2]))
+                val (parsedPath, parsedTitle, isAngle) = RelativeImageResolver.parseStandardImageTargetAndMeta(m.groupValues[2])
+                blocks.add(
+                    EditorBlock.Image(
+                        alt = m.groupValues[1],
+                        uriOrPath = parsedPath,
+                        title = parsedTitle,
+                        angleBracketPath = isAngle,
+                        syntaxKind = EditorBlock.ImageSyntaxKind.STANDARD
+                    )
+                )
                 i++
                 continue
             }
@@ -214,7 +246,22 @@ object MarkdownCodec {
                     }
                     "$headerRow\n$sepRow\n$bodyRows"
                 }
-                is EditorBlock.Image -> "![${block.alt}](${block.uriOrPath})"
+                is EditorBlock.Image -> {
+                    when (block.syntaxKind) {
+                        EditorBlock.ImageSyntaxKind.OBSIDIAN_WIKILINK -> {
+                            if (!block.wikiAliasOrWidth.isNullOrBlank()) {
+                                "![[${block.uriOrPath}|${block.wikiAliasOrWidth}]]"
+                            } else {
+                                "![[${block.uriOrPath}]]"
+                            }
+                        }
+                        EditorBlock.ImageSyntaxKind.STANDARD -> {
+                            val pathPart = if (block.angleBracketPath) "<${block.uriOrPath}>" else block.uriOrPath
+                            val titlePart = block.title?.takeIf { it.isNotBlank() }?.let { " $it" } ?: ""
+                            "![${block.alt}]($pathPart$titlePart)"
+                        }
+                    }
+                }
                 is EditorBlock.Toc -> "[TOC]"
                 is EditorBlock.Divider -> "---"
                 is EditorBlock.FootnoteDef -> "[^${block.label}]: ${block.text}"

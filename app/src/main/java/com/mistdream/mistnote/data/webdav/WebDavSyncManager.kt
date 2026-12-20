@@ -11,6 +11,7 @@ import com.mistdream.mistnote.data.NoteDocument
 import com.mistdream.mistnote.data.NoteMeta
 import com.mistdream.mistnote.data.NoteSyncUiState
 import com.mistdream.mistnote.data.Notebook
+import com.mistdream.mistnote.data.RelativeImageResolver
 import com.mistdream.mistnote.data.SyncStatusKind
 import com.mistdream.mistnote.data.WebDavConfig
 import com.mistdream.mistnote.data.WorkspaceStateHolder
@@ -1699,44 +1700,51 @@ class WebDavSyncManager(
             .ifBlank { "WebDAV 导入笔记" }
 
         val savedAssetMap = linkedMapOf<String, String>()
-        for (m in LINK_REGEX.findAll(rawMarkdown)) {
-            val rawInside = m.groupValues[3].trim()
-            val titleMatch = TITLE_SUFFIX_REGEX.matchEntire(rawInside)
-            val rawPathPart = (titleMatch?.groupValues?.get(1) ?: rawInside).trim()
-                .removePrefix("<").removeSuffix(">").trim()
-            val lower = rawPathPart.lowercase()
-            val isRemoteOrSpecial = lower.startsWith("http://") ||
-                lower.startsWith("https://") ||
-                lower.startsWith("mailto:") ||
-                lower.startsWith("tel:") ||
-                lower.startsWith("data:") ||
+        suspend fun fetchAndCacheRemoteAsset(rawTarget: String, allowRootFallback: Boolean = false) {
+            val decoded = RelativeImageResolver.unwrapAndDecodeImagePath(rawTarget)
+            val lower = decoded.lowercase()
+            val isRemoteOrSpecial = RelativeImageResolver.isRemoteOrSpecialUri(decoded) ||
                 lower.startsWith("content://") ||
-                lower.startsWith("#") ||
                 lower.startsWith("/")
-            if (isRemoteOrSpecial || rawPathPart.isEmpty()) continue
+            if (isRemoteOrSpecial || decoded.isEmpty()) return
 
-            val decoded = try {
-                URLDecoder.decode(rawPathPart, "UTF-8")
-            } catch (_: Exception) {
-                rawPathPart
-            }.replace('\\', '/').removePrefix("./").trimStart('/')
+            val candidatePaths = buildList {
+                RelativeImageResolver.normalizeRelativePath(remoteBaseDir, decoded)?.let { add(it) }
+                if (allowRootFallback) {
+                    RelativeImageResolver.normalizeRelativePath("", decoded)?.let { if (it !in this) add(it) }
+                }
+            }
+            if (candidatePaths.isEmpty()) return
+            if (candidatePaths.any { it in savedAssetMap }) return
 
-            val remoteAssetPath = if (remoteBaseDir.isNotEmpty()) "$remoteBaseDir/$decoded" else decoded
-            if (remoteAssetPath in savedAssetMap) continue
-
-            // Reuse local global hash cache if filename starts with SHA-256 prefix
             val fileName = decoded.substringAfterLast('/')
             val hashPrefix = fileName.substringBefore('.').lowercase()
             val cachedLocal = if (hashPrefix.length >= 16) localStore.findLocalMediaByHash(hashPrefix) else null
             if (cachedLocal != null) {
-                savedAssetMap[remoteAssetPath] = cachedLocal
-                continue
+                savedAssetMap[candidatePaths.first()] = cachedLocal
+                return
             }
 
-            val assetBytes = transport.getBytes(config, remoteAssetPath).getOrNull() ?: continue
-            val localPath = stateHolder.repository.saveMediaBytes(assetBytes, fileName) ?: continue
-            localStore.registerLocalMediaHash(computeSha256Hex(assetBytes), localPath)
-            savedAssetMap[remoteAssetPath] = localPath
+            for (remoteAssetPath in candidatePaths) {
+                val assetBytes = transport.getBytes(config, remoteAssetPath).getOrNull() ?: continue
+                val localPath = stateHolder.repository.saveMediaBytes(assetBytes, fileName) ?: return
+                localStore.registerLocalMediaHash(computeSha256Hex(assetBytes), localPath)
+                savedAssetMap[remoteAssetPath] = localPath
+                return
+            }
+        }
+
+        for (m in LINK_REGEX.findAll(rawMarkdown)) {
+            val (rawPathPart, _, _) = RelativeImageResolver.parseStandardImageTargetAndMeta(m.groupValues[3])
+            fetchAndCacheRemoteAsset(rawPathPart, allowRootFallback = false)
+        }
+
+        val wikiImageRegex = Regex("""!\[\[([^\[\]\r\n]+)]]""")
+        for (m in wikiImageRegex.findAll(rawMarkdown)) {
+            val target = m.groupValues[1].substringBefore('|').trim()
+            if (RelativeImageResolver.isImageExtension(target)) {
+                fetchAndCacheRemoteAsset(target, allowRootFallback = true)
+            }
         }
 
         val rewrittenMd = MistNoteRepository.rewriteImportedMarkdownAssetPaths(

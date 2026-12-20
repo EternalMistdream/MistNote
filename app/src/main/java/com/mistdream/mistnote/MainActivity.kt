@@ -449,6 +449,10 @@ private fun MistNoteRoot(
                                 onExitReadModeToShelf = {
                                     syncManager.flushPendingAutoSyncs()
                                     currentRoute = AppRoute.Shelf
+                                },
+                                authorizedImageTreeUris = uiState.authorizedImageTreeUris,
+                                onAddAuthorizedImageTreeUri = { uriStr ->
+                                    stateHolder.addAuthorizedImageTreeUri(uriStr)
                                 }
                             )
                         }
@@ -499,7 +503,11 @@ private fun MistNoteRoot(
                                     stateHolder.createImportedNoteWithNewUuid(impTitle, impBody, targetNbId)
                                 },
                                 onOpenShelfFromExternal = { currentRoute = AppRoute.Shelf },
-                                onExitExternalToCaller = onFinishActivity
+                                onExitExternalToCaller = onFinishActivity,
+                                authorizedImageTreeUris = uiState.authorizedImageTreeUris,
+                                onAddAuthorizedImageTreeUri = { uriStr ->
+                                    stateHolder.addAuthorizedImageTreeUri(uriStr)
+                                }
                             )
                         }
 
@@ -551,6 +559,9 @@ private fun MistNoteRoot(
                                 globalTags = uiState.globalTags,
                                 webDavConfigs = uiState.webDavConfigs,
                                 suppressStartupUpdatePrompt = uiState.suppressStartupUpdatePrompt,
+                                authorizedImageTreeUris = uiState.authorizedImageTreeUris,
+                                onAddAuthorizedImageTreeUri = { uriStr -> stateHolder.addAuthorizedImageTreeUri(uriStr) },
+                                onRemoveAuthorizedImageTreeUri = { uriStr -> stateHolder.removeAuthorizedImageTreeUri(uriStr) },
                                 onUpdateTheme = { mode, dyn -> stateHolder.updateTheme(mode, dyn) },
                                 onUpdateCustomThemeColor = { color -> stateHolder.updateCustomThemeColor(color) },
                                 onRequestCropGlobalBackground = { srcUri ->

@@ -327,6 +327,25 @@ class WorkspaceStateHolder(
         }
     }
 
+    fun addAuthorizedImageTreeUri(uriString: String) {
+        val clean = uriString.trim()
+        if (clean.isEmpty()) return
+        commitAndPersist { cur ->
+            if (clean in cur.authorizedImageTreeUris) {
+                cur
+            } else {
+                cur.copy(authorizedImageTreeUris = cur.authorizedImageTreeUris + clean)
+            }
+        }
+    }
+
+    fun removeAuthorizedImageTreeUri(uriString: String) {
+        val clean = uriString.trim()
+        commitAndPersist { cur ->
+            cur.copy(authorizedImageTreeUris = cur.authorizedImageTreeUris.filterNot { it == clean })
+        }
+    }
+
     // --- WebDAV Account & Hierarchical Sync Configuration ---
 
     fun upsertWebDavConfig(config: WebDavConfig) {

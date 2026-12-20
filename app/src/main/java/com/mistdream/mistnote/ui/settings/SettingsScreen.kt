@@ -4,6 +4,8 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -71,7 +73,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mistdream.mistnote.data.AppThemeMode
+import com.mistdream.mistnote.data.DocumentTreeIndexCache
 import com.mistdream.mistnote.data.NoteTag
+import com.mistdream.mistnote.data.RelativeImageResolver
 import com.mistdream.mistnote.data.ReleaseInfo
 import com.mistdream.mistnote.data.UpdateCheckResult
 import com.mistdream.mistnote.data.UpdateChecker
@@ -99,6 +103,9 @@ fun SettingsScreen(
     globalTags: List<NoteTag>,
     webDavConfigs: List<WebDavConfig>,
     suppressStartupUpdatePrompt: Boolean,
+    authorizedImageTreeUris: List<String> = emptyList(),
+    onAddAuthorizedImageTreeUri: (String) -> Unit = {},
+    onRemoveAuthorizedImageTreeUri: (String) -> Unit = {},
     onUpdateTheme: (AppThemeMode, Boolean) -> Unit,
     onUpdateCustomThemeColor: (Long?) -> Unit,
     onRequestCropGlobalBackground: (Uri) -> Unit,
@@ -114,6 +121,22 @@ fun SettingsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+
+    val addImageTreeLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Exception) {
+            }
+            DocumentTreeIndexCache.invalidate(treeUri)
+            onAddAuthorizedImageTreeUri(treeUri.toString())
+        }
+    }
 
     val appVersionName = remember(context) {
         try {
@@ -458,6 +481,73 @@ fun SettingsScreen(
                         Icon(MistIcons.ArrowForward, contentDescription = "进入标签管理", modifier = Modifier.size(20.dp))
                     }
                 }
+            }
+
+            // 5.5 Local Image Directory Authorization Card
+            item(key = "authorized_image_dirs") {
+                SettingsGroupCard(title = "本地图片目录授权", icon = MistIcons.ImageGallery) {
+                        Text(
+                            text = "打开外部 .md 文件或 Obsidian Vault 时，授权所在目录后即可读取相对路径与 ![[...]] 图片。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        if (authorizedImageTreeUris.isEmpty()) {
+                            Text(
+                                text = "暂未授权任何本地目录",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                authorizedImageTreeUris.forEach { rawUri ->
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp)
+                                        ) {
+                                            Text(
+                                                text = RelativeImageResolver.formatTreeUriDisplayName(rawUri),
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            IconButton(
+                                                onClick = {
+                                                    try {
+                                                        val parsed = Uri.parse(rawUri)
+                                                        DocumentTreeIndexCache.invalidate(parsed)
+                                                        context.contentResolver.releasePersistableUriPermission(
+                                                            parsed,
+                                                            Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                                        )
+                                                    } catch (_: Exception) {
+                                                    }
+                                                    onRemoveAuthorizedImageTreeUri(rawUri)
+                                                }
+                                            ) {
+                                                Icon(
+                                                    imageVector = MistIcons.Delete,
+                                                    contentDescription = "移除授权目录",
+                                                    tint = MaterialTheme.colorScheme.error,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        OutlinedButton(onClick = { addImageTreeLauncher.launch(null) }) {
+                            Icon(MistIcons.Add, contentDescription = null, modifier = Modifier.size(17.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("添加授权目录")
+                        }
+                    }
             }
 
             // 6. About & Version Update Checker Card

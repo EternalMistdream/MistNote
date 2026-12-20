@@ -3,10 +3,24 @@ package com.mistdream.mistnote
 import android.content.Intent
 import android.provider.DocumentsContract
 import com.mistdream.mistnote.data.ExternalMarkdownHelper
+import com.mistdream.mistnote.data.MistNoteRepository
+import com.mistdream.mistnote.data.RelativeImageResolver
+import com.mistdream.mistnote.data.WebDavConfig
+import com.mistdream.mistnote.data.WorkspaceStateHolder
+import com.mistdream.mistnote.data.webdav.LocalSyncRepoStore
+import com.mistdream.mistnote.data.webdav.RemoteListResult
+import com.mistdream.mistnote.data.webdav.RemoteStatResult
+import com.mistdream.mistnote.data.webdav.WebDavOpResult
+import com.mistdream.mistnote.data.webdav.WebDavPutResult
+import com.mistdream.mistnote.data.webdav.WebDavSyncManager
+import com.mistdream.mistnote.data.webdav.WebDavTransport
 import com.mistdream.mistnote.markdown.CrossBlockSelection
 import com.mistdream.mistnote.markdown.CrossBlockSelectionHelper
 import com.mistdream.mistnote.markdown.EditorBlock
+import com.mistdream.mistnote.markdown.MarkdownCodec
 import com.mistdream.mistnote.markdown.VisibleListItemBounds
+import kotlinx.coroutines.runBlocking
+import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -184,5 +198,106 @@ class MistNoteV113Test {
                 documentFlags = 0
             )
         )
+    }
+
+    // --- Task 4: Relative images & Obsidian WikiLink syntax (L2) ---
+
+    @Test
+    fun markdownCodec_roundTripsStandardAngleTitleAndObsidianWikiLinkImages() {
+        val md = listOf(
+            """![图一](./assets/hello%20world.png)""",
+            """![图二](<../attachments/my photo.png> "标题")""",
+            """![[a.png]]""",
+            """![[attachments/b.png|300]]""",
+            """![[attachments/c.png|自定义图注]]""",
+            """![[普通笔记嵌入]]"""
+        ).joinToString("\n\n")
+
+        val parsed = MarkdownCodec.parse(md)
+        assertEquals(6, parsed.size)
+        assertTrue(parsed[0] is EditorBlock.Image)
+        assertTrue(parsed[1] is EditorBlock.Image)
+        assertEquals("标题", (parsed[1] as EditorBlock.Image).title?.trim('"'))
+        assertTrue((parsed[1] as EditorBlock.Image).angleBracketPath)
+        assertEquals(EditorBlock.ImageSyntaxKind.OBSIDIAN_WIKILINK, (parsed[2] as EditorBlock.Image).syntaxKind)
+        assertEquals("300", (parsed[3] as EditorBlock.Image).wikiAliasOrWidth)
+        assertEquals("b.png", (parsed[3] as EditorBlock.Image).alt)
+        assertEquals("自定义图注", (parsed[4] as EditorBlock.Image).alt)
+        // Non-image wikilink MUST stay Paragraph
+        assertTrue(parsed[5] is EditorBlock.Paragraph)
+
+        assertEquals(md, MarkdownCodec.serialize(parsed))
+    }
+
+    @Test
+    fun relativeImageResolver_normalizesPathsAndMatchesExternalStorageTrees() {
+        assertEquals("assets/a.png", RelativeImageResolver.normalizeRelativePath("notes", "../assets/a.png"))
+        assertEquals("shared/img.png", RelativeImageResolver.normalizeRelativePath("a/b", "../../shared/img.png"))
+        assertNull(RelativeImageResolver.normalizeRelativePath("a", "../../escape.png"))
+        assertEquals("dir/a b+c.png", RelativeImageResolver.unwrapAndDecodeImagePath("<dir\\a%20b+c.png>"))
+        assertEquals("笔记/图 1.png", RelativeImageResolver.unwrapAndDecodeImagePath("%E7%AC%94%E8%AE%B0/%E5%9B%BE%201.png"))
+
+        val treeVol = RelativeImageResolver.extractExternalStorageVolumeAndPath(
+            "content://com.android.externalstorage.documents/tree/primary%3AObsidian%2FVault"
+        )
+        val docVol = RelativeImageResolver.extractExternalStorageVolumeAndPath(
+            "content://com.android.externalstorage.documents/tree/primary%3AObsidian%2FVault/document/primary%3AObsidian%2FVault%2FNotes%2FSub%2Fdemo.md"
+        )
+        assertEquals("primary" to "Obsidian/Vault", treeVol)
+        assertEquals("primary" to "Obsidian/Vault/Notes/Sub/demo.md", docVol)
+        assertEquals("Notes/Sub", RelativeImageResolver.computeRelativeDirWithinTree(docVol!!, treeVol!!))
+
+        val outsideDoc = "primary" to "Downloads/demo.md"
+        assertNull(RelativeImageResolver.computeRelativeDirWithinTree(outsideDoc, treeVol))
+    }
+
+    @Test
+    fun importRewrites_supportParentTraversalAndObsidianWikiLinks() = runBlocking {
+        val rewritten = MistNoteRepository.rewriteImportedMarkdownAssetPaths(
+            markdown = "![a](../attachments/pic%201.png)\n\n![[../attachments/pic 2.png|300]]\n\n![[普通笔记]]",
+            mdBaseDir = "Notes/Sub",
+            savedAssetMap = mapOf(
+                "Notes/attachments/pic 1.png" to "/local/pic1.png",
+                "Notes/attachments/pic 2.png" to "/local/pic2.png"
+            )
+        )
+        assertTrue(rewritten.contains("![a](/local/pic1.png)"))
+        assertTrue(rewritten.contains("![pic 2.png](/local/pic2.png)"))
+        assertTrue(rewritten.contains("![[普通笔记]]"))
+
+        // WebDAV single-file import with ../ and ![[...]]
+        val tmpDir = Files.createTempDirectory("mistnote_wd_obsidian").toFile()
+        try {
+            val repo = MistNoteRepository(tmpDir, enablePersistence = false)
+            val holder = WorkspaceStateHolder(repo)
+            val remoteFiles = mapOf(
+                "Vault/Notes/demo.md" to "# Demo\n\n![fig](../attachments/a.png)\n\n![[b.png|240]]".toByteArray(Charsets.UTF_8),
+                "Vault/attachments/a.png" to byteArrayOf(1, 2, 3, 4),
+                "Vault/Notes/b.png" to byteArrayOf(5, 6, 7, 8)
+            )
+            val fakeTransport = object : WebDavTransport {
+                override suspend fun testAndEnsureRoot(config: WebDavConfig, rootDirName: String) = WebDavOpResult(true, 200, "OK")
+                override suspend fun ensureDirectory(config: WebDavConfig, relativePath: String) = WebDavOpResult(true, 200, "OK")
+                override suspend fun stat(config: WebDavConfig, relativePath: String) = RemoteStatResult.NotFound
+                override suspend fun putBytes(config: WebDavConfig, relativePath: String, bytes: ByteArray, contentType: String) =
+                    WebDavPutResult(true, 201, null, "OK")
+                override suspend fun move(config: WebDavConfig, fromRelativePath: String, toRelativePath: String) = WebDavOpResult(true, 200, "OK")
+                override suspend fun delete(config: WebDavConfig, relativePath: String) = WebDavOpResult(true, 204, "OK")
+                override suspend fun listDirectoryDetailed(config: WebDavConfig, relativePath: String) = RemoteListResult.NotFound
+                override suspend fun getBytes(config: WebDavConfig, relativePath: String): Result<ByteArray> =
+                    remoteFiles[relativePath]?.let { Result.success(it) }
+                        ?: Result.failure(IllegalStateException("404: $relativePath"))
+            }
+            val mgr = WebDavSyncManager(null, holder, fakeTransport, LocalSyncRepoStore(tmpDir)) { true }
+            val cfg = WebDavConfig(id = "c", name = "test", serverUrl = "https://example.com", username = "u", password = "p")
+            val (title, body) = mgr.downloadWebDavImportCandidate(cfg, "Vault/Notes/demo.md").getOrThrow()
+            assertEquals("Demo", title)
+            assertFalse(body.contains("../attachments/a.png"))
+            assertFalse(body.contains("![[b.png|240]]"))
+            assertTrue(body.contains("![fig]("))
+            assertTrue(body.contains("![b.png]("))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 }

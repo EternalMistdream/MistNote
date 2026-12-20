@@ -85,10 +85,19 @@ sealed interface EditorBlock {
         )
     ) : EditorBlock
 
+    enum class ImageSyntaxKind {
+        STANDARD,
+        OBSIDIAN_WIKILINK
+    }
+
     data class Image(
         override val id: String = nextBlockId(),
         val alt: String = "图片",
-        val uriOrPath: String
+        val uriOrPath: String,
+        val title: String? = null,
+        val angleBracketPath: Boolean = false,
+        val syntaxKind: ImageSyntaxKind = ImageSyntaxKind.STANDARD,
+        val wikiAliasOrWidth: String? = null
     ) : EditorBlock
 
     data class Toc(

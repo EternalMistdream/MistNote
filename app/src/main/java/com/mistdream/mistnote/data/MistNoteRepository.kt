@@ -68,6 +68,15 @@ class MistNoteRepository(
             val autoContinueList = root.optBoolean("autoContinueListOnEnter", true)
             val noteSortOrder = NoteSortOrder.fromName(root.optString("noteSortOrder", NoteSortOrder.UPDATED_DESC.name))
             val suppressStartupUpdatePrompt = root.optBoolean("suppressStartupUpdatePrompt", false)
+            val authTreeArr = root.optJSONArray("authorizedImageTreeUris")
+            val authorizedImageTreeUris = buildList {
+                if (authTreeArr != null) {
+                    for (i in 0 until authTreeArr.length()) {
+                        val raw = authTreeArr.optString(i, "").trim()
+                        if (raw.isNotEmpty() && raw !in this) add(raw)
+                    }
+                }
+            }
 
             val webDavSettingsObj = root.optJSONObject("webDavSettings")
             val webDavSettings = if (webDavSettingsObj != null) {
@@ -272,7 +281,8 @@ class MistNoteRepository(
                     noteSortOrder = noteSortOrder,
                     webDavConfigs = webDavConfigs,
                     webDavSettings = webDavSettings,
-                    suppressStartupUpdatePrompt = suppressStartupUpdatePrompt
+                    suppressStartupUpdatePrompt = suppressStartupUpdatePrompt,
+                    authorizedImageTreeUris = authorizedImageTreeUris
                 )
             }
         } catch (_: Exception) {
@@ -302,6 +312,9 @@ class MistNoteRepository(
         root.put("autoContinueListOnEnter", state.autoContinueListOnEnter)
         root.put("noteSortOrder", state.noteSortOrder.name)
         root.put("suppressStartupUpdatePrompt", state.suppressStartupUpdatePrompt)
+        val authTreeArr = JSONArray()
+        state.authorizedImageTreeUris.forEach { authTreeArr.put(it) }
+        root.put("authorizedImageTreeUris", authTreeArr)
 
         val wdSettingsObj = JSONObject().apply {
             put("wifiOnly", state.webDavSettings.wifiOnly)
@@ -1015,49 +1028,45 @@ class MistNoteRepository(
                 .groupBy { it.key.substringAfterLast('/').lowercase() }
                 .mapValues { (_, list) -> if (list.size == 1) list.first().value else null }
 
-            val linkRegex = Regex("""(!?)\[([^]]*)]\(([^)\r\n]+)\)""")
-            return linkRegex.replace(markdown) { match ->
-                val bang = match.groupValues[1]
-                val altOrLabel = match.groupValues[2]
-                val rawInside = match.groupValues[3].trim()
-
-                val titleMatch = Regex("""^(.+?)\s+(["'].*["'])$""").matchEntire(rawInside)
-                val rawPathPart = (titleMatch?.groupValues?.get(1) ?: rawInside).trim()
-                val titleSuffix = titleMatch?.groupValues?.get(2)?.let { " $it" } ?: ""
-                val unwrappedPath = if (rawPathPart.startsWith("<") && rawPathPart.endsWith(">") && rawPathPart.length >= 2) {
-                    rawPathPart.substring(1, rawPathPart.length - 1).trim()
-                } else {
-                    rawPathPart
-                }
-
-                val lower = unwrappedPath.lowercase()
-                val isRemoteOrSpecial = lower.startsWith("http://") ||
-                    lower.startsWith("https://") ||
-                    lower.startsWith("mailto:") ||
-                    lower.startsWith("tel:") ||
-                    lower.startsWith("data:") ||
-                    lower.startsWith("content://") ||
-                    lower.startsWith("#")
-                if (isRemoteOrSpecial || unwrappedPath.isEmpty()) return@replace match.value
-
-                val decoded = if ('%' in unwrappedPath) {
-                    try {
-                        URLDecoder.decode(unwrappedPath, "UTF-8")
-                    } catch (_: Exception) {
-                        unwrappedPath
-                    }
-                } else {
-                    unwrappedPath
-                }
-                val cleanedRel = decoded.replace('\\', '/').removePrefix("./").trimStart('/')
-                val combinedRel = if (mdBaseDir.isNotEmpty()) "$mdBaseDir/$cleanedRel" else cleanedRel
-
-                val resolvedLocalPath = savedAssetMap[combinedRel]
+            fun lookupLocal(rawTarget: String): String? {
+                val decoded = RelativeImageResolver.unwrapAndDecodeImagePath(rawTarget)
+                val normalizedCombined = RelativeImageResolver.normalizeRelativePath(mdBaseDir, decoded)
+                val normalizedRoot = RelativeImageResolver.normalizeRelativePath("", decoded)
+                val cleanedRel = decoded.removePrefix("./").trimStart('/')
+                return normalizedCombined?.let { savedAssetMap[it] ?: byLowerPath[it.lowercase()] }
+                    ?: normalizedRoot?.let { savedAssetMap[it] ?: byLowerPath[it.lowercase()] }
                     ?: savedAssetMap[cleanedRel]
-                    ?: byLowerPath[combinedRel.lowercase()]
                     ?: byLowerPath[cleanedRel.lowercase()]
                     ?: byFileNameUnique[cleanedRel.substringAfterLast('/').lowercase()]
+            }
 
+            // Pass 1: Obsidian WikiLink images ![[target]] / ![[target|aliasOrWidth]]
+            val wikiRegex = Regex("""!\[\[([^\[\]\r\n]+)]]""")
+            val afterWiki = wikiRegex.replace(markdown) { match ->
+                val inside = match.groupValues[1]
+                val pipeIdx = inside.indexOf('|')
+                val target = (if (pipeIdx >= 0) inside.substring(0, pipeIdx) else inside).trim()
+                val aliasOrWidth = if (pipeIdx >= 0) inside.substring(pipeIdx + 1).trim().takeIf { it.isNotEmpty() } else null
+                if (!RelativeImageResolver.isImageExtension(target)) return@replace match.value
+                val resolvedLocalPath = lookupLocal(target) ?: return@replace match.value
+                val alt = RelativeImageResolver.deriveWikiImageAlt(target, aliasOrWidth)
+                "![$alt]($resolvedLocalPath)"
+            }
+
+            // Pass 2: Standard Markdown images and links
+            val linkRegex = Regex("""(!?)\[([^]]*)]\(([^)\r\n]+)\)""")
+            return linkRegex.replace(afterWiki) { match ->
+                val bang = match.groupValues[1]
+                val altOrLabel = match.groupValues[2]
+                val (unwrappedPath, rawTitle, _) = RelativeImageResolver.parseStandardImageTargetAndMeta(match.groupValues[3])
+                val titleSuffix = rawTitle?.takeIf { it.isNotBlank() }?.let { " $it" } ?: ""
+
+                val lower = unwrappedPath.lowercase()
+                val isRemoteOrSpecial = RelativeImageResolver.isRemoteOrSpecialUri(unwrappedPath) ||
+                    lower.startsWith("content://")
+                if (isRemoteOrSpecial || unwrappedPath.isEmpty()) return@replace match.value
+
+                val resolvedLocalPath = lookupLocal(unwrappedPath)
                 if (resolvedLocalPath != null) {
                     "$bang[$altOrLabel]($resolvedLocalPath$titleSuffix)"
                 } else {

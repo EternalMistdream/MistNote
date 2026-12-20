@@ -176,10 +176,17 @@ object ExportHelper {
         uri: Uri,
         title: String,
         markdownBody: String,
-        includeTitleHeading: Boolean = true
+        includeTitleHeading: Boolean = true,
+        imageResolutionContext: ImageResolutionContext? = null
     ): Boolean = withContext(Dispatchers.IO) {
         try {
-            val html = buildStyledHtml(title, markdownBody, includeTitleHeading)
+            val html = buildStyledHtml(
+                title = title,
+                markdownBody = markdownBody,
+                includeTitleHeading = includeTitleHeading,
+                context = context,
+                imageResolutionContext = imageResolutionContext
+            )
             context.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use {
                 it.write(html)
             }
@@ -359,9 +366,16 @@ object ExportHelper {
         context: Context,
         title: String,
         markdownBody: String,
-        includeTitleHeading: Boolean = true
+        includeTitleHeading: Boolean = true,
+        imageResolutionContext: ImageResolutionContext? = null
     ) {
-        val html = buildStyledHtml(title, markdownBody, includeTitleHeading)
+        val html = buildStyledHtml(
+            title = title,
+            markdownBody = markdownBody,
+            includeTitleHeading = includeTitleHeading,
+            context = context,
+            imageResolutionContext = imageResolutionContext
+        )
         val webView = WebView(context)
         webView.settings.javaScriptEnabled = false
         webView.webViewClient = object : WebViewClient() {
@@ -384,11 +398,13 @@ object ExportHelper {
     fun buildStyledHtml(
         title: String,
         markdownBody: String,
-        includeTitleHeading: Boolean = true
+        includeTitleHeading: Boolean = true,
+        context: Context? = null,
+        imageResolutionContext: ImageResolutionContext? = null
     ): String {
         val escapedTitle = escapeHtml(title.ifBlank { "未命名笔记" })
         val titleHeadingHtml = if (includeTitleHeading) "<h1>$escapedTitle</h1>\n" else ""
-        val bodyHtml = convertMarkdownToCleanHtml(markdownBody)
+        val bodyHtml = convertMarkdownToCleanHtml(markdownBody, context, imageResolutionContext)
         val mermaidScript = if (bodyHtml.contains("class=\"mermaid\"")) {
             "\n<script src=\"https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js\"></script>\n<script>mermaid.initialize({startOnLoad:true});</script>"
         } else {
@@ -465,7 +481,11 @@ $titleHeadingHtml$bodyHtml$mermaidScript
         """.trimIndent()
     }
 
-    private fun convertMarkdownToCleanHtml(md: String): String {
+    private fun convertMarkdownToCleanHtml(
+        md: String,
+        context: Context? = null,
+        imageResolutionContext: ImageResolutionContext? = null
+    ): String {
         val lines = md.lines()
         val sb = StringBuilder()
         var i = 0
@@ -575,10 +595,26 @@ $titleHeadingHtml$bodyHtml$mermaidScript
                     }
                     sb.append("</ol>\n")
                 }
+                trimmed.startsWith("![[") && trimmed.endsWith("]]") -> {
+                    val inside = trimmed.removePrefix("![[").removeSuffix("]]")
+                    val pipeIdx = inside.indexOf('|')
+                    val target = (if (pipeIdx >= 0) inside.substring(0, pipeIdx) else inside).trim()
+                    val aliasOrWidth = if (pipeIdx >= 0) inside.substring(pipeIdx + 1).trim().takeIf { it.isNotEmpty() } else null
+                    if (RelativeImageResolver.isImageExtension(target)) {
+                        val alt = RelativeImageResolver.deriveWikiImageAlt(target, aliasOrWidth)
+                        val src = encodeLocalImageIfPossible(target, context, imageResolutionContext)
+                        val widthStyle = aliasOrWidth?.toIntOrNull()?.takeIf { it in 32..2400 }?.let { " style='max-width:${it}px;'" } ?: ""
+                        sb.append("<figure><img src='$src' alt='${escapeHtml(alt)}'$widthStyle/><figcaption style='color:#667085;font-size:0.9em;'>${escapeHtml(alt)}</figcaption></figure>\n")
+                    } else {
+                        sb.append("<p>${formatInlineHtml(trimmed)}</p>\n")
+                    }
+                    i++
+                }
                 trimmed.startsWith("![") && trimmed.contains("](") && trimmed.endsWith(")") -> {
                     val alt = trimmed.substringAfter("![").substringBefore("](")
-                    val path = trimmed.substringAfter("](").substringBeforeLast(")")
-                    val src = encodeLocalImageIfPossible(path)
+                    val rawInside = trimmed.substringAfter("](").substringBeforeLast(")")
+                    val (path, _, _) = RelativeImageResolver.parseStandardImageTargetAndMeta(rawInside)
+                    val src = encodeLocalImageIfPossible(path, context, imageResolutionContext)
                     sb.append("<figure><img src='$src' alt='${escapeHtml(alt)}'/><figcaption style='color:#667085;font-size:0.9em;'>${escapeHtml(alt)}</figcaption></figure>\n")
                     i++
                 }
@@ -591,12 +627,44 @@ $titleHeadingHtml$bodyHtml$mermaidScript
         return sb.toString()
     }
 
-    private fun encodeLocalImageIfPossible(path: String): String {
-        val file = File(path)
-        if (!file.exists() || file.length() > 6 * 1024 * 1024) return escapeHtml(path)
+    internal fun guessImageMimeType(pathOrName: String): String {
+        val clean = pathOrName.substringBefore('#').substringBefore('?').lowercase()
+        return when {
+            clean.endsWith(".png") -> "image/png"
+            clean.endsWith(".webp") -> "image/webp"
+            clean.endsWith(".gif") -> "image/gif"
+            clean.endsWith(".svg") -> "image/svg+xml"
+            clean.endsWith(".bmp") -> "image/bmp"
+            else -> "image/jpeg"
+        }
+    }
+
+    private fun encodeLocalImageIfPossible(
+        path: String,
+        context: Context? = null,
+        imageResolutionContext: ImageResolutionContext? = null
+    ): String {
+        val maxBytes = 6L * 1024L * 1024L
+        if (context != null && imageResolutionContext != null) {
+            val resolved = RelativeImageResolver.resolve(context, path, imageResolutionContext)
+            val pair = RelativeImageResolver.readImageBytes(context, resolved, maxBytes = maxBytes)
+            if (pair != null) {
+                return try {
+                    val b64 = Base64.encodeToString(pair.first, Base64.NO_WRAP)
+                    val mime = guessImageMimeType(pair.second.ifBlank { path })
+                    "data:$mime;base64,$b64"
+                } catch (_: Exception) {
+                    escapeHtml(path)
+                }
+            }
+        }
+        val decoded = RelativeImageResolver.unwrapAndDecodeImagePath(path)
+        val localPath = if (decoded.lowercase().startsWith("file://")) decoded.removePrefix("file://") else decoded
+        val file = File(localPath)
+        if (!file.exists() || !file.isFile || file.length() > maxBytes) return escapeHtml(path)
         return try {
             val b64 = Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
-            val mime = if (path.endsWith(".png", true)) "image/png" else "image/jpeg"
+            val mime = guessImageMimeType(file.name)
             "data:$mime;base64,$b64"
         } catch (_: Exception) {
             escapeHtml(path)
