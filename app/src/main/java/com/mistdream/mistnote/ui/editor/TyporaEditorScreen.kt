@@ -1212,6 +1212,30 @@ fun TyporaEditorScreen(
         }
     }
 
+    val exportPdfLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/pdf")
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                showInsertToast("正在生成 PDF…")
+                val exportTitle = if (isExternalMode) {
+                    ExternalMarkdownHelper.stripMarkdownExtension(activeExternalSession?.displayName ?: title)
+                } else {
+                    title
+                }
+                val ok = ExportHelper.writePdfToUri(
+                    context = context,
+                    uri = uri,
+                    title = exportTitle,
+                    markdownBody = currentSerializedMarkdown(),
+                    imageResolutionContext = imageResolutionContext,
+                    includeTitleHeading = !isExternalMode
+                )
+                showInsertToast(if (ok) "已导出 PDF 文档" else "导出 PDF 失败")
+            }
+        }
+    }
+
     val allFilesAccessLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) {
@@ -2759,16 +2783,13 @@ fun TyporaEditorScreen(
                                     }
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("打印 / 导出 PDF") },
+                                    text = { Text("导出为 .pdf 文档") },
                                     onClick = {
                                         showReadExternalMenu = false
-                                        ExportHelper.printNoteAsPdf(
-                                            context = context,
-                                            title = ExternalMarkdownHelper.stripMarkdownExtension(activeExternalSession?.displayName ?: title),
-                                            markdownBody = currentSerializedMarkdown(),
-                                            includeTitleHeading = false,
-                                            imageResolutionContext = imageResolutionContext
+                                        val safeName = ExportHelper.sanitizeFileName(
+                                            ExternalMarkdownHelper.stripMarkdownExtension(activeExternalSession?.displayName ?: title)
                                         )
+                                        exportPdfLauncher.launch("$safeName.pdf")
                                     }
                                 )
                                 DropdownMenuItem(
@@ -3146,7 +3167,7 @@ fun TyporaEditorScreen(
                                     }
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("打印 / 导出 PDF") },
+                                    text = { Text("导出为 .pdf 文档") },
                                     onClick = {
                                         showTopMoreMenu = false
                                         val exportTitle = if (isExternalMode) {
@@ -3154,13 +3175,8 @@ fun TyporaEditorScreen(
                                         } else {
                                             title
                                         }
-                                        ExportHelper.printNoteAsPdf(
-                                            context = context,
-                                            title = exportTitle,
-                                            markdownBody = currentSerializedMarkdown(),
-                                            includeTitleHeading = !isExternalMode,
-                                            imageResolutionContext = imageResolutionContext
-                                        )
+                                        val safeName = ExportHelper.sanitizeFileName(exportTitle)
+                                        exportPdfLauncher.launch("$safeName.pdf")
                                     }
                                 )
                                 DropdownMenuItem(

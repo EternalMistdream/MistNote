@@ -336,6 +336,21 @@ fun NotebookShelfScreen(
         }
     }
 
+    val shelfExportPdfLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/pdf")
+    ) { uri ->
+        val note = pendingLocalExportNote
+        pendingLocalExportNote = null
+        if (uri != null && note != null) {
+            scope.launch {
+                showShelfToast("正在生成 PDF…")
+                val md = withContext(Dispatchers.IO) { repository.readNoteMarkdown(note) }
+                val ok = ExportHelper.writePdfToUri(context, uri, note.title, md)
+                showShelfToast(if (ok) "已导出 PDF 文档" else "导出 PDF 失败")
+            }
+        }
+    }
+
     val sortedNotebooks = remember(notebooks) {
         notebooks.sortedWith(
             compareBy<Notebook> { it.sortOrder }
@@ -1481,16 +1496,7 @@ fun NotebookShelfScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(MistIcons.Share, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
                     Spacer(Modifier.width(8.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("分享 / 导出笔记", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                        Text(
-                            text = target.title.ifBlank { "未命名笔记" },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                    Text("分享 / 导出笔记", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 }
 
                 // Markdown (.md / .zip)
@@ -1568,13 +1574,14 @@ fun NotebookShelfScreen(
                     }
                 }
 
-                // PDF (.pdf via system PrintManager)
+                // PDF (.pdf direct generation & share / local save)
                 Surface(
                     onClick = {
                         requestClose()
                         scope.launch {
+                            showShelfToast("正在生成 PDF…")
                             val md = withContext(Dispatchers.IO) { repository.readNoteMarkdown(target) }
-                            val res = ExportHelper.printNoteAsPdfAsync(context, target.title, md)
+                            val res = ExportHelper.sharePdfNote(context, target.title, md)
                             if (res.isFailure) showShelfToast("导出 PDF 失败：${res.exceptionOrNull()?.localizedMessage ?: "未知错误"}")
                         }
                     },
@@ -1584,12 +1591,20 @@ fun NotebookShelfScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                        modifier = Modifier.padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("PDF 文档（.pdf）", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
-                            Text("拉起系统 A4 打印预览并另存为 PDF", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("直接生成 A4 排版 PDF 文件并分享", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        TextButton(onClick = {
+                            requestClose()
+                            val safeName = ExportHelper.sanitizeFileName(target.title)
+                            pendingLocalExportNote = target
+                            shelfExportPdfLauncher.launch("$safeName.pdf")
+                        }) {
+                            Text("另存")
                         }
                     }
                 }

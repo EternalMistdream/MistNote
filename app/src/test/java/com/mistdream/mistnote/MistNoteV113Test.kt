@@ -555,4 +555,28 @@ class MistNoteV113Test {
             vault.deleteRecursively()
         }
     }
+
+    // --- Direct PDF page break calculator ---
+
+    @Test
+    fun exportHelper_computePdfPageBreaksAvoidsSplittingBlocksAndHandlesOversized() {
+        // Single page fits cleanly
+        assertEquals(listOf(0, 700), ExportHelper.computePdfPageBreaks(700, 1000, listOf(100 to 300)))
+
+        // Block straddling y=1000 snaps page break cleanly to top=920
+        val breaks = ExportHelper.computePdfPageBreaks(
+            totalHeight = 2100,
+            pageHeight = 1000,
+            blockBounds = listOf(100 to 400, 920 to 1220, 1800 to 1950)
+        )
+        assertEquals(listOf(0, 920, 1800, 2100), breaks)
+
+        // Oversized block taller than one page falls back to idealEnd without infinite loop
+        val oversized = ExportHelper.computePdfPageBreaks(
+            totalHeight = 2500,
+            pageHeight = 1000,
+            blockBounds = listOf(200 to 1600)
+        )
+        assertEquals(listOf(0, 1000, 2000, 2500), oversized)
+    }
 }

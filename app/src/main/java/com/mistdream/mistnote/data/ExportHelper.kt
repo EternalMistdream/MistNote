@@ -1,11 +1,18 @@
 package com.mistdream.mistnote.data
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.pdf.PdfDocument
 import android.net.Uri
 import android.print.PrintAttributes
 import android.print.PrintManager
 import android.util.Base64
+import android.view.View
+import android.view.ViewGroup
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.core.content.FileProvider
@@ -15,12 +22,18 @@ import com.mistdream.mistnote.data.webdav.RemoteRepoNoteEntry
 import com.mistdream.mistnote.data.webdav.RemoteTagSnapshot
 import com.mistdream.mistnote.data.webdav.WebDavSyncManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.OutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import kotlin.coroutines.resume
+import kotlin.math.roundToInt
 
 data class LocalResourceRef(
     val sourceFile: File,
@@ -508,30 +521,344 @@ object ExportHelper {
         }
     }
 
+    /**
+     * Pure JVM-testable smart page-break calculator for multi-page PDF export.
+     * Avoids slicing headings, paragraphs, table rows, code blocks, or images in half
+     * whenever a block straddles the ideal page boundary and fits on a single page.
+     */
+    internal fun computePdfPageBreaks(
+        totalHeight: Int,
+        pageHeight: Int,
+        blockBounds: List<Pair<Int, Int>>
+    ): List<Int> {
+        if (totalHeight <= 0 || pageHeight <= 0) {
+            return listOf(0, totalHeight.coerceAtLeast(1))
+        }
+        val breaks = mutableListOf(0)
+        var pageStart = 0
+        while (pageStart + pageHeight < totalHeight) {
+            val idealEnd = pageStart + pageHeight
+            val minAcceptY = pageStart + (pageHeight * 0.25f).roundToInt()
+            val straddlingTop = blockBounds
+                .filter { (top, bottom) ->
+                    top < idealEnd &&
+                        bottom > idealEnd &&
+                        (bottom - top) <= pageHeight &&
+                        top > minAcceptY
+                }
+                .minOfOrNull { it.first }
+            val nextEnd = if (straddlingTop != null && straddlingTop > pageStart) straddlingTop else idealEnd
+            breaks.add(nextEnd)
+            pageStart = nextEnd
+        }
+        breaks.add(totalHeight)
+        return breaks
+    }
+
+    private tailrec fun Context.findActivity(): Activity? = when (this) {
+        is Activity -> this
+        is ContextWrapper -> baseContext.findActivity()
+        else -> null
+    }
+
+    private suspend fun awaitVisualState(webView: WebView, timeoutMs: Long = 1_500L) {
+        withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine<Unit> { cont ->
+                var done = false
+                webView.postVisualStateCallback(System.nanoTime(), object : WebView.VisualStateCallback() {
+                    override fun onComplete(requestId: Long) {
+                        if (!done && cont.isActive) {
+                            done = true
+                            cont.resume(Unit)
+                        }
+                    }
+                })
+            }
+        }
+    }
+
+    suspend fun renderNoteToPdfFile(
+        context: Context,
+        outputFile: File,
+        title: String,
+        markdownBody: String,
+        imageResolutionContext: ImageResolutionContext? = null,
+        includeTitleHeading: Boolean = true
+    ): Result<File> = runCatching {
+        val html = withContext(Dispatchers.IO) {
+            buildStyledHtml(
+                title = title,
+                markdownBody = markdownBody,
+                includeTitleHeading = includeTitleHeading,
+                context = context,
+                imageResolutionContext = imageResolutionContext,
+                forPdf = true
+            )
+        }
+
+        val pageWidthPt = 595
+        val pageHeightPt = 842
+        val marginXPt = 36f
+        val marginTopPt = 40f
+        val marginBottomPt = 40f
+        val contentWidthPt = pageWidthPt - marginXPt * 2f // 523f
+        val contentHeightPt = pageHeightPt - marginTopPt - marginBottomPt // 762f
+        val webWidthPx = 1046
+        val webPageHeightPx = (webWidthPx * (contentHeightPt / contentWidthPt)).roundToInt() // 1524
+        val ptPerPx = contentWidthPt / webWidthPx.toFloat() // 0.5f
+
+        val pdfDocument = PdfDocument()
+        try {
+            withContext(Dispatchers.Main) {
+                val activity = context.findActivity()
+                val decorRoot = activity?.window?.decorView as? ViewGroup
+                val webView = WebView(activity ?: context).apply {
+                    settings.javaScriptEnabled = true
+                    settings.useWideViewPort = true
+                    settings.loadWithOverviewMode = true
+                    alpha = 0f
+                    translationX = 100_000f
+                    isVerticalScrollBarEnabled = false
+                    isHorizontalScrollBarEnabled = false
+                }
+
+                try {
+                    if (decorRoot != null) {
+                        decorRoot.addView(webView, ViewGroup.LayoutParams(webWidthPx, webPageHeightPx))
+                    } else {
+                        webView.measure(
+                            View.MeasureSpec.makeMeasureSpec(webWidthPx, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(webPageHeightPx, View.MeasureSpec.EXACTLY)
+                        )
+                        webView.layout(0, 0, webWidthPx, webPageHeightPx)
+                    }
+
+                    withTimeoutOrNull(10_000L) {
+                        suspendCancellableCoroutine<Unit> { cont ->
+                            var finished = false
+                            webView.webViewClient = object : WebViewClient() {
+                                override fun onPageFinished(view: WebView, url: String?) {
+                                    if (!finished && cont.isActive) {
+                                        finished = true
+                                        cont.resume(Unit)
+                                    }
+                                }
+                            }
+                            webView.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
+                        }
+                    }
+
+                    awaitVisualState(webView)
+                    delay(80L)
+
+                    val metricsJson = withTimeoutOrNull(3_000L) {
+                        suspendCancellableCoroutine<String?> { cont ->
+                            val js = """
+                                (function() {
+                                  var docEl = document.documentElement;
+                                  var body = document.body;
+                                  var w = Math.max(docEl.clientWidth || 0, body.clientWidth || 0, 1);
+                                  var h = Math.max(body.scrollHeight || 0, docEl.scrollHeight || 0, 1);
+                                  var blocks = [];
+                                  var els = document.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,tr,pre,blockquote,figure,.math-block,hr');
+                                  for (var i = 0; i < els.length; i++) {
+                                    var r = els[i].getBoundingClientRect();
+                                    var top = Math.floor(r.top + window.scrollY);
+                                    var bot = Math.ceil(r.bottom + window.scrollY);
+                                    if (bot > top) blocks.push([top, bot]);
+                                  }
+                                  return JSON.stringify({w: w, h: h, b: blocks});
+                                })();
+                            """.trimIndent()
+                            webView.evaluateJavascript(js) { raw ->
+                                if (cont.isActive) cont.resume(raw)
+                            }
+                        }
+                    }
+
+                    var cssWidth = 680f
+                    var totalCssHeight = 800
+                    val blockBounds = mutableListOf<Pair<Int, Int>>()
+                    if (!metricsJson.isNullOrBlank() && metricsJson != "null") {
+                        try {
+                            val unquoted = org.json.JSONTokener(metricsJson).nextValue() as? String ?: metricsJson
+                            val obj = JSONObject(unquoted)
+                            cssWidth = obj.optDouble("w", 680.0).toFloat().coerceAtLeast(1f)
+                            totalCssHeight = obj.optInt("h", 800).coerceAtLeast(1)
+                            val arr = obj.optJSONArray("b")
+                            if (arr != null) {
+                                for (i in 0 until arr.length()) {
+                                    val pair = arr.optJSONArray(i) ?: continue
+                                    if (pair.length() >= 2) {
+                                        blockBounds.add(pair.optInt(0) to pair.optInt(1))
+                                    }
+                                }
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+
+                    val pxPerCssPx = webWidthPx.toFloat() / cssWidth
+                    val maxPageCssH = (webPageHeightPx / pxPerCssPx).toInt().coerceAtLeast(120)
+                    val breaksCss = computePdfPageBreaks(totalCssHeight, maxPageCssH, blockBounds)
+                    val totalPages = (breaksCss.size - 1).coerceAtLeast(1)
+
+                    val footerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = Color.parseColor("#8C95A6")
+                        textSize = 9.5f
+                        textAlign = Paint.Align.CENTER
+                    }
+                    val bgPaint = Paint().apply { color = Color.WHITE }
+
+                    for (i in 0 until totalPages) {
+                        val startYPx = (breaksCss[i] * pxPerCssPx).roundToInt()
+                        val endYPx = (breaksCss[i + 1] * pxPerCssPx).roundToInt().coerceAtLeast(startYPx + 1)
+                        val sliceHeightPt = ((endYPx - startYPx) * ptPerPx).coerceAtMost(contentHeightPt)
+
+                        webView.scrollTo(0, startYPx)
+                        awaitVisualState(webView)
+                        val actualScrollY = webView.scrollY
+                        val deltaPx = (startYPx - actualScrollY).coerceAtLeast(0)
+
+                        val pageInfo = PdfDocument.PageInfo.Builder(pageWidthPt, pageHeightPt, i + 1).create()
+                        val page = pdfDocument.startPage(pageInfo)
+                        val canvas = page.canvas
+                        canvas.drawRect(0f, 0f, pageWidthPt.toFloat(), pageHeightPt.toFloat(), bgPaint)
+
+                        canvas.save()
+                        canvas.clipRect(marginXPt, marginTopPt, pageWidthPt - marginXPt, marginTopPt + sliceHeightPt)
+                        canvas.translate(marginXPt, marginTopPt - deltaPx * ptPerPx)
+                        canvas.scale(ptPerPx, ptPerPx)
+                        webView.draw(canvas)
+                        canvas.restore()
+
+                        canvas.drawText(
+                            "${i + 1} / $totalPages",
+                            pageWidthPt / 2f,
+                            pageHeightPt - 18f,
+                            footerPaint
+                        )
+                        pdfDocument.finishPage(page)
+                    }
+                } finally {
+                    (webView.parent as? ViewGroup)?.removeView(webView)
+                    webView.destroy()
+                }
+            }
+
+            withContext(Dispatchers.IO) {
+                outputFile.parentFile?.mkdirs()
+                outputFile.outputStream().use { out ->
+                    pdfDocument.writeTo(out)
+                }
+            }
+            outputFile
+        } finally {
+            pdfDocument.close()
+        }
+    }
+
+    suspend fun writePdfToUri(
+        context: Context,
+        uri: Uri,
+        title: String,
+        markdownBody: String,
+        imageResolutionContext: ImageResolutionContext? = null,
+        includeTitleHeading: Boolean = true
+    ): Boolean {
+        val shareDir = File(context.cacheDir, "share_exports").apply { mkdirs() }
+        val tempFile = File(shareDir, "export_${System.currentTimeMillis()}.pdf")
+        return try {
+            val rendered = renderNoteToPdfFile(
+                context = context,
+                outputFile = tempFile,
+                title = title,
+                markdownBody = markdownBody,
+                imageResolutionContext = imageResolutionContext,
+                includeTitleHeading = includeTitleHeading
+            )
+            if (rendered.isFailure) return false
+            withContext(Dispatchers.IO) {
+                val out = context.contentResolver.openOutputStream(uri) ?: return@withContext false
+                out.use { stream ->
+                    tempFile.inputStream().use { input -> input.copyTo(stream) }
+                }
+                true
+            }
+        } catch (_: Exception) {
+            false
+        } finally {
+            try { tempFile.delete() } catch (_: Exception) {}
+        }
+    }
+
+    suspend fun sharePdfNote(
+        context: Context,
+        title: String,
+        markdownBody: String,
+        imageResolutionContext: ImageResolutionContext? = null,
+        includeTitleHeading: Boolean = true
+    ): Result<Unit> = runCatching {
+        val safeTitle = sanitizeFileName(title)
+        val shareDir = File(context.cacheDir, "share_exports").apply { mkdirs() }
+        val pdfFile = File(shareDir, "$safeTitle.pdf")
+        renderNoteToPdfFile(
+            context = context,
+            outputFile = pdfFile,
+            title = title,
+            markdownBody = markdownBody,
+            imageResolutionContext = imageResolutionContext,
+            includeTitleHeading = includeTitleHeading
+        ).getOrThrow()
+
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            pdfFile
+        )
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/pdf"
+            putExtra(Intent.EXTRA_SUBJECT, safeTitle)
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        withContext(Dispatchers.Main) {
+            context.startActivity(Intent.createChooser(shareIntent, "分享 PDF 文档"))
+        }
+    }
+
     fun buildStyledHtml(
         title: String,
         markdownBody: String,
         includeTitleHeading: Boolean = true,
         context: Context? = null,
-        imageResolutionContext: ImageResolutionContext? = null
+        imageResolutionContext: ImageResolutionContext? = null,
+        forPdf: Boolean = false
     ): String {
         val escapedTitle = escapeHtml(title.ifBlank { "未命名笔记" })
         val titleHeadingHtml = if (includeTitleHeading) "<h1>$escapedTitle</h1>\n" else ""
         val bodyHtml = convertMarkdownToCleanHtml(markdownBody, context, imageResolutionContext)
-        val mermaidScript = if (bodyHtml.contains("class=\"mermaid\"")) {
+        val mermaidScript = if (!forPdf && bodyHtml.contains("class=\"mermaid\"")) {
             "\n<script src=\"https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js\"></script>\n<script>mermaid.initialize({startOnLoad:true});</script>"
         } else {
             ""
         }
-        return """
-<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>$escapedTitle</title>
-<style>
-  body {
+        val viewportMeta = if (forPdf) {
+            """<meta name="viewport" content="width=680, initial-scale=1.0">"""
+        } else {
+            """<meta name="viewport" content="width=device-width, initial-scale=1.0">"""
+        }
+        val bodyRule = if (forPdf) {
+            """  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    margin: 0;
+    padding: 0;
+    line-height: 1.72;
+    color: #1F2329;
+    background: #FFFFFF;
+  }"""
+        } else {
+            """  body {
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
     max-width: 780px;
     margin: 36px auto;
@@ -539,7 +866,17 @@ object ExportHelper {
     line-height: 1.75;
     color: #1F2329;
     background: #FFFFFF;
-  }
+  }"""
+        }
+        return """
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+$viewportMeta
+<title>$escapedTitle</title>
+<style>
+$bodyRule
   h1 { font-size: 2.0em; border-bottom: 1px solid #EAEEF4; padding-bottom: 0.3em; margin-top: 0.5em; }
   h2 { font-size: 1.55em; border-bottom: 1px solid #F0F3F8; padding-bottom: 0.22em; margin-top: 1.4em; }
   h3 { font-size: 1.28em; margin-top: 1.2em; }
