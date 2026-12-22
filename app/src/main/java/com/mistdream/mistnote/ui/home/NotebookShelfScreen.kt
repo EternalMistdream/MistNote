@@ -1507,7 +1507,7 @@ fun NotebookShelfScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(MistIcons.Share, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("分享 / 导出笔记", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text("分享笔记", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 }
 
                 // Markdown (.md / .zip)
@@ -1593,7 +1593,7 @@ fun NotebookShelfScreen(
                             showShelfToast("正在生成 PDF…")
                             val md = withContext(Dispatchers.IO) { repository.readNoteMarkdown(target) }
                             val res = ExportHelper.sharePdfNote(context, target.title, md)
-                            if (res.isFailure) showShelfToast("导出 PDF 失败：${res.exceptionOrNull()?.localizedMessage ?: "未知错误"}")
+                            if (res.isFailure) showShelfToast("分享 PDF 失败：${res.exceptionOrNull()?.localizedMessage ?: "未知错误"}")
                         }
                     },
                     shape = RoundedCornerShape(16.dp),
