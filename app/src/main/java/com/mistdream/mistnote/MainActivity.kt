@@ -172,9 +172,9 @@ private fun MistNoteRoot(
     val appVersionName = remember(context) {
         try {
             val info = context.packageManager.getPackageInfo(context.packageName, 0)
-            info.versionName ?: "1.1.2"
+            info.versionName ?: "1.1.3"
         } catch (_: Exception) {
-            "1.1.2"
+            "1.1.3"
         }
     }
 
